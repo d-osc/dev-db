@@ -176,14 +176,14 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 python tests\run_all.py     # รันทุกชุด
 ```
 
-ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 142 เคส) และผ่านครบทั้งบน Windows และ Linux:
+ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 146 เคส) และผ่านครบทั้งบน Windows และ Linux:
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
 | `test_server.py` | 52 | ทุกคำสั่ง, TCP/HTTP/SSE, watch, 20 writer + 20 reader พร้อมกัน, 500 connection, restart จาก WAL, compact |
 | `test_recovery.py` | 7 | kill server ระหว่างเขียนหนัก (insert ที่ตอบ ok ต้องไม่หาย), WAL ที่บรรทัดสุดท้ายเขียนค้าง |
 | `test_auth.py` | 15 | token เต็มสิทธิ์ / อ่านอย่างเดียว ทาง TCP, HTTP, shell และ MCP |
-| `test_features.py` | 28 | nested field, array, transaction (รวม 8 client พร้อมกันและ replay จาก WAL), join |
+| `test_features.py` | 32 | nested field, array, ตัวเลขในคอลัมน์ int/float/ปนกัน, transaction (รวม 8 client พร้อมกันและ replay จาก WAL), join |
 | `test_ecosystem.py` | 18 | dashboard, client Python/JS, backup และ restore |
 | `test_replication.py` | 12 | snapshot, stream แบบ realtime, transaction, watch บน replica, leader restart |
 | `test_mcp.py` | 10 | MCP protocol แบบเดียวกับที่ agent ใช้ |
