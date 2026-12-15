@@ -28,6 +28,9 @@ fn COMPACT() i64 { return 16 }
 fn PUT() i64 { return 17 }
 fn UPSERT() i64 { return 18 }
 fn AUTH() i64 { return 19 }
+fn BEGIN() i64 { return 20 }
+fn COMMIT() i64 { return 21 }
+fn ROLLBACK() i64 { return 22 }
 
 // ---- node ของ predicate (แต่ละ node มี 12 ช่อง i64) ----
 fn NS() i64 { return 12 }
@@ -63,7 +66,7 @@ fn S_RES() i64 { return 11 }
 
 struct Plan { nodes *vec.V64; arena *buf.Buf; root i64 }
 
-struct Cmd { kind i64; cp *u8; cn i64; plan *Plan; ofoff i64; ofn i64; desc i64; limit i64; offset i64; fields *vec.V64; jp *u8; jn i64; ids *vec.V64; qoff i64; qn i64; byoff i64; byn i64; err *buf.Buf; errpos i64; text *u8; tlen i64; setp *u8; setn i64 }
+struct Cmd { kind i64; cp *u8; cn i64; plan *Plan; ofoff i64; ofn i64; desc i64; limit i64; offset i64; fields *vec.V64; jp *u8; jn i64; ids *vec.V64; qoff i64; qn i64; byoff i64; byn i64; err *buf.Buf; errpos i64; text *u8; tlen i64; setp *u8; setn i64; mode i64; hc i64; jcp *u8; jcn i64; jloff i64; jln i64; jroff i64; jrn i64; jaoff i64; jan i64 }
 
 fn plan_make() *Plan {
     unsafe {
@@ -107,8 +110,8 @@ fn arena(p *Plan) *u8 { unsafe { return buf.ptr((*p).arena) } }
 
 fn cmd_make(text *u8, n i64) *Cmd {
     unsafe {
-        let c = sys.alloc(184) as *Cmd
-        *c = Cmd(0, null, 0, plan_make(), 0, 0, 0, -1, 0, null, null, 0, null, 0, 0, 0, 0, buf.make(64), 0, text, n, null, 0)
+        let c = sys.alloc(264) as *Cmd
+        *c = Cmd(0, null, 0, plan_make(), 0, 0, 0, -1, 0, null, null, 0, null, 0, 0, 0, 0, buf.make(64), 0, text, n, null, 0, 0, 0, null, 0, 0, 0, 0, 0, 0, 0)
         return c
     }
 }
@@ -539,6 +542,43 @@ fn parse_clauses(c *Cmd, l *json.Lex) bool {
                 } else {
                     kw(l, "asc")
                 }
+            } else if kw(l, "join") or kw(l, "include") {
+                // join <coll> on <local> [= <remote>] [as <name>]   (remote ค่าเริ่มต้น = id)
+                if (*c).jcn > 0 { return error(c, l, "only one join per query") }
+                let cs: i64 = 0
+                let cl = ident(l, &cs)
+                if cl == 0 { return error(c, l, "expected a collection after 'join'") }
+                (*c).jcp = (*l).p + cs
+                (*c).jcn = cl
+                if not kw(l, "on") { return error(c, l, "expected 'on <field>' — e.g. join users on user_id") }
+                let fs: i64 = 0
+                let fl = ident(l, &fs)
+                if fl == 0 { return error(c, l, "expected a field after 'on'") }
+                (*c).jloff = buf.len((*p).arena)
+                (*c).jln = fl
+                buf.bytes((*p).arena, (*l).p + fs, fl)
+                (*c).jroff = buf.len((*p).arena)
+                if sym(l, "==") or sym(l, "=") {
+                    let rs: i64 = 0
+                    let rl = ident(l, &rs)
+                    if rl == 0 { return error(c, l, "expected the other collection's field after '='") }
+                    (*c).jrn = rl
+                    buf.bytes((*p).arena, (*l).p + rs, rl)
+                } else {
+                    (*c).jrn = 2
+                    buf.text((*p).arena, "id")
+                }
+                (*c).jaoff = buf.len((*p).arena)
+                if kw(l, "as") {
+                    let as_: i64 = 0
+                    let al = ident(l, &as_)
+                    if al == 0 { return error(c, l, "expected a name after 'as'") }
+                    (*c).jan = al
+                    buf.bytes((*p).arena, (*l).p + as_, al)
+                } else {
+                    (*c).jan = cl
+                    buf.bytes((*p).arena, (*l).p + cs, cl)
+                }
             } else if kw(l, "limit") {
                 let v: i64 = 0
                 if not integer(l, &v) or v < 0 { return error(c, l, "expected a number after 'limit'") }
@@ -558,7 +598,7 @@ fn parse_clauses(c *Cmd, l *json.Lex) bool {
                 (*c).byn = fl
                 buf.bytes((*p).arena, (*l).p + fs, fl)
             } else {
-                return error(c, l, "unexpected text; expected where / order by / limit / offset / fields / by")
+                return error(c, l, "unexpected text; expected where / order by / limit / offset / fields / by / join")
             }
         }
         return true
@@ -754,6 +794,19 @@ fn parse_inner(c *Cmd, l *json.Lex) bool {
             (*c).setp = (*l).p + s
             (*c).setn = e - s
             (*l).i = (*l).n
+            return true
+        }
+        if kw(l, "begin") or kw(l, "start") {
+            kw(l, "transaction")
+            (*c).kind = BEGIN()
+            return true
+        }
+        if kw(l, "commit") or kw(l, "end") {
+            (*c).kind = COMMIT()
+            return true
+        }
+        if kw(l, "rollback") or kw(l, "abort") {
+            (*c).kind = ROLLBACK()
             return true
         }
         if kw(l, "ping") {

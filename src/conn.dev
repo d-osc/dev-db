@@ -12,12 +12,12 @@ fn HTTP() i64 { return 2 }
 fn SSE() i64 { return 3 }
 
 // scan/depth/instr/esc: สถานะของตัวแยกคำสั่ง (คำสั่งจบที่ newline นอก JSON/string)
-struct Conn { sock u64; lock *u8; inb *buf.Buf; outb *buf.Buf; mode i64; closing i64; wport i64; sender u64; subs *vec.V64; id i64; keep i64; scan i64; depth i64; instr i64; esc i64; auth i64 }
+struct Conn { sock u64; lock *u8; inb *buf.Buf; outb *buf.Buf; mode i64; closing i64; wport i64; sender u64; subs *vec.V64; id i64; keep i64; scan i64; depth i64; instr i64; esc i64; auth i64; intx i64; txq *buf.Buf; txn i64 }
 
 fn make(sock u64, wport i64, sender u64, id i64) *Conn {
     unsafe {
-        let c = sys.alloc(128) as *Conn
-        *c = Conn(sock, sys.lock_new(), buf.make(4096), buf.make(4096), 0, 0, wport, sender, vec.new64(2), id, 1, 0, 0, 0, 0, 0)
+        let c = sys.alloc(152) as *Conn
+        *c = Conn(sock, sys.lock_new(), buf.make(4096), buf.make(4096), 0, 0, wport, sender, vec.new64(2), id, 1, 0, 0, 0, 0, 0, 0, null, 0)
         return c
     }
 }
@@ -27,6 +27,7 @@ fn free(c *Conn) {
         buf.free((*c).inb)
         buf.free((*c).outb)
         vec.free64((*c).subs)
+        if (*c).txq != null { buf.free((*c).txq) }
         sys.release((*c).lock)
         sys.release(c as *u8)
     }

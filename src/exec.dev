@@ -210,13 +210,16 @@ fn warn_fields(out *buf.Buf, p *query.Plan, c *store.Coll) {
 
 // ---------- WAL ----------
 
-fn log_cmd(db *DB, p *u8, n i64) {
+fn log_cmd(db *DB, p *u8, n i64) { log_entry(db, p, n, true) }
+
+// flatten=false ใช้กับก้อน transaction ที่แต่ละคำสั่งคั่นด้วย newline อยู่แล้ว
+fn log_entry(db *DB, p *u8, n i64, flatten bool) {
     unsafe {
         if (*db).logging == 0 or (*db).wal < 0 { return }
         let line = sys.alloc(n + 1)
         for i in 0..n {
             let ch = p[i]
-            if ch == (10 as u8) or ch == (13 as u8) { line[i] = 32 as u8 } else { line[i] = ch }
+            if flatten and (ch == (10 as u8) or ch == (13 as u8)) { line[i] = 32 as u8 } else { line[i] = ch }
         }
         line[n] = 10 as u8
         sys.wlock((*db).walk)
@@ -297,16 +300,39 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
             (*db).logging = 0
             let out = buf.make(4096)
             let s = 0
+            let txstart = -1
+            let txlines = vec.new64(16)
             for i in 0..got {
                 if data[i] == (10 as u8) {
                     if i > s {
-                        buf.clear(out)
-                        run(db, null as *conn.Conn, data + s, i - s, out)
-                        replayed += 1
+                        let len = i - s
+                        if len == 5 and sys.eq_bytes(data + s, 5, sys.sptr("begin"), 5) {
+                            txstart = s
+                            vec.clear64(txlines)
+                        } else if len == 6 and txstart >= 0 and sys.eq_bytes(data + s, 6, sys.sptr("commit"), 6) {
+                            let k = 0
+                            while k < vec.len64(txlines) {
+                                buf.clear(out)
+                                run(db, null as *conn.Conn, data + vec.get64(txlines, k), vec.get64(txlines, k + 1), out)
+                                k += 2
+                            }
+                            replayed += 1
+                            txstart = -1
+                        } else if txstart >= 0 {
+                            vec.push64(txlines, s)
+                            vec.push64(txlines, len)
+                        } else {
+                            buf.clear(out)
+                            run(db, null as *conn.Conn, data + s, len, out)
+                            replayed += 1
+                        }
                     }
                     s = i + 1
                 }
             }
+            // transaction ที่ไม่มี commit (เครื่องล่มกลางการเขียน) → ตัดทิ้งทั้งก้อน
+            if txstart >= 0 { s = txstart }
+            vec.free64(txlines)
             buf.free(out)
             sys.release(data)
             (*db).logging = 1
@@ -508,7 +534,19 @@ fn cmd_find(db *DB, cmd *query.Cmd, out *buf.Buf) {
             return
         }
         let p = (*cmd).plan
+        // join: ถือ read lock ทั้งสอง collection ตามลำดับใน catalog (กัน deadlock กับ transaction)
+        let jc = null as *store.Coll
+        if (*cmd).jcn > 0 { jc = find_coll(db, (*cmd).jcp, (*cmd).jcn) }
+        if jc == c { jc = null as *store.Coll }
+        let jfirst = false
+        if jc != null {
+            sys.rlock((*db).lock)
+            jfirst = coll_index(db, jc) < coll_index(db, c)
+            sys.runlock((*db).lock)
+            if jfirst { sys.rlock((*jc).lock) }
+        }
         sys.rlock((*c).lock)
+        if jc != null and not jfirst { sys.rlock((*jc).lock) }
         engine.bind(p, c)
         let bits = engine.select(p, c)
         let n = (*c).n
@@ -528,12 +566,105 @@ fn cmd_find(db *DB, cmd *query.Cmd, out *buf.Buf) {
         buf.text(out, ",\"count\":")
         buf.num(out, vec.len64(rows))
         if (*cmd).offset + vec.len64(rows) < total { buf.text(out, ",\"more\":true") }
-        docs(out, c, rows, fields)
+        if (*cmd).jcn > 0 {
+            let target = jc
+            if target == null and find_coll(db, (*cmd).jcp, (*cmd).jcn) == c { target = c }
+            joined_docs(out, cmd, c, rows, fields, target)
+        } else {
+            docs(out, c, rows, fields)
+        }
         warn_fields(out, p, c)
+        if jc != null { sys.runlock((*jc).lock) }
         sys.runlock((*c).lock)
         if fields != null { vec.free64(fields) }
         vec.free64(rows)
         sys.release(bits as *u8)
+    }
+}
+
+// ---------- join ----------
+
+// แถวใน jc ที่ฟิลด์ rci มีค่าเท่ากับค่าของแถว row ใน c ฟิลด์ lci (สูงสุด max แถว)
+fn join_matches(c *store.Coll, lci i64, row i64, jc *store.Coll, rci i64, max i64) *vec.V64 {
+    unsafe {
+        let out = vec.new64(4)
+        let t = json.INT()
+        let v = row + 1
+        if lci >= 0 {
+            t = store.tag_at(c, lci, row)
+            v = store.int_at(c, lci, row)
+        }
+        if lci == -1 or t <= json.NULL() { return out }
+        if rci == -2 {
+            if t == json.INT() and store.is_alive(jc, v - 1) { vec.push64(out, v - 1) }
+            return out
+        }
+        if rci < 0 { return out }
+        let rcol = store.col(jc, rci)
+        if t == json.STR() or t == json.RAW() {
+            let id = strmap.find((*rcol).dict, store.str_ptr(c, lci, row), store.str_len(c, lci, row))
+            let post = store.posting_get(rcol, id)
+            if post != null {
+                for k in 0..vec.len32(post) {
+                    let r = vec.get32(post, k)
+                    if vec.len64(out) < max and store.is_alive(jc, r) and ((*rcol).tag[r] as i64) == t and (*rcol).val[r] == id { vec.push64(out, r) }
+                }
+            }
+            return out
+        }
+        // ตัวเลข / bool: scan คอลัมน์ปลายทาง
+        let tag = (*rcol).tag
+        let val = (*rcol).val
+        let tt = t as u8
+        let r = 0
+        let nr = (*jc).n
+        while r < nr and vec.len64(out) < max {
+            if tag[r] == tt and val[r] == v and store.is_alive(jc, r) { vec.push64(out, r) }
+            r += 1
+        }
+        return out
+    }
+}
+
+// เอกสารพร้อมผลของ join: remote = id → object หรือ null, ฟิลด์อื่น → array ของเอกสารที่ตรง
+fn joined_docs(out *buf.Buf, cmd *query.Cmd, c *store.Coll, rows *vec.V64, fields *vec.V64, jc *store.Coll) {
+    unsafe {
+        let ar = query.arena((*cmd).plan)
+        let lci = field_index(cmd, c, (*cmd).jloff, (*cmd).jln)
+        let rci = -1
+        if jc != null {
+            if (*cmd).jrn == 2 and ar[(*cmd).jroff] == (105 as u8) and ar[(*cmd).jroff + 1] == (100 as u8) {
+                rci = -2
+            } else {
+                rci = store.col_find(jc, ar + (*cmd).jroff, (*cmd).jrn)
+            }
+        }
+        let single = (*cmd).jrn == 2 and ar[(*cmd).jroff] == (105 as u8) and ar[(*cmd).jroff + 1] == (100 as u8)
+        buf.text(out, ",\"docs\":[")
+        for i in 0..vec.len64(rows) {
+            if i > 0 { buf.byte(out, 44) }
+            let r = vec.get64(rows, i)
+            store.render(c, r, out, fields)
+            (*out).len -= 1
+            if buf.len(out) > 0 and (buf.ptr(out))[buf.len(out) - 1] != (123 as u8) { buf.byte(out, 44) }
+            buf.jstr(out, ar + (*cmd).jaoff, (*cmd).jan)
+            buf.byte(out, 58)
+            let m = null as *vec.V64
+            if jc != null { m = join_matches(c, lci, r, jc, rci, 100) } else { m = vec.new64(1) }
+            if single {
+                if vec.len64(m) > 0 { store.render(jc, vec.get64(m, 0), out, null as *vec.V64) } else { buf.text(out, "null") }
+            } else {
+                buf.byte(out, 91)
+                for k in 0..vec.len64(m) {
+                    if k > 0 { buf.byte(out, 44) }
+                    store.render(jc, vec.get64(m, k), out, null as *vec.V64)
+                }
+                buf.byte(out, 93)
+            }
+            vec.free64(m)
+            buf.byte(out, 125)
+        }
+        buf.byte(out, 93)
     }
 }
 
@@ -969,9 +1100,15 @@ fn cmd_insert(db *DB, cmd *query.Cmd, out *buf.Buf) {
             vec.free64(spans)
             return
         }
-        let c = ensure_coll(db, (*cmd).cp, (*cmd).cn)
+        if (*cmd).mode == 1 {
+            buf.text(out, "{\"ok\":true,\"queued\":true")
+            buf.free(sb)
+            vec.free64(spans)
+            return
+        }
+        let c = coll_for(db, cmd, true)
         let p = (*cmd).jp
-        sys.wlock((*c).lock)
+        wl(cmd, c)
         let first = -1
         let k = 0
         let count = 0
@@ -983,8 +1120,8 @@ fn cmd_insert(db *DB, cmd *query.Cmd, out *buf.Buf) {
             count += 1
             k += 2
         }
-        log_cmd(db, (*cmd).text, (*cmd).tlen)
-        sys.wunlock((*c).lock)
+        log_w(db, cmd)
+        wu(cmd, c)
         buf.text(out, "{\"ok\":true")
         if p[0] == (123 as u8) {
             buf.text(out, ",\"id\":")
@@ -1061,17 +1198,21 @@ fn cmd_update(db *DB, cmd *query.Cmd, out *buf.Buf) {
         buf.free(sb)
         vec.free64(spans)
         if not ok { return }
-        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if (*cmd).mode == 1 {
+            buf.text(out, "{\"ok\":true,\"queued\":true")
+            return
+        }
+        let c = coll_for(db, cmd, false)
         if c == null {
             buf.text(out, "{\"ok\":true,\"updated\":0")
             missing_coll(out, db, cmd)
             return
         }
-        sys.wlock((*c).lock)
+        wl(cmd, c)
         let rows = targets(cmd, c)
         for i in 0..vec.len64(rows) { update_row(c, vec.get64(rows, i), (*cmd).jp, (*cmd).jn) }
         let count = vec.len64(rows)
-        if count > 0 { log_cmd(db, (*cmd).text, (*cmd).tlen) }
+        if count > 0 { log_w(db, cmd) }
         buf.text(out, "{\"ok\":true,\"updated\":")
         buf.num(out, count)
         if count == 1 {
@@ -1079,28 +1220,32 @@ fn cmd_update(db *DB, cmd *query.Cmd, out *buf.Buf) {
             buf.num(out, vec.get64(rows, 0) + 1)
         }
         if (*cmd).ids == null { warn_fields(out, (*cmd).plan, c) }
-        sys.wunlock((*c).lock)
+        wu(cmd, c)
         vec.free64(rows)
     }
 }
 
 fn cmd_delete(db *DB, cmd *query.Cmd, out *buf.Buf) {
     unsafe {
-        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if (*cmd).mode == 1 {
+            buf.text(out, "{\"ok\":true,\"queued\":true")
+            return
+        }
+        let c = coll_for(db, cmd, false)
         if c == null {
             buf.text(out, "{\"ok\":true,\"deleted\":0")
             missing_coll(out, db, cmd)
             return
         }
-        sys.wlock((*c).lock)
+        wl(cmd, c)
         let rows = targets(cmd, c)
         for i in 0..vec.len64(rows) { delete_one(c, vec.get64(rows, i)) }
         let count = vec.len64(rows)
-        if count > 0 { log_cmd(db, (*cmd).text, (*cmd).tlen) }
+        if count > 0 { log_w(db, cmd) }
         buf.text(out, "{\"ok\":true,\"deleted\":")
         buf.num(out, count)
         if (*cmd).ids == null { warn_fields(out, (*cmd).plan, c) }
-        sys.wunlock((*c).lock)
+        wu(cmd, c)
         vec.free64(rows)
     }
 }
@@ -1169,8 +1314,13 @@ fn cmd_upsert(db *DB, cmd *query.Cmd, out *buf.Buf) {
             fail(out, "the document must contain the key field with a non-null value")
             return
         }
-        let c = ensure_coll(db, (*cmd).cp, (*cmd).cn)
-        sys.wlock((*c).lock)
+        if (*cmd).mode == 1 {
+            buf.text(out, "{\"ok\":true,\"queued\":true")
+            buf.free(keyv)
+            return
+        }
+        let c = coll_for(db, cmd, true)
+        wl(cmd, c)
         let row = -1
         let ci = store.col_find(c, kp, kn)
         if ci >= 0 {
@@ -1204,8 +1354,8 @@ fn cmd_upsert(db *DB, cmd *query.Cmd, out *buf.Buf) {
         } else {
             update_row(c, row, (*cmd).jp, (*cmd).jn)
         }
-        log_cmd(db, (*cmd).text, (*cmd).tlen)
-        sys.wunlock((*c).lock)
+        log_w(db, cmd)
+        wu(cmd, c)
         buf.free(keyv)
         buf.text(out, "{\"ok\":true,\"id\":")
         buf.num(out, row + 1)
@@ -1426,6 +1576,185 @@ fn cmd_compact(db *DB, out *buf.Buf) {
     }
 }
 
+// ---------- transactions ----------
+//
+// begin → คำสั่งเขียน (insert/upsert/update/delete) ถูกตรวจแล้วเข้าคิว → commit
+// commit: ถือ write lock ของทุก collection ที่เกี่ยวข้อง (เรียงตามลำดับใน catalog กัน deadlock)
+// รันทุกคำสั่ง แล้วเขียน WAL เป็นก้อนเดียว "begin ... commit" — replay ข้ามก้อนที่ไม่มี commit
+// cmd.mode: 0 ปกติ, 1 ตรวจอย่างเดียว (เข้าคิว), 2 รันภายใน commit (lock ถืออยู่แล้ว, collection อยู่ใน hc)
+
+fn coll_for(db *DB, cmd *query.Cmd, create bool) *store.Coll {
+    unsafe {
+        if (*cmd).mode == 2 { return (*cmd).hc as *store.Coll }
+        if create { return ensure_coll(db, (*cmd).cp, (*cmd).cn) }
+        return find_coll(db, (*cmd).cp, (*cmd).cn)
+    }
+}
+
+fn wl(cmd *query.Cmd, c *store.Coll) { unsafe { if (*cmd).mode != 2 { sys.wlock((*c).lock) } } }
+fn wu(cmd *query.Cmd, c *store.Coll) { unsafe { if (*cmd).mode != 2 { sys.wunlock((*c).lock) } } }
+fn log_w(db *DB, cmd *query.Cmd) { unsafe { if (*cmd).mode != 2 { log_cmd(db, (*cmd).text, (*cmd).tlen) } } }
+
+fn is_write(k i64) bool {
+    unsafe {
+        return k == query.INSERT() or k == query.UPSERT() or k == query.UPDATE() or k == query.DELETE()
+    }
+}
+
+fn tx_forbidden(k i64) bool {
+    unsafe {
+        return k == query.DROP() or k == query.COMPACT() or k == query.WATCH() or k == query.PUT() or k == query.BEGIN()
+    }
+}
+
+fn cmd_begin(cn *conn.Conn, out *buf.Buf) {
+    unsafe {
+        if cn == null {
+            fail(out, "transactions need a connection")
+            return
+        }
+        if (*cn).txq == null { (*cn).txq = buf.make(256) }
+        buf.clear((*cn).txq)
+        (*cn).txn = 0
+        (*cn).intx = 1
+        buf.text(out, "{\"ok\":true,\"transaction\":\"open\",\"note\":\"writes are queued until commit; reads see committed data\"")
+    }
+}
+
+fn cmd_rollback(cn *conn.Conn, out *buf.Buf) {
+    unsafe {
+        if cn == null or (*cn).intx == 0 {
+            fail(out, "no open transaction")
+            return
+        }
+        buf.text(out, "{\"ok\":true,\"rolled_back\":")
+        buf.num(out, (*cn).txn)
+        (*cn).intx = 0
+        (*cn).txn = 0
+        buf.clear((*cn).txq)
+    }
+}
+
+// คิวเก็บคำสั่งคั่นด้วย newline (newline ภายในคำสั่งแปลงเป็นช่องว่าง)
+fn tx_queue(cn *conn.Conn, p *u8, n i64) {
+    unsafe {
+        let q = (*cn).txq
+        for i in 0..n {
+            let ch = p[i]
+            if ch == (10 as u8) or ch == (13 as u8) { buf.byte(q, 32) } else { buf.byte(q, ch as i64) }
+        }
+        buf.byte(q, 10)
+        (*cn).txn += 1
+    }
+}
+
+fn coll_index(db *DB, c *store.Coll) i64 {
+    unsafe {
+        for i in 0..vec.len64((*db).colls) {
+            if vec.get64((*db).colls, i) == (c as i64) { return i }
+        }
+        return -1
+    }
+}
+
+fn cmd_commit(db *DB, cn *conn.Conn, out *buf.Buf) {
+    unsafe {
+        if cn == null or (*cn).intx == 0 {
+            fail(out, "no open transaction")
+            hint_begin(out)
+            buf.text(out, "start one with 'begin'")
+            hint_end(out)
+            return
+        }
+        let q = (*cn).txq
+        let qp = buf.ptr(q)
+        let qn = buf.len(q)
+        // parse ทุกคำสั่งในคิว และหา collection ของแต่ละคำสั่ง (ก่อนถือ lock ใด ๆ)
+        let cmds = vec.new64(8)
+        let colls = vec.new64(4)
+        let s = 0
+        for i in 0..qn {
+            if qp[i] == (10 as u8) {
+                let cmd = query.cmd_make(qp + s, i - s)
+                query.parse(cmd)
+                let k = (*cmd).kind
+                let c = null as *store.Coll
+                if k == query.INSERT() or k == query.UPSERT() { c = ensure_coll(db, (*cmd).cp, (*cmd).cn) } else { c = find_coll(db, (*cmd).cp, (*cmd).cn) }
+                (*cmd).mode = 2
+                (*cmd).hc = c as i64
+                vec.push64(cmds, cmd as i64)
+                if c != null {
+                    let seen = false
+                    for j in 0..vec.len64(colls) {
+                        if vec.get64(colls, j) == (c as i64) { seen = true }
+                    }
+                    if not seen { vec.push64(colls, c as i64) }
+                }
+                s = i + 1
+            }
+        }
+        // เรียงตามลำดับใน catalog (เหมือน compact) แล้ว lock ทั้งหมด
+        sys.rlock((*db).lock)
+        let nc = vec.len64(colls)
+        let order = vec.new64(nc + 1)
+        for j in 0..nc { vec.push64(order, coll_index(db, vec.get64(colls, j) as *store.Coll)) }
+        sys.runlock((*db).lock)
+        let cd = vec.data64(colls)
+        let od = vec.data64(order)
+        for a in 1..nc {
+            let x = cd[a]
+            let xo = od[a]
+            let b = a - 1
+            while b >= 0 and od[b] > xo {
+                cd[b + 1] = cd[b]
+                od[b + 1] = od[b]
+                b -= 1
+            }
+            cd[b + 1] = x
+            od[b + 1] = xo
+        }
+        for j in 0..nc { sys.wlock((*(cd[j] as *store.Coll)).lock) }
+        let results = buf.make(256)
+        for i in 0..vec.len64(cmds) {
+            let cmd = vec.get64(cmds, i) as *query.Cmd
+            let k = (*cmd).kind
+            if i > 0 { buf.byte(results, 44) }
+            if k == query.INSERT() { cmd_insert(db, cmd, results) }
+            if k == query.UPSERT() { cmd_upsert(db, cmd, results) }
+            if k == query.UPDATE() { cmd_update(db, cmd, results) }
+            if k == query.DELETE() { cmd_delete(db, cmd, results) }
+            buf.byte(results, 125)
+        }
+        // WAL: ก้อนเดียว เขียนครั้งเดียว
+        if vec.len64(cmds) > 0 {
+            let block = buf.make(qn + 16)
+            buf.text(block, "begin\n")
+            buf.bytes(block, qp, qn)
+            buf.text(block, "commit")
+            log_entry(db, buf.ptr(block), buf.len(block), false)
+            buf.free(block)
+        }
+        let j = nc - 1
+        while j >= 0 {
+            sys.wunlock((*(cd[j] as *store.Coll)).lock)
+            j -= 1
+        }
+        buf.text(out, "{\"ok\":true,\"committed\":")
+        buf.num(out, vec.len64(cmds))
+        buf.text(out, ",\"results\":[")
+        buf.bytes(out, buf.ptr(results), buf.len(results))
+        buf.byte(out, 93)
+        for i in 0..vec.len64(cmds) { query.cmd_free(vec.get64(cmds, i) as *query.Cmd) }
+        vec.free64(cmds)
+        vec.free64(colls)
+        vec.free64(order)
+        buf.free(results)
+        (*cn).intx = 0
+        (*cn).txn = 0
+        buf.clear(q)
+    }
+}
+
 // ---------- auth ----------
 
 // เทียบแบบใช้เวลาคงที่ (ไม่รั่วข้อมูลผ่านเวลา)
@@ -1454,6 +1783,7 @@ fn required(k i64) i64 {
     if k == query.AUTH() or k == query.PING() or k == query.HELP() { return 0 }
     if k == query.INSERT() or k == query.UPSERT() or k == query.UPDATE() or k == query.DELETE() { return 2 }
     if k == query.PUT() or k == query.DROP() or k == query.COMPACT() { return 2 }
+    if k == query.BEGIN() or k == query.COMMIT() or k == query.ROLLBACK() { return 2 }
     return 1
 }
 
@@ -1507,8 +1837,30 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
                 buf.text(out, "send 'auth <token>' first (HTTP: header Authorization: Bearer <token>)")
             }
             hint_end(out)
+        } else if cn != null and (*cn).intx != 0 and tx_forbidden((*cmd).kind) {
+            fail(out, "not allowed inside a transaction")
+            hint_begin(out)
+            buf.text(out, "only insert, upsert, update and delete can be queued; commit or rollback first")
+            hint_end(out)
+        } else if cn != null and (*cn).intx != 0 and is_write((*cmd).kind) {
+            // ตรวจแล้วเข้าคิว
+            (*cmd).mode = 1
+            let mark = buf.len(out)
+            let k = (*cmd).kind
+            if k == query.INSERT() { cmd_insert(db, cmd, out) }
+            if k == query.UPSERT() { cmd_upsert(db, cmd, out) }
+            if k == query.UPDATE() { cmd_update(db, cmd, out) }
+            if k == query.DELETE() { cmd_delete(db, cmd, out) }
+            if buf.len(out) > mark + 6 and (buf.ptr(out))[mark + 6] == (116 as u8) {
+                tx_queue(cn, p, n)
+                buf.text(out, ",\"position\":")
+                buf.num(out, (*cn).txn)
+            }
         } else {
             let k = (*cmd).kind
+            if k == query.BEGIN() { cmd_begin(cn, out) }
+            if k == query.COMMIT() { cmd_commit(db, cn, out) }
+            if k == query.ROLLBACK() { cmd_rollback(cn, out) }
             if k == query.AUTH() { cmd_auth(db, cn, cmd, out) }
             if k == query.FIND() { cmd_find(db, cmd, out) }
             if k == query.GET() { cmd_get(db, cmd, out) }
