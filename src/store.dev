@@ -15,7 +15,9 @@ use text
 
 // hidden = คอลัมน์ย่อยที่แตกจาก object ซ้อน (เช่น address.city) ไม่แสดงตอน render เอกสาร
 // kids   = คอลัมน์ย่อยทั้งหมดของคอลัมน์ระดับบนสุดนี้ (ล้างเมื่อค่าของคอลัมน์บนถูกเขียนใหม่)
-struct Col { name *u8; nlen i64; tag *u8; val *i64; dict *strmap.SMap; posts *vec.V64; cnt *i64; hidden i64; kids *vec.V64 }
+// fval = ค่า float แยกจาก val (ไม่อ่าน f64 ผ่านหน่วยความจำของ i64 จึงไม่ผิดกฎ strict aliasing)
+//        จองเมื่อคอลัมน์มี float ค่าแรก
+struct Col { name *u8; nlen i64; tag *u8; val *i64; dict *strmap.SMap; posts *vec.V64; cnt *i64; hidden i64; kids *vec.V64; fval *f64; fcap i64 }
 
 struct Coll { name *u8; nlen i64; lock *u8; n i64; cap i64; alive *u64; live i64; cols *vec.V64; colmap *strmap.SMap; toks *strmap.SMap; tposts *vec.V64; tdirty *u8; subs *vec.V64; dropped i64; scratch *buf.Buf; pfx *vec.V64 }
 
@@ -67,8 +69,8 @@ fn text_reset(c *Coll) {
 
 fn col_make(name *u8, nlen i64, cap i64) *Col {
     unsafe {
-        let col = sys.alloc(72) as *Col
-        *col = Col(sys.cstr(name, nlen), nlen, sys.zalloc(cap), sys.alloc(cap * 8) as *i64, strmap.make(), vec.new64(16), sys.zalloc(8 * 8) as *i64, 0, null)
+        let col = sys.alloc(88) as *Col
+        *col = Col(sys.cstr(name, nlen), nlen, sys.zalloc(cap), sys.alloc(cap * 8) as *i64, strmap.make(), vec.new64(16), sys.zalloc(8 * 8) as *i64, 0, null, null, 0)
         return col
     }
 }
@@ -78,6 +80,7 @@ fn col_free(col *Col) {
         sys.release((*col).name)
         sys.release((*col).tag)
         sys.release((*col).val as *u8)
+        if (*col).fval != null { sys.release((*col).fval as *u8) }
         strmap.free((*col).dict)
         for i in 0..vec.len64((*col).posts) {
             let p = vec.get64((*col).posts, i)
@@ -124,6 +127,11 @@ fn grow(c *Coll) {
             (*col).tag = sys.grow((*col).tag, nc)
             sys.zero((*col).tag + old, nc - old)
             (*col).val = sys.grow((*col).val as *u8, nc * 8) as *i64
+            if (*col).fval != null {
+                (*col).fval = sys.grow((*col).fval as *u8, nc * 8) as *f64
+                sys.zero(((*col).fval as *u8) + old * 8, (nc - old) * 8)
+                (*col).fcap = nc
+            }
         }
         let ow = vec.words(old)
         let nw = vec.words(nc)
@@ -187,7 +195,11 @@ fn set_value(c *Coll, ci i64, row i64, v *json.Val) bool {
         (*col).cnt[kind] += 1
         (*col).tag[row] = kind as u8
         if kind == json.FLOAT() {
-            ((*col).val as *f64)[row] = (*v).fv
+            if (*col).fval == null {
+                (*col).fval = sys.zalloc((*c).cap * 8) as *f64
+                (*col).fcap = (*c).cap
+            }
+            (*col).fval[row] = (*v).fv
         } else if kind == json.STR() or kind == json.RAW() {
             let id = strmap.intern((*col).dict, (*v).sp, (*v).sn)
             (*col).val[row] = id
@@ -234,7 +246,7 @@ fn num_at(c *Coll, ci i64, row i64) f64 {
     unsafe {
         let col = col(c, ci)
         let t = (*col).tag[row] as i64
-        if t == json.FLOAT() { return ((*col).val as *f64)[row] }
+        if t == json.FLOAT() { return (*col).fval[row] }
         return (*col).val[row] as f64
     }
 }
@@ -539,7 +551,7 @@ fn render_value(c *Coll, ci i64, row i64, out *buf.Buf) {
         } else if t == json.INT() {
             buf.num(out, (*col).val[row])
         } else if t == json.FLOAT() {
-            buf.real(out, ((*col).val as *f64)[row])
+            buf.real(out, (*col).fval[row])
         } else if t == json.STR() {
             let id = (*col).val[row]
             buf.jstr(out, strmap.at((*col).dict, id), strmap.size((*col).dict, id))

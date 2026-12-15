@@ -10,8 +10,6 @@ mkdir -p bin
 
 flags=(
   --module-dir os=src/platform/linux
-  # DevDB อ่าน/เขียน f64 ผ่านหน่วยความจำของ i64 (type punning) จึงปิด strict aliasing
-  --cflag -fno-strict-aliasing
   # pthread.h ประกาศ pthread_rwlock_* ด้วย type ที่ DevLang สร้างให้ตรงไม่ได้ (pthread_rwlock_t *)
   # ระดับ POSIX 1995 ทำให้ header ไม่ประกาศฟังก์ชันเหล่านี้ แล้ว sys.dev ประกาศเองด้วย *void
   --cflag -D_POSIX_C_SOURCE=199506L

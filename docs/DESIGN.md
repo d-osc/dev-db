@@ -70,8 +70,16 @@ loop ที่ scan ตัวเลข (`scan_num`) เขียนแบบไ�
 
 DevLang คอมไพล์แต่ละโมดูลเป็น C แยกไฟล์ ถ้าไม่มี LTO การเรียกฟังก์ชันข้ามโมดูลใน hot loop
 (เช่น `vec.get64`) จะไม่ถูก inline `build.ps1` และ `build.sh` จึงเปิด `-flto=thin` ซึ่งทำให้บาง query เร็วขึ้น 2 เท่า
-(บน Linux ถ้าไม่มี clang จะใช้ `-flto` ของ gcc) ทั้งสองยังปิด strict aliasing (`-fno-strict-aliasing`)
-เพราะคอลัมน์เก็บ f64 ในหน่วยความจำเดียวกับ i64 — ถ้าเปิดไว้ clang -O3 บน Linux คำนวณการเทียบค่า float ผิด
+(บน Linux ถ้าไม่มี clang จะใช้ `-flto` ของ gcc)
+
+โค้ดไม่อ่านค่าผ่าน pointer ต่างชนิดกัน (type punning) เลย: ค่า float ของคอลัมน์อยู่ใน `fval` (จองเมื่อมี
+float ค่าแรก) แยกจาก `val`, float literal ของ query อยู่ใน array f64 ของ plan และคะแนน search ส่งเป็น `*f64`
+compiler จึงใช้กฎ strict aliasing optimize ได้เต็มที่ เวอร์ชันแรกเก็บ f64 ไว้ใน `val` แล้วต้องปิด strict
+aliasing เพราะ clang -O3 บน Linux เทียบค่า float ผิด
+
+`scan_num` เลือก loop ตามชนิดค่าที่คอลัมน์มีจริง (นับไว้ใน `cnt`): int ล้วน อ่านแค่ `tag` + `val`,
+float ล้วน อ่าน `tag` + `fval`, ส่วนคอลัมน์ที่มีทั้งสองแบบใช้ loop ที่รวมกัน คอลัมน์ int ล้วนที่พบบ่อย
+จึงไม่ต้องเทียบแบบ float ด้วย ทำให้ scan 1 ล้านแถวลดจาก ~0.8–1.0 ms เหลือ ~0.45 ms
 
 ### หลาย platform
 

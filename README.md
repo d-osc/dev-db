@@ -135,24 +135,26 @@ collections | describe <coll> | backup [name] | compact | ping | help
 ## ความเร็ว
 
 วัดบน Snapdragon X2 Elite (18 cores), RAM 32 GB, Windows 11 ARM64 ด้วย build ปกติ (`.\build.ps1`)
-ส่วน Linux วัดใน Docker container Ubuntu 24.04 ARM64 บนเครื่องเดียวกัน (`./build.sh`, clang 18 + ThinLTO)
+ส่วน Linux วัดใน Docker container Ubuntu 24.04 ARM64 บนเครื่องเดียวกัน (`./build.sh`, clang 18 + ThinLTO;
+build ด้วย gcc 13 + LTO ก็ผ่านทุกชุดทดสอบและได้ความเร็วใกล้เคียงกัน)
 
 **Engine** (`devdb bench --rows 1000000`): 1 ล้านเอกสาร ไม่ผ่าน network
 
 | คำสั่ง | Windows | Linux |
 | --- | ---: | ---: |
-| insert แบบ bulk (1,000 เอกสารต่อคำสั่ง รวม parse JSON และ text index) | ~260,000 docs/s | ~260,000 docs/s |
+| insert แบบ bulk (1,000 เอกสารต่อคำสั่ง รวม parse JSON และ text index) | 230,000–280,000 docs/s | ~285,000 docs/s |
 | `get users 4242` | 0.8 µs | 0.8 µs |
 | `find users where email = "user777@example.com"` (ค่าไม่ซ้ำ) | 7 µs | 8 µs |
 | `find users where city = "Phuket" limit 10` (ตรง 62k แถว) | 0.15 ms | 0.2 ms |
 | `count users where city = "Bangkok"` (ตรง 312k แถว) | 0.3 ms | 0.37 ms |
-| `count users where age > 30` (scan 1M แถว) | 0.8–1.0 ms | 0.8 ms |
-| `find users where city = "Phuket" and age > 40 limit 10` | 1.0 ms | 1.0 ms |
+| `count users where age > 30` (scan 1M แถว) | 0.45 ms | 0.45 ms |
+| `count users where age >= 25 and age < 35 and active = true` | 1.2 ms | 1.25 ms |
+| `find users where city = "Phuket" and age > 40 limit 10` | 0.65 ms | 0.64 ms |
 | `count users by city` | 0.8 ms | 0.9 ms |
 | `search users "coffee travel" limit 10` | 0.9 ms | 0.9 ms |
 | `search users "ฐานข้อมูล ทะเล" limit 10` | 1.9 ms | 1.8 ms |
 | `update users 4242 {...}` / insert เอกสารเดียว | ~1 µs | ~1 µs |
-| query ผสม อ่านพร้อมกัน 16 thread | ~24,000 queries/s | ~23,500 queries/s |
+| query ผสม อ่านพร้อมกัน 16 thread | ~30,000 queries/s | ~29,000 queries/s |
 
 **ผ่าน network** (`devdb load`): server 8 workers, 256 connection พร้อมกัน, pipeline 16, ข้อมูล 200k เอกสาร
 

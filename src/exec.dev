@@ -910,7 +910,7 @@ fn cmd_search(db *DB, cmd *query.Cmd, out *buf.Buf) {
         if limit < 0 { limit = 20 }
         let total: i64 = 0
         let estimate: i64 = 0
-        let scores = vec.new64(16)
+        let scores = sys.zalloc(limit * 8 + 8) as *f64
         let rows = engine.search(c, q, (*cmd).qn, filter, (*cmd).offset, limit, &total, scores, &estimate)
         let fields = resolve_fields(cmd, c)
         buf.text(out, "{\"ok\":true,\"total\":")
@@ -926,9 +926,7 @@ fn cmd_search(db *DB, cmd *query.Cmd, out *buf.Buf) {
             store.render(c, r, out, fields)
             (*out).len -= 1
             buf.text(out, ",\"_score\":")
-            let sb = vec.get64(scores, i)
-            let sf = ((&sb) as *f64)[0]
-            buf.real(out, sys.llround(sf * 1000.0) as f64 / 1000.0)
+            buf.real(out, sys.llround(scores[i] * 1000.0) as f64 / 1000.0)
             buf.byte(out, 125)
         }
         buf.byte(out, 93)
@@ -936,7 +934,7 @@ fn cmd_search(db *DB, cmd *query.Cmd, out *buf.Buf) {
         sys.runlock((*c).lock)
         if fields != null { vec.free64(fields) }
         vec.free64(rows)
-        vec.free64(scores)
+        sys.release(scores as *u8)
         if filter != null { sys.release(filter as *u8) }
     }
 }

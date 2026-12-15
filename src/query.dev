@@ -66,14 +66,14 @@ fn S_SLEN() i64 { return 9 }
 fn S_COL() i64 { return 10 }
 fn S_RES() i64 { return 11 }
 
-struct Plan { nodes *vec.V64; arena *buf.Buf; root i64 }
+struct Plan { nodes *vec.V64; arena *buf.Buf; root i64; fv *f64; fcap i64 }
 
 struct Cmd { kind i64; cp *u8; cn i64; plan *Plan; ofoff i64; ofn i64; desc i64; limit i64; offset i64; fields *vec.V64; jp *u8; jn i64; ids *vec.V64; qoff i64; qn i64; byoff i64; byn i64; err *buf.Buf; errpos i64; text *u8; tlen i64; setp *u8; setn i64; mode i64; hc i64; jcp *u8; jcn i64; jloff i64; jln i64; jroff i64; jrn i64; jaoff i64; jan i64 }
 
 fn plan_make() *Plan {
     unsafe {
-        let p = sys.alloc(24) as *Plan
-        *p = Plan(vec.new64(NS() * 4), buf.make(64), -1)
+        let p = sys.alloc(40) as *Plan
+        *p = Plan(vec.new64(NS() * 4), buf.make(64), -1, sys.zalloc(8 * 8) as *f64, 8)
         return p
     }
 }
@@ -82,6 +82,7 @@ fn plan_free(p *Plan) {
     unsafe {
         vec.free64((*p).nodes)
         buf.free((*p).arena)
+        sys.release((*p).fv as *u8)
         sys.release(p as *u8)
     }
 }
@@ -98,6 +99,12 @@ fn node(p *Plan, op i64) i64 {
     unsafe {
         let idx = vec.len64((*p).nodes) / NS()
         for k in 0..NS() { vec.push64((*p).nodes, 0) }
+        if idx >= (*p).fcap {
+            let nc = (*p).fcap * 2
+            (*p).fv = sys.grow((*p).fv as *u8, nc * 8) as *f64
+            (*p).fcap = nc
+        }
+        (*p).fv[idx] = 0.0
         nset(p, idx, S_OP(), op)
         nset(p, idx, S_A(), -1)
         nset(p, idx, S_B(), -1)
@@ -282,10 +289,7 @@ fn literal(c *Cmd, l *json.Lex, nd i64) bool {
         if ok {
             nset(p, nd, S_KIND(), (*v).kind)
             if (*v).kind == json.FLOAT() {
-                let bits: i64 = 0
-                let fp = (&bits) as *f64
-                fp[0] = (*v).fv
-                nset(p, nd, S_IV(), bits)
+                (*p).fv[nd] = (*v).fv
             } else {
                 nset(p, nd, S_IV(), (*v).iv)
             }
@@ -299,10 +303,8 @@ fn literal(c *Cmd, l *json.Lex, nd i64) bool {
 
 fn lit_float(p *Plan, nd i64) f64 {
     unsafe {
-        let bits = nget(p, nd, S_IV())
-        if nget(p, nd, S_KIND()) == json.INT() { return bits as f64 }
-        let fp = (&bits) as *f64
-        return fp[0]
+        if nget(p, nd, S_KIND()) == json.INT() { return nget(p, nd, S_IV()) as f64 }
+        return (*p).fv[nd]
     }
 }
 

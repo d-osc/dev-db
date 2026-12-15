@@ -38,7 +38,8 @@ After editing `docs/help.txt` or `web/ui.html`, regenerate `src/help.dev` / `src
 - Linux: `-D_POSIX_C_SOURCE=199506L` keeps pthread.h from declaring `pthread_rwlock_*` so sys.dev can
   declare them with `*void`; glibc's `__pthread_*` aliases are compat-only and do not link.
   DevLang uses `cc` (gcc) unless `--cc clang` is passed.
-- Builds use `-fno-strict-aliasing`: columns store f64 in i64 memory; without it clang -O3 miscompiles.
+- Never type-pun (e.g. `(&i64var) as *f64`): builds rely on strict aliasing. Floats live in their own
+  arrays (`Col.fval`, `Plan.fv`, search scores as `*f64`). Punning once made clang -O3 miscompile on Linux.
 - To test Linux on this Windows machine: Docker Desktop + an ubuntu:24.04 container with clang, lld,
   python3, Rust (build DevLang from source), then `./build.sh && python3 tests/run_all.py`.
 

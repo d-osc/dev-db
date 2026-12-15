@@ -57,6 +57,37 @@ def main():
         r = c.q("find items where sizes = 2.5")
         check("numeric array member", names(r, "n") == ["a"], r)
 
+        print("numbers (int-only, float-only and mixed columns)")
+        rows = [{"k": i, "ints": i, "floats": i + 0.5, "mixed": i if i % 2 else i + 0.25} for i in range(200)]
+        import json as _json
+        c.q("insert nums " + _json.dumps(rows))
+        c.q('insert nums {"k":999,"ints":"text","floats":null}')
+
+        def keys(q):
+            return sorted(d["k"] for d in c.q(q + " fields k limit 1000")["docs"])
+        cases = [
+            ("ints > 150", [r["k"] for r in rows if r["ints"] > 150]),
+            ("ints >= 150.5", [r["k"] for r in rows if r["ints"] >= 150.5]),
+            ("ints = 7", [7]),
+            ("ints = 7.0", [7]),
+            ("floats < 10", [r["k"] for r in rows if r["floats"] < 10]),
+            ("floats = 3.5", [3]),
+            ("floats <= 3", [r["k"] for r in rows if r["floats"] <= 3]),
+            ("mixed > 100", [r["k"] for r in rows if r["mixed"] > 100]),
+            ("mixed = 4.25", [4]),
+            ("mixed = 5", [5]),
+            ("mixed < 10.3", [r["k"] for r in rows if r["mixed"] < 10.3]),
+            ("not (mixed >= 10)", [r["k"] for r in rows if not r["mixed"] >= 10] + [999]),
+        ]
+        bad = [(q, keys("find nums where " + q)) for q, want in cases if keys("find nums where " + q) != sorted(want)]
+        check(f"{len(cases)} numeric filters agree with Python", not bad, bad[:2])
+        r = c.q("stats nums floats")
+        check("stats over floats", r["count"] == 200 and r["min"] == 0.5 and r["max"] == 199.5, r)
+        r = c.q("find nums where mixed exists order by mixed desc limit 3 fields k")
+        check("order by mixed column", [d["k"] for d in r["docs"]] == [199, 198, 197], r)
+        r = c.q("get nums 5 fields floats,mixed")
+        check("float values render back", r["docs"][0] == {"floats": 4.5, "mixed": 4.25}, r)
+
         print("transactions")
         c.q('insert accounts [{"owner":"ann","balance":100},{"owner":"bob","balance":50}]')
         w = ts.Client()

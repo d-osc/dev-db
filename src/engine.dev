@@ -265,42 +265,64 @@ fn scan_tag(tag *u8, n i64, mode i64, out *u64) {
 }
 
 // scan ตัวเลข: ยอมรับผลลัพธ์ตาม mask (lt=1, eq=2, gt=4)
-fn scan_num(tag *u8, val *i64, n i64, lit_int bool, xi i64, xf f64, mask i64, out *u64) {
+// แยก loop ตามว่าคอลัมน์มีแต่ int, มีแต่ float หรือปนกัน — loop ที่พบบ่อย (int ล้วน) อ่านแค่ tag + val
+fn scan_num(col *store.Col, n i64, lit_int bool, xi i64, xf f64, mask i64, out *u64) {
     unsafe {
-        let fv = val as *f64
+        let tag = (*col).tag
+        let val = (*col).val
+        let fv = (*col).fval
+        let has_int = (*col).cnt[json.INT()] > 0
+        let has_flt = (*col).cnt[json.FLOAT()] > 0 and fv != null
+        if not has_int and not has_flt { return }
         let nw = vec.words(n)
         let mlt = (mask & 1) as u64
         let meq = ((mask >> 1) & 1) as u64
         let mgt = ((mask >> 2) & 1) as u64
         let tint = json.INT() as u8
         let tflt = json.FLOAT() as u8
+        let xfi = xf
+        if lit_int { xfi = xi as f64 }
         for w in 0..nw {
             let base = w * 64
             let lim = n - base
             if lim > 64 { lim = 64 }
             let bits: u64 = 0
-            if lit_int {
+            if has_int and not has_flt and lit_int {
                 for j in 0..lim {
                     let r = base + j
                     let v = val[r]
+                    let h = (((v < xi) as u64) & mlt) | (((v == xi) as u64) & meq) | (((v > xi) as u64) & mgt)
+                    bits = bits | ((((tag[r] == tint) as u64) & h) << (j as u64))
+                }
+            } else if has_int and not has_flt {
+                for j in 0..lim {
+                    let r = base + j
+                    let v = val[r] as f64
+                    let h = (((v < xfi) as u64) & mlt) | (((v == xfi) as u64) & meq) | (((v > xfi) as u64) & mgt)
+                    bits = bits | ((((tag[r] == tint) as u64) & h) << (j as u64))
+                }
+            } else if not has_int {
+                for j in 0..lim {
+                    let r = base + j
                     let f = fv[r]
-                    let isint = (tag[r] == tint) as u64
-                    let isflt = (tag[r] == tflt) as u64
-                    let xfi = xi as f64
-                    let hi = (((v < xi) as u64) & mlt) | (((v == xi) as u64) & meq) | (((v > xi) as u64) & mgt)
-                    let hf = (((f < xfi) as u64) & mlt) | (((f == xfi) as u64) & meq) | (((f > xfi) as u64) & mgt)
-                    bits = bits | (((isint & hi) | (isflt & hf)) << (j as u64))
+                    let h = (((f < xfi) as u64) & mlt) | (((f == xfi) as u64) & meq) | (((f > xfi) as u64) & mgt)
+                    bits = bits | ((((tag[r] == tflt) as u64) & h) << (j as u64))
                 }
             } else {
                 for j in 0..lim {
                     let r = base + j
-                    let vi = val[r] as f64
+                    let t = tag[r]
+                    let hi = 0 as u64
+                    if lit_int {
+                        let v = val[r]
+                        hi = (((v < xi) as u64) & mlt) | (((v == xi) as u64) & meq) | (((v > xi) as u64) & mgt)
+                    } else {
+                        let vi = val[r] as f64
+                        hi = (((vi < xfi) as u64) & mlt) | (((vi == xfi) as u64) & meq) | (((vi > xfi) as u64) & mgt)
+                    }
                     let f = fv[r]
-                    let isint = (tag[r] == tint) as u64
-                    let isflt = (tag[r] == tflt) as u64
-                    let hi = (((vi < xf) as u64) & mlt) | (((vi == xf) as u64) & meq) | (((vi > xf) as u64) & mgt)
-                    let hf = (((f < xf) as u64) & mlt) | (((f == xf) as u64) & meq) | (((f > xf) as u64) & mgt)
-                    bits = bits | (((isint & hi) | (isflt & hf)) << (j as u64))
+                    let hf = (((f < xfi) as u64) & mlt) | (((f == xfi) as u64) & meq) | (((f > xfi) as u64) & mgt)
+                    bits = bits | (((((t == tint) as u64) & hi) | (((t == tflt) as u64) & hf)) << (j as u64))
                 }
             }
             out[w] = bits
@@ -473,7 +495,7 @@ fn leaf_bits_base(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
                 return out
             }
             let lit_int = kind == json.INT()
-            scan_num(tag, val, n, lit_int, query.nget(p, nd, query.S_IV()), query.lit_float(p, nd), op_mask(cop), out)
+            scan_num(col, n, lit_int, query.nget(p, nd, query.S_IV()), query.lit_float(p, nd), op_mask(cop), out)
             return out
         }
     }
@@ -858,17 +880,16 @@ fn add_terms(c *store.Coll, tp *u8, toks *vec.V64, from i64, to i64, wide bool, 
 
 // ค้นข้อความ: คืนแถวที่ดีที่สุดเรียงตามคะแนน [skip, skip+take)
 // *total = จำนวนที่ match ทั้งหมด, scores_out = คะแนน (f64 bits) ของแต่ละแถวที่คืน
-fn search(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *vec.V64, estimate *i64) *vec.V64 {
+fn search(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *f64, estimate *i64) *vec.V64 {
     unsafe {
         // รอบแรกตรวจซ้ำเฉพาะผลลัพธ์อันดับต้น (เร็ว) — ถ้าไม่พอค่อยตรวจทุกแถว
         let r = search_pass(c, q, qn, filter, skip, take, total, scores_out, estimate, false)
         if r != null { return r }
-        vec.clear64(scores_out)
         return search_pass(c, q, qn, filter, skip, take, total, scores_out, estimate, true)
     }
 }
 
-fn search_pass(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *vec.V64, estimate *i64, full bool) *vec.V64 {
+fn search_pass(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *f64, estimate *i64, full bool) *vec.V64 {
     unsafe {
         *estimate = 0
         let n = (*c).n
@@ -1071,11 +1092,8 @@ fn search_pass(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, to
         }
         let s2 = skip
         while s2 < got {
+            scores_out[vec.len64(out)] = score[best[fin[s2]]]
             vec.push64(out, rowmap[fin[s2]])
-            let bits: i64 = 0
-            let fp = (&bits) as *f64
-            fp[0] = score[best[fin[s2]]]
-            vec.push64(scores_out, bits)
             s2 += 1
         }
         sys.release(fin as *u8)
