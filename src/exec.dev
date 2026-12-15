@@ -16,14 +16,14 @@ use engine
 use conn
 use help
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64 }
 
 struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; fields *vec.V64 }
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(144) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0)
+        let d = sys.alloc(192) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0)
         return d
     }
 }
@@ -215,7 +215,8 @@ fn log_cmd(db *DB, p *u8, n i64) { log_entry(db, p, n, true) }
 // flatten=false ใช้กับก้อน transaction ที่แต่ละคำสั่งคั่นด้วย newline อยู่แล้ว
 fn log_entry(db *DB, p *u8, n i64, flatten bool) {
     unsafe {
-        if (*db).logging == 0 or (*db).wal < 0 { return }
+        if (*db).logging == 0 { return }
+        if (*db).wal < 0 and vec.len64((*db).replicas) == 0 { return }
         let line = sys.alloc(n + 1)
         for i in 0..n {
             let ch = p[i]
@@ -223,12 +224,16 @@ fn log_entry(db *DB, p *u8, n i64, flatten bool) {
         }
         line[n] = 10 as u8
         sys.wlock((*db).walk)
-        sys.fwrite_all((*db).wal as i32, line, n + 1)
-        (*db).dirty = 1
-        (*db).writes += 1
-        if (*db).sync == 2 {
-            sys.fsync((*db).wal as i32)
-            (*db).dirty = 0
+        // replication: ส่งตามลำดับเดียวกับ WAL (ถือ walk lock อยู่)
+        for i in 0..vec.len64((*db).replicas) { conn.push_line(vec.get64((*db).replicas, i) as *conn.Conn, line, n + 1) }
+        if (*db).wal >= 0 {
+            sys.fwrite_all((*db).wal as i32, line, n + 1)
+            (*db).dirty = 1
+            (*db).writes += 1
+            if (*db).sync == 2 {
+                sys.fsync((*db).wal as i32)
+                (*db).dirty = 0
+            }
         }
         sys.wunlock((*db).walk)
         sys.release(line)
@@ -1503,7 +1508,7 @@ fn render_body(c *store.Coll, row i64, out *buf.Buf) {
 }
 
 // เขียนสถานะปัจจุบันของทุก collection เป็นคำสั่ง _put (ผู้เรียกต้องถือ lock ของทุก collection แล้ว)
-fn write_snapshot(db *DB, fd i32, nc i64) i64 {
+fn write_snapshot(db *DB, fd i32, nc i64, sink *conn.Conn) i64 {
     unsafe {
         let written = 0
         let b = buf.make(1 << 20)
@@ -1530,13 +1535,13 @@ fn write_snapshot(db *DB, fd i32, nc i64) i64 {
                         written += 1
                     }
                     if buf.len(b) > (1 << 20) - 65536 {
-                        sys.fwrite_all(fd, buf.ptr(b), buf.len(b))
+                        if sink != null { conn.append(sink, buf.ptr(b), buf.len(b)) } else { sys.fwrite_all(fd, buf.ptr(b), buf.len(b)) }
                         buf.clear(b)
                     }
                 }
             }
         }
-        sys.fwrite_all(fd, buf.ptr(b), buf.len(b))
+        if sink != null { conn.append(sink, buf.ptr(b), buf.len(b)) } else { sys.fwrite_all(fd, buf.ptr(b), buf.len(b)) }
         buf.free(b)
         return written
     }
@@ -1596,7 +1601,7 @@ fn cmd_backup(db *DB, cmd *query.Cmd, out *buf.Buf) {
             sys.rlock((*db).lock)
             let nc = vec.len64((*db).colls)
             for i in 0..nc { sys.rlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
-            let written = write_snapshot(db, fd, nc)
+            let written = write_snapshot(db, fd, nc, null as *conn.Conn)
             for i in 0..nc { sys.runlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
             sys.runlock((*db).lock)
             sys.fsync(fd)
@@ -1630,7 +1635,7 @@ fn cmd_compact(db *DB, out *buf.Buf) {
             let main = path(db, "")
             let old = path(db, ".old")
             let fd = sys.fopen_write(tmp)
-            written = write_snapshot(db, fd, nc)
+            written = write_snapshot(db, fd, nc, null as *conn.Conn)
             sys.fsync(fd)
             sys.fclose(fd)
             sys.fclose((*db).wal as i32)
@@ -1837,6 +1842,68 @@ fn cmd_commit(db *DB, cn *conn.Conn, out *buf.Buf) {
     }
 }
 
+// ---------- replication (leader) ----------
+//
+// follower ส่ง "_replicate" แล้วได้: snapshot ของทุก collection (คำสั่ง _put) ตามด้วย
+// ทุก entry ที่เขียน WAL หลังจากนั้นแบบ realtime ในลำดับเดียวกัน (ก้อน transaction ส่งทั้งก้อน)
+
+fn cmd_replicate(db *DB, cn *conn.Conn, out *buf.Buf) {
+    unsafe {
+        if cn == null or (*cn).mode != conn.LINE() {
+            fail(out, "replication needs a TCP line-protocol connection")
+            return
+        }
+        if (*db).replica != 0 {
+            fail(out, "this server is itself a replica; replicate from the leader")
+            return
+        }
+        let hello = "{\"ok\":true,\"replicating\":true}\n"
+        sys.rlock((*db).lock)
+        let nc = vec.len64((*db).colls)
+        for i in 0..nc { sys.rlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
+        conn.append(cn, sys.sptr(hello), sys.slen(hello))
+        let written = write_snapshot(db, -1 as i32, nc, cn)
+        sys.wlock((*db).walk)
+        vec.push64((*db).replicas, cn as i64)
+        sys.wunlock((*db).walk)
+        for i in 0..nc { sys.runlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
+        sys.runlock((*db).lock)
+        buf.text(out, "{\"ok\":true,\"snapshot_documents\":")
+        buf.num(out, written)
+    }
+}
+
+// เรียกโดย server ตอนปิด connection
+fn drop_replica(db *DB, cn *conn.Conn) {
+    unsafe {
+        sys.wlock((*db).walk)
+        let r = (*db).replicas
+        let i = 0
+        while i < vec.len64(r) {
+            if vec.get64(r, i) == (cn as i64) { vec.swap_remove64(r, i) } else { i += 1 }
+        }
+        sys.wunlock((*db).walk)
+    }
+}
+
+fn cmd_ping(db *DB, out *buf.Buf) {
+    unsafe {
+        buf.text(out, "{\"ok\":true,\"pong\":true,\"role\":")
+        if (*db).replica != 0 {
+            buf.text(out, "\"replica\",\"leader\":")
+            buf.jstr(out, (*db).leader, (*db).leadern)
+            if (*db).rup != 0 { buf.text(out, ",\"connected\":true") } else { buf.text(out, ",\"connected\":false") }
+            buf.text(out, ",\"applied\":")
+            buf.num(out, (*db).rapplied)
+        } else {
+            buf.text(out, "\"leader\",\"replicas\":")
+            sys.rlock((*db).walk)
+            buf.num(out, vec.len64((*db).replicas))
+            sys.runlock((*db).walk)
+        }
+    }
+}
+
 // ---------- auth ----------
 
 // เทียบแบบใช้เวลาคงที่ (ไม่รั่วข้อมูลผ่านเวลา)
@@ -1866,7 +1933,7 @@ fn required(k i64) i64 {
     if k == query.INSERT() or k == query.UPSERT() or k == query.UPDATE() or k == query.DELETE() { return 2 }
     if k == query.PUT() or k == query.DROP() or k == query.COMPACT() { return 2 }
     if k == query.BEGIN() or k == query.COMMIT() or k == query.ROLLBACK() { return 2 }
-    if k == query.BACKUP() { return 2 }
+    if k == query.BACKUP() or k == query.REPLICATE() { return 2 }
     return 1
 }
 
@@ -1920,6 +1987,12 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
                 buf.text(out, "send 'auth <token>' first (HTTP: header Authorization: Bearer <token>)")
             }
             hint_end(out)
+        } else if (*db).replica != 0 and cn != null and required((*cmd).kind) == 2 and (*cmd).kind != query.BACKUP() {
+            fail(out, "this server is a read-only replica")
+            hint_begin(out)
+            buf.text(out, "send writes to the leader at ")
+            inner(out, (*db).leader, (*db).leadern)
+            hint_end(out)
         } else if cn != null and (*cn).intx != 0 and tx_forbidden((*cmd).kind) {
             fail(out, "not allowed inside a transaction")
             hint_begin(out)
@@ -1962,7 +2035,8 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             if k == query.DESCRIBE() { cmd_describe(db, cmd, out) }
             if k == query.COMPACT() { cmd_compact(db, out) }
             if k == query.BACKUP() { cmd_backup(db, cmd, out) }
-            if k == query.PING() { buf.text(out, "{\"ok\":true,\"pong\":true") }
+            if k == query.PING() { cmd_ping(db, out) }
+            if k == query.REPLICATE() { cmd_replicate(db, cn, out) }
             if k == query.HELP() {
                 buf.text(out, "{\"ok\":true,\"help\":")
                 let h = help.text()

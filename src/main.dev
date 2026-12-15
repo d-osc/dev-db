@@ -13,6 +13,7 @@ use exec
 use server
 use bench
 use mcp
+use repl
 
 fn VERSION() str { return "0.1.0" }
 
@@ -112,6 +113,7 @@ fn usage() {
         sys.out("usage:\n")
         sys.out("  devdb serve  [--port 7070] [--host 127.0.0.1] [--data ./data] [--workers 8]\n")
         sys.out("               [--sync interval|always|off] [--memory] [--token T] [--read-token R]\n")
+        sys.out("               [--replica-of host:port] [--leader-token T]   read-only replica\n")
         sys.out("  (shell, mcp and load accept --token T to authenticate)\n")
         sys.out("  devdb shell  [--port 7070] [--host 127.0.0.1]     interactive / pipe commands\n")
         sys.out("  devdb bench  [--rows 1000000] [--threads 8]      in-process engine benchmark\n")
@@ -149,7 +151,32 @@ fn cmd_serve(o *Opts) i32 {
         }
         sys.net_init()
         let info = buf.make(256)
-        if flag(o, "--memory") {
+        let rpi = opt(o, "--replica-of")
+        if rpi >= 0 {
+            // host:port ของ leader
+            let lp = arg_ptr(o, rpi)
+            let ln = arg_len(o, rpi)
+            let colon = ln - 1
+            while colon > 0 and lp[colon] != (58 as u8) { colon -= 1 }
+            let lip = -1
+            if colon > 0 { lip = parse_ip(lp, colon) }
+            let lport = to_int(lp + colon + 1, ln - colon - 1, -1)
+            if lip < 0 or lport <= 0 { sys.die("devdb: --replica-of needs host:port, e.g. 127.0.0.1:7070") }
+            (*db).replica = 1
+            (*db).leader = sys.cstr(lp, ln)
+            (*db).leadern = ln
+            let lti = opt(o, "--leader-token")
+            let ltp = null as *u8
+            let ltn = 0
+            if lti >= 0 {
+                ltp = arg_ptr(o, lti)
+                ltn = arg_len(o, lti)
+            }
+            repl.start(db, lip, lport, ltp, ltn)
+            buf.text(info, "storage: read-only replica of ")
+            buf.bytes(info, lp, ln)
+            buf.text(info, " (memory; full resync from the leader on every connect)\n")
+        } else if flag(o, "--memory") {
             buf.text(info, "storage: memory only (no WAL)\n")
         } else {
             let di = opt(o, "--data")

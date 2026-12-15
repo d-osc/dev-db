@@ -58,6 +58,21 @@ fn push_event(c *Conn, p *u8, n i64) {
     }
 }
 
+// ส่งหนึ่งบรรทัดของ replication stream (เพดาน 1 GB ต่อ follower ที่ตามไม่ทัน)
+fn push_line(c *Conn, p *u8, n i64) {
+    unsafe {
+        sys.wlock((*c).lock)
+        let o = (*c).outb
+        if buf.len(o) > 1073741824 {
+            (*c).closing = 1
+        } else {
+            buf.bytes(o, p, n)
+        }
+        sys.wunlock((*c).lock)
+        wake(c)
+    }
+}
+
 fn append(c *Conn, p *u8, n i64) {
     unsafe {
         sys.wlock((*c).lock)

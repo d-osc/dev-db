@@ -32,6 +32,7 @@ fn BEGIN() i64 { return 20 }
 fn COMMIT() i64 { return 21 }
 fn ROLLBACK() i64 { return 22 }
 fn BACKUP() i64 { return 23 }
+fn REPLICATE() i64 { return 24 }
 
 // ---- node ของ predicate (แต่ละ node มี 12 ช่อง i64) ----
 fn NS() i64 { return 12 }
@@ -831,6 +832,10 @@ fn parse_inner(c *Cmd, l *json.Lex) bool {
         }
         if kw(l, "compact") {
             (*c).kind = COMPACT()
+            return true
+        }
+        if kw(l, "_replicate") {
+            (*c).kind = REPLICATE()
             return true
         }
         if kw(l, "_put") {

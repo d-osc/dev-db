@@ -507,9 +507,10 @@ fn read_conn(c *conn.Conn) {
     }
 }
 
-fn close_conn(c *conn.Conn) {
+fn close_conn(db *exec.DB, c *conn.Conn) {
     unsafe {
         exec.drop_conn_subs(c)
+        exec.drop_replica(db, c)
         unsafe { sys.sock_close((*c).sock) }
         conn.free(c)
     }
@@ -568,7 +569,7 @@ fn worker_loop(w *Worker) i64 {
                 let done = (*c).closing == 1 or ((*c).closing == 2 and pending(c) == 0)
                 if done {
                     vec.swap_remove64(conns, i)
-                    close_conn(c)
+                    close_conn((*w).db, c)
                 } else {
                     i += 1
                 }

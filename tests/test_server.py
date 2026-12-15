@@ -144,7 +144,7 @@ def run_tests(data):
     print("TCP line protocol")
     c = Client()
     r = c.q("ping")
-    check("ping", r == {"ok": True, "pong": True, "took_us": r["took_us"]}, r)
+    check("ping", r["ok"] and r["pong"] and r["role"] == "leader", r)
     r = c.q('insert users {"name":"Ann","age":31,"city":"BKK","bio":"loves fast databases"}')
     check("insert one", r["ok"] and r["id"] == 1, r)
     r = c.q('insert users [{"name":"Bo","age":40,"city":"CNX","tags":["x","y"]},'

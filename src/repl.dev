@@ -1,0 +1,147 @@
+// repl.dev — replication ฝั่ง follower
+//
+//   devdb serve --port 7071 --replica-of 127.0.0.1:7070 [--leader-token T]
+//
+// follower เก็บข้อมูลในหน่วยความจำ ทุกครั้งที่ต่อ leader ได้ จะล้างข้อมูลแล้วรับ snapshot ใหม่
+// จากนั้นใช้ทุก entry ที่ leader เขียนตามลำดับ (ก้อน transaction ใช้ commit เดียวกับ leader จึงเห็นพร้อมกัน)
+// client อ่าน / search / watch บน follower ได้ แต่เขียนไม่ได้
+use sys
+use buf
+use vec
+use strmap
+use conn
+use exec
+
+fn reset_all(db *exec.DB) {
+    unsafe {
+        let names = vec.new64(8)
+        sys.rlock((*db).lock)
+        for i in 0..strmap.count((*db).names) { vec.push64(names, i) }
+        let cmds = buf.make(256)
+        for i in 0..vec.len64(names) {
+            buf.text(cmds, "drop `")
+            buf.bytes(cmds, strmap.at((*db).names, i), strmap.size((*db).names, i))
+            buf.text(cmds, "`\n")
+        }
+        sys.runlock((*db).lock)
+        let out = buf.make(256)
+        let p = buf.ptr(cmds)
+        let s = 0
+        for i in 0..buf.len(cmds) {
+            if p[i] == (10 as u8) {
+                buf.clear(out)
+                exec.run(db, null as *conn.Conn, p + s, i - s, out)
+                s = i + 1
+            }
+        }
+        buf.free(out)
+        buf.free(cmds)
+        vec.free64(names)
+    }
+}
+
+fn starts_with(p *u8, n i64, s str) bool {
+    let m = sys.slen(s)
+    return n >= m and sys.eq_bytes(p, m, sys.sptr(s), m)
+}
+
+fn contains(p *u8, n i64, s str) bool {
+    unsafe {
+        let m = sys.slen(s)
+        let i = 0
+        while i + m <= n {
+            if sys.eq_bytes(p + i, m, sys.sptr(s), m) { return true }
+            i += 1
+        }
+        return false
+    }
+}
+
+fn follow(db *exec.DB, ip i64, port i64, tok *u8, tokn i64) i64 {
+    unsafe {
+        let fake = conn.make(sys.INVALID(), 0, sys.INVALID(), -1)
+        let rb = buf.make(1 << 20)
+        let out = buf.make(4096)
+        let warned = false
+        while true {
+            let s = sys.tcp_connect_auth(ip, port, tok, tokn)
+            if s == sys.INVALID() {
+                (*db).rup = 0
+                if not warned {
+                    sys.err("devdb replica: cannot reach the leader, retrying every second\n")
+                    warned = true
+                }
+                sys.sleep_ms(1000)
+                continue
+            }
+            sys.send_all(s, sys.sptr("_replicate\n"), 11)
+            reset_all(db)
+            (*db).rapplied = 0
+            (*fake).intx = 0
+            buf.clear(rb)
+            let fatal = false
+            while not fatal {
+                buf.reserve(rb, 1 << 20)
+                let r = sys.sock_recv(s, buf.ptr(rb) + buf.len(rb), 1 << 20)
+                if r <= 0 { break }
+                (*rb).len += r
+                let p = buf.ptr(rb)
+                let n = buf.len(rb)
+                let st = 0
+                let i = 0
+                while i < n and not fatal {
+                    if p[i] == (10 as u8) {
+                        let lp = p + st
+                        let ln = i - st
+                        if ln > 0 {
+                            buf.clear(out)
+                            if lp[0] == (123 as u8) {
+                                // คำตอบควบคุมจาก leader
+                                if contains(lp, ln, "\"ok\":false") {
+                                    sys.err("devdb replica: the leader refused replication: ")
+                                    sys.stderr_write(lp, ln)
+                                    sys.err("\n")
+                                    fatal = true
+                                } else if contains(lp, ln, "\"replicating\":true") {
+                                    (*db).rup = 1
+                                    warned = false
+                                    sys.err("devdb replica: connected to the leader, receiving snapshot\n")
+                                }
+                            } else if ln == 5 and starts_with(lp, ln, "begin") {
+                                exec.cmd_begin(fake, out)
+                            } else if ln == 6 and starts_with(lp, ln, "commit") {
+                                exec.cmd_commit(db, fake, out)
+                                (*db).rapplied += 1
+                            } else if (*fake).intx != 0 {
+                                exec.tx_queue(fake, lp, ln)
+                            } else {
+                                exec.run(db, null as *conn.Conn, lp, ln, out)
+                                (*db).rapplied += 1
+                            }
+                        }
+                        st = i + 1
+                    }
+                    i += 1
+                }
+                buf.consume(rb, st)
+            }
+            sys.sock_close(s)
+            (*db).rup = 0
+            if fatal { sys.sleep_ms(5000) } else { sys.sleep_ms(1000) }
+        }
+        return 0
+    }
+}
+
+fn follow_entry(dbp i64, ip i64, port i64, tok i64, tokn i64) i64 {
+    unsafe { return follow(dbp as *exec.DB, ip, port, tok as *u8, tokn) }
+}
+
+// เริ่ม thread ของ follower — leader อยู่ในรูป "host:port"
+fn start(db *exec.DB, ip i64, port i64, tok *u8, tokn i64) {
+    unsafe {
+        let dbp = db as i64
+        let tp = tok as i64
+        let t = spawn(fn() i64 { return follow_entry(dbp, ip, port, tp, tokn) })
+    }
+}
