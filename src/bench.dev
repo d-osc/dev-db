@@ -1,5 +1,5 @@
 // bench.dev — benchmark ของ engine (ภายใน process) และ load test ผ่าน network
-use sys
+use "os/sys"
 use buf
 use vec
 use exec

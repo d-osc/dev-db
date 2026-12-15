@@ -6,6 +6,7 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 New-Item -ItemType Directory -Force bin | Out-Null
 $flags = @(
+  "--module-dir", "os=src/platform/windows",
   "--cflag", "-DWIN32_LEAN_AND_MEAN",
   "--cflag", "-Dsys_open=_open", "--cflag", "-Dsys_read=_read", "--cflag", "-Dsys_write=_write",
   "--cflag", "-Dsys_close=_close", "--cflag", "-Dsys_commit=_commit", "--cflag", "-Dsys_lseek=_lseeki64",

@@ -4,7 +4,7 @@
 //
 // อ่าน JSON-RPC ทีละบรรทัดจาก stdin แล้วส่งคำสั่ง DQL ไปยัง devdb server ที่รันอยู่
 // tools: devdb_query (รันคำสั่ง DQL ใดก็ได้), devdb_schema (collection + ฟิลด์ทั้งหมด)
-use sys
+use "os/sys"
 use buf
 use vec
 use json

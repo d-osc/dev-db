@@ -5,7 +5,7 @@
 // follower เก็บข้อมูลในหน่วยความจำ ทุกครั้งที่ต่อ leader ได้ จะล้างข้อมูลแล้วรับ snapshot ใหม่
 // จากนั้นใช้ทุก entry ที่ leader เขียนตามลำดับ (ก้อน transaction ใช้ commit เดียวกับ leader จึงเห็นพร้อมกัน)
 // client อ่าน / search / watch บน follower ได้ แต่เขียนไม่ได้
-use sys
+use "os/sys"
 use buf
 use vec
 use strmap

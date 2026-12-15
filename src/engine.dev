@@ -7,7 +7,7 @@
 //     ใน loop ให้ C compiler vectorize ได้) แล้วรวมด้วย AND/OR/NOT ระดับ word
 //  3. contains/prefix/ช่วงของ string → ทดสอบกับ dictionary ครั้งเดียวต่อค่าที่ไม่ซ้ำ
 //     แล้ว scan คอลัมน์ด้วย bitmap ของ dictionary id
-use sys
+use "os/sys"
 use buf
 use vec
 use strmap

@@ -1,7 +1,7 @@
 // strmap.dev — dictionary ของสตริง (string interning)
 // สตริงแต่ละค่าได้ id หนาแน่น 0..count-1 ตามลำดับที่เพิ่ม
 // ใช้เป็น dictionary encoding ของคอลัมน์ ชื่อฟิลด์ ชื่อ collection และ token ของ full-text
-use sys
+use "os/sys"
 use buf
 use vec
 

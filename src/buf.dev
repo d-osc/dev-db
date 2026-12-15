@@ -1,5 +1,5 @@
 // buf.dev — growable byte buffer + การเขียน JSON/ตัวเลข
-use sys
+use "os/sys"
 
 struct Buf { p *u8; len i64; cap i64 }
 

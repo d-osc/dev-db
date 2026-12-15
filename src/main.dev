@@ -6,7 +6,7 @@
 //   devdb load   [--port 7070] [--clients 64] [--seconds 5] [--query "..."]   load test ผ่าน network
 //   devdb mcp    [--port 7070]                         MCP server (stdio) สำหรับ AI agent
 //   devdb version | help
-use sys
+use "os/sys"
 use buf
 use vec
 use exec

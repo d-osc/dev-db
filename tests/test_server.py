@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "bin", "devdb.exe")
+EXE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "bin", "devdb.exe" if os.name == "nt" else "devdb")
 PORT = 17070 + os.getpid() % 1000
 
 passed = 0

@@ -414,6 +414,26 @@ fn udp_poke(s u64, port i64) {
     }
 }
 
+// ---------- poll (WSAPoll: pollfd ขนาด 16 ไบต์ = SOCKET u64, events i16, revents i16) ----------
+
+fn pfd_size() i64 { return 16 }
+
+fn pfd_set(fds *u8, i i64, s u64, want_write bool) {
+    unsafe {
+        let e = fds + i * 16
+        (e as *u64)[0] = s
+        let ev = 256                       // POLLRDNORM
+        if want_write { ev = ev | 16 }     // POLLWRNORM
+        ((e + 8) as *i16)[0] = ev as i16
+        ((e + 10) as *i16)[0] = 0 as i16
+    }
+}
+
+// อ่านได้ / ปิดแล้ว / error (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL)
+fn pfd_readable(fds *u8, i i64) bool {
+    unsafe { return ((((fds + i * 16 + 10) as *i16)[0] as i64) & (256 | 1 | 2 | 4)) != 0 }
+}
+
 fn poll(fds *u8, n i64, timeout i64) i64 {
     unsafe { return WSAPoll(fds, n as u32, timeout as i32) as i64 }
 }

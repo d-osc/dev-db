@@ -6,7 +6,7 @@
 //                  อ่านคำสั่ง → รัน → เขียนคำตอบ ภายใน thread เดียวกัน (อ่านขนานกันได้ทุก worker)
 //   flusher      : fsync WAL ทุก 100ms (โหมด sync=interval)
 // event realtime จาก writer ถูกต่อท้าย outb ของ connection ปลายทางแล้ว "ปลุก" worker ด้วย UDP
-use sys
+use "os/sys"
 use buf
 use vec
 use conn
@@ -16,14 +16,12 @@ use ui
 
 struct Worker { id i64; wake u64; port i64; lock *u8; inbox *vec.V64; conns *vec.V64; fds *u8; fdcap i64; db *exec.DB; resp *buf.Buf; sender u64 }
 
-fn POLLRD() i64 { return 256 }
-fn POLLWR() i64 { return 16 }
 
 fn worker_make(id i64, db *exec.DB, sender u64) *Worker {
     unsafe {
         let w = sys.alloc(88) as *Worker
         let wake = sys.udp_wake_socket()
-        *w = Worker(id, wake, sys.udp_port(wake), sys.lock_new(), vec.new64(16), vec.new64(64), sys.zalloc(16 * 64), 64, db, buf.make(65536), sender)
+        *w = Worker(id, wake, sys.udp_port(wake), sys.lock_new(), vec.new64(16), vec.new64(64), sys.zalloc(sys.pfd_size() * 64), 64, db, buf.make(65536), sender)
         return w
     }
 }
@@ -530,30 +528,22 @@ fn worker_loop(w *Worker) i64 {
             if nc + 1 > (*w).fdcap {
                 let cap = (nc + 1) * 2
                 sys.release((*w).fds)
-                (*w).fds = sys.zalloc(cap * 16)
+                (*w).fds = sys.zalloc(cap * sys.pfd_size())
                 (*w).fdcap = cap
             }
             let fds = (*w).fds
-            ((fds) as *u64)[0] = (*w).wake
-            ((fds + 8) as *i16)[0] = POLLRD() as i16
-            ((fds + 10) as *i16)[0] = 0 as i16
+            sys.pfd_set(fds, 0, (*w).wake, false)
             for i in 0..nc {
                 let c = vec.get64(conns, i) as *conn.Conn
-                let e = fds + (i + 1) * 16
-                (e as *u64)[0] = (*c).sock
-                let ev = POLLRD()
-                if pending(c) > 0 { ev = ev | POLLWR() }
-                ((e + 8) as *i16)[0] = ev as i16
-                ((e + 10) as *i16)[0] = 0 as i16
+                sys.pfd_set(fds, i + 1, (*c).sock, pending(c) > 0)
             }
             sys.poll(fds, nc + 1, 1000)
-            if (((fds + 10) as *i16)[0] as i64) != 0 {
+            if sys.pfd_readable(fds, 0) {
                 while sys.sock_recv((*w).wake, drain, 64) > 0 { }
             }
             for i in 0..nc {
                 let c = vec.get64(conns, i) as *conn.Conn
-                let re = (((fds + (i + 1) * 16 + 10) as *i16)[0] as i64)
-                if (re & (POLLRD() | 1 | 2 | 4)) != 0 and (*c).closing == 0 {
+                if sys.pfd_readable(fds, i + 1) and (*c).closing == 0 {
                     read_conn(c)
                     if (*c).mode == conn.UNKNOWN() { detect(c) }
                     if (*c).mode == conn.LINE() { process_lines(w, c) }

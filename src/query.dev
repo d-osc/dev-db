@@ -3,7 +3,7 @@
 // ออกแบบให้คนและ AI agent เขียนได้ในบรรทัดเดียว เช่น
 //   find users where age >= 18 and city = "BKK" order by age desc limit 10
 // รายละเอียดไวยากรณ์ทั้งหมดอยู่ใน help ของ exec.dev และ docs/DQL.md
-use sys
+use "os/sys"
 use buf
 use vec
 use json

@@ -2,7 +2,7 @@
 //
 // outb ถูกเขียนได้จากหลาย thread (คำตอบของ worker เอง + event realtime จาก writer)
 // จึงต้องถือ lock ทุกครั้งที่แตะ outb
-use sys
+use "os/sys"
 use buf
 use vec
 

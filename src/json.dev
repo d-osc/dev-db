@@ -1,5 +1,5 @@
 // json.dev — JSON scanner แบบ zero-copy สำหรับเอกสารและ literal ใน DQL
-use sys
+use "os/sys"
 use buf
 
 // ชนิดค่า (ใช้ร่วมกับ tag ของคอลัมน์)

@@ -6,7 +6,7 @@
 // string ทุกค่าถูก dictionary-encode ต่อคอลัมน์ → การเทียบ "=" เหลือแค่เทียบเลข
 // และแต่ละ dictionary id มี posting list ของแถว → filter ด้วย "=" แทบไม่ต้อง scan
 // full-text index: token → posting list (มี tf ซ้ำตามจำนวนครั้งที่พบ)
-use sys
+use "os/sys"
 use buf
 use vec
 use strmap

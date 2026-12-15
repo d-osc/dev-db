@@ -1,7 +1,7 @@
 // vec.dev — growable vectors บนหน่วยความจำดิบ
 //   V64: i64 (ใช้เก็บ pointer/ค่าทั่วไป)
 //   V32: u32 (posting list ของ index ประหยัดหน่วยความจำครึ่งหนึ่ง)
-use sys
+use "os/sys"
 
 struct V64 { d *i64; len i64; cap i64 }
 struct V32 { d *u32; len i64; cap i64 }

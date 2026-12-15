@@ -4,7 +4,7 @@
 //   db.lock      : catalog ของ collection (อ่านพร้อมกันได้)
 //   coll.lock    : อ่านพร้อมกันได้หลาย thread / เขียนทีละหนึ่ง (SRW lock)
 //   db.walk      : ลำดับการเขียน WAL — ถือหลัง coll.lock เสมอ (coll → wal)
-use sys
+use "os/sys"
 use buf
 use vec
 use strmap
