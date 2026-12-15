@@ -1,0 +1,133 @@
+// vec.dev — growable vectors บนหน่วยความจำดิบ
+//   V64: i64 (ใช้เก็บ pointer/ค่าทั่วไป)
+//   V32: u32 (posting list ของ index ประหยัดหน่วยความจำครึ่งหนึ่ง)
+use sys
+
+struct V64 { d *i64; len i64; cap i64 }
+struct V32 { d *u32; len i64; cap i64 }
+
+fn new64(cap i64) *V64 {
+    unsafe {
+        let v = sys.alloc(24) as *V64
+        let c = cap
+        if c < 4 { c = 4 }
+        *v = V64(sys.alloc(c * 8) as *i64, 0, c)
+        return v
+    }
+}
+
+fn free64(v *V64) {
+    unsafe {
+        sys.release((*v).d as *u8)
+        sys.release(v as *u8)
+    }
+}
+
+fn push64(v *V64, x i64) {
+    unsafe {
+        if (*v).len == (*v).cap {
+            let c = (*v).cap * 2
+            (*v).d = sys.grow((*v).d as *u8, c * 8) as *i64
+            (*v).cap = c
+        }
+        (*v).d[(*v).len] = x
+        (*v).len += 1
+    }
+}
+
+fn len64(v *V64) i64 { unsafe { return (*v).len } }
+fn get64(v *V64, i i64) i64 { unsafe { return (*v).d[i] } }
+fn set64(v *V64, i i64, x i64) { unsafe { (*v).d[i] = x } }
+fn data64(v *V64) *i64 { unsafe { return (*v).d } }
+fn clear64(v *V64) { unsafe { (*v).len = 0 } }
+
+fn pop64(v *V64) i64 {
+    unsafe {
+        (*v).len -= 1
+        return (*v).d[(*v).len]
+    }
+}
+
+// ลบสมาชิกตำแหน่ง i โดยย้ายตัวสุดท้ายมาแทน (ไม่รักษาลำดับ)
+fn swap_remove64(v *V64, i i64) {
+    unsafe {
+        (*v).len -= 1
+        (*v).d[i] = (*v).d[(*v).len]
+    }
+}
+
+fn new32(cap i64) *V32 {
+    unsafe {
+        let v = sys.alloc(24) as *V32
+        let c = cap
+        if c < 2 { c = 2 }
+        *v = V32(sys.alloc(c * 4) as *u32, 0, c)
+        return v
+    }
+}
+
+fn free32(v *V32) {
+    unsafe {
+        sys.release((*v).d as *u8)
+        sys.release(v as *u8)
+    }
+}
+
+fn push32(v *V32, x i64) {
+    unsafe {
+        if (*v).len == (*v).cap {
+            let c = (*v).cap * 2
+            (*v).d = sys.grow((*v).d as *u8, c * 4) as *u32
+            (*v).cap = c
+        }
+        (*v).d[(*v).len] = x as u32
+        (*v).len += 1
+    }
+}
+
+fn len32(v *V32) i64 { unsafe { return (*v).len } }
+fn get32(v *V32, i i64) i64 { unsafe { return (*v).d[i] as i64 } }
+fn data32(v *V32) *u32 { unsafe { return (*v).d } }
+fn clear32(v *V32) { unsafe { (*v).len = 0 } }
+
+fn last32(v *V32) i64 {
+    unsafe {
+        if (*v).len == 0 { return -1 }
+        return (*v).d[(*v).len - 1] as i64
+    }
+}
+
+// ---------- bitmap (u64 words) ----------
+
+fn words(n i64) i64 { return (n + 63) / 64 }
+
+fn bits_new(n i64) *u64 { unsafe { return sys.zalloc(words(n) * 8 + 8) as *u64 } }
+
+fn bit_set(b *u64, i i64) {
+    unsafe { b[i >> 6] = b[i >> 6] | ((1 as u64) << ((i & 63) as u64)) }
+}
+
+fn bit_clear(b *u64, i i64) {
+    unsafe { b[i >> 6] = b[i >> 6] & (~((1 as u64) << ((i & 63) as u64))) }
+}
+
+fn bit_get(b *u64, i i64) bool {
+    unsafe { return ((b[i >> 6] >> ((i & 63) as u64)) & (1 as u64)) != (0 as u64) }
+}
+
+fn popcount(x u64) i64 {
+    unsafe {
+        let v = x
+        v = v - ((v >> (1 as u64)) & (0x5555555555555555 as u64))
+        v = (v & (0x3333333333333333 as u64)) + ((v >> (2 as u64)) & (0x3333333333333333 as u64))
+        v = (v + (v >> (4 as u64))) & (0x0F0F0F0F0F0F0F0F as u64)
+        return ((v * (0x0101010101010101 as u64)) >> (56 as u64)) as i64
+    }
+}
+
+fn ctz(x u64) i64 {
+    unsafe {
+        // จำนวนบิต 0 ด้านขวา (x != 0)
+        return popcount((x & ((0 as u64) - x)) - (1 as u64))
+    }
+}

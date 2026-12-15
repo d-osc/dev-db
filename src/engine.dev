@@ -1,0 +1,1051 @@
+// engine.dev — ตัวประมวลผล filter / sort / search
+//
+// กลยุทธ์ความเร็ว:
+//  1. ถ้าเงื่อนไขมี "field = string" หรือ "id = n" ที่ selectivity สูง
+//     → ใช้ posting list ของ dictionary เป็นผู้สมัคร แล้วตรวจทีละแถว (O(ผลลัพธ์))
+//  2. ไม่เช่นนั้น → ประเมินเป็น bitmap ทีละคอลัมน์ (scan แบบ columnar ไม่มี branch
+//     ใน loop ให้ C compiler vectorize ได้) แล้วรวมด้วย AND/OR/NOT ระดับ word
+//  3. contains/prefix/ช่วงของ string → ทดสอบกับ dictionary ครั้งเดียวต่อค่าที่ไม่ซ้ำ
+//     แล้ว scan คอลัมน์ด้วย bitmap ของ dictionary id
+use sys
+use buf
+use vec
+use strmap
+use json
+use text
+use store
+use query
+
+// ---------- bind ----------
+
+// ผูกชื่อฟิลด์ใน plan กับคอลัมน์ของ collection; คืนจำนวนฟิลด์ที่ไม่รู้จัก
+fn bind(p *query.Plan, c *store.Coll) i64 {
+    unsafe {
+        let unknown = 0
+        let ar = query.arena(p)
+        unsafe {
+            for nd in 0..query.nodes(p) {
+                let op = query.nget(p, nd, query.S_OP())
+                if op == query.CMP() or op == query.EXISTS() or op == query.MISSINGOP() {
+                    let fo = query.nget(p, nd, query.S_FOFF())
+                    let fl = query.nget(p, nd, query.S_FLEN())
+                    if fl == 2 and ar[fo] == (105 as u8) and ar[fo + 1] == (100 as u8) {
+                        query.nset(p, nd, query.S_COL(), -2)
+                    } else {
+                        let ci = store.col_find(c, ar + fo, fl)
+                        query.nset(p, nd, query.S_COL(), ci)
+                        if ci < 0 { unknown += 1 }
+                    }
+                }
+            }
+        }
+        return unknown
+    }
+}
+
+// ---------- row-wise evaluation (ใช้กับ candidate path และ realtime watch) ----------
+
+fn num3(a f64, b f64) i64 {
+    unsafe {
+        if a < b { return -1 }
+        if a > b { return 1 }
+        if a == b { return 0 }
+        return 2
+    }
+}
+
+fn int3(a i64, b i64) i64 {
+    unsafe {
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    }
+}
+
+fn accept(op i64, r i64) bool {
+    unsafe {
+        if r == 2 { return false }
+        if op == query.EQ() { return r == 0 }
+        if op == query.GT() { return r > 0 }
+        if op == query.GE() { return r >= 0 }
+        if op == query.LT() { return r < 0 }
+        if op == query.LE() { return r <= 0 }
+        return false
+    }
+}
+
+fn cmp_row(p *query.Plan, c *store.Coll, nd i64, row i64) bool {
+    unsafe {
+        let ci = query.nget(p, nd, query.S_COL())
+        let op = query.nget(p, nd, query.S_CMP())
+        let kind = query.nget(p, nd, query.S_KIND())
+        let t = 0
+        let v = 0
+        if ci == -2 {
+            t = json.INT()
+            v = row + 1
+        } else if ci >= 0 {
+            t = store.tag_at(c, ci, row)
+            v = store.int_at(c, ci, row)
+        }
+        if op == query.CONTAINS() or op == query.PREFIX() {
+            if t != json.STR() and t != json.RAW() { return false }
+            let sp = query.arena(p) + query.nget(p, nd, query.S_SOFF())
+            let sn = query.nget(p, nd, query.S_SLEN())
+            if op == query.CONTAINS() {
+                return text.contains_ci(store.str_ptr(c, ci, row), store.str_len(c, ci, row), sp, sn)
+            }
+            return t == json.STR() and text.prefix_ci(store.str_ptr(c, ci, row), store.str_len(c, ci, row), sp, sn)
+        }
+        if kind == json.NULL() {
+            return op == query.EQ() and t <= json.NULL()
+        }
+        if kind == json.BOOL() {
+            return op == query.EQ() and t == json.BOOL() and v == query.nget(p, nd, query.S_IV())
+        }
+        if kind == json.STR() {
+            if t != json.STR() { return false }
+            let sp = query.arena(p) + query.nget(p, nd, query.S_SOFF())
+            let sn = query.nget(p, nd, query.S_SLEN())
+            return accept(op, text.compare(store.str_ptr(c, ci, row), store.str_len(c, ci, row), sp, sn))
+        }
+        // ตัวเลข
+        if t == json.INT() and kind == json.INT() {
+            return accept(op, int3(v, query.nget(p, nd, query.S_IV())))
+        }
+        if t == json.INT() or t == json.FLOAT() {
+            let x = 0.0
+            if ci == -2 { x = v as f64 } else { x = store.num_at(c, ci, row) }
+            return accept(op, num3(x, query.lit_float(p, nd)))
+        }
+        return false
+    }
+}
+
+fn eval_row(p *query.Plan, c *store.Coll, nd i64, row i64) bool {
+    unsafe {
+        if nd < 0 { return true }
+        let op = query.nget(p, nd, query.S_OP())
+        if op == query.AND() {
+            return eval_row(p, c, query.nget(p, nd, query.S_A()), row) and eval_row(p, c, query.nget(p, nd, query.S_B()), row)
+        }
+        if op == query.OR() {
+            return eval_row(p, c, query.nget(p, nd, query.S_A()), row) or eval_row(p, c, query.nget(p, nd, query.S_B()), row)
+        }
+        if op == query.NOT() {
+            return not eval_row(p, c, query.nget(p, nd, query.S_A()), row)
+        }
+        let ci = query.nget(p, nd, query.S_COL())
+        if op == query.EXISTS() {
+            if ci == -2 { return true }
+            return ci >= 0 and store.tag_at(c, ci, row) != 0
+        }
+        if op == query.MISSINGOP() {
+            if ci == -2 { return false }
+            return ci < 0 or store.tag_at(c, ci, row) == 0
+        }
+        return cmp_row(p, c, nd, row)
+    }
+}
+
+// ---------- bitmap evaluation ----------
+
+fn bits_and(a *u64, b *u64, nw i64) {
+    unsafe {
+        for w in 0..nw { a[w] = a[w] & b[w] }
+    }
+}
+
+fn bits_or(a *u64, b *u64, nw i64) {
+    unsafe {
+        for w in 0..nw { a[w] = a[w] | b[w] }
+    }
+}
+
+fn bits_not(a *u64, nw i64) {
+    unsafe {
+        for w in 0..nw { a[w] = ~a[w] }
+    }
+}
+
+fn bits_count(a *u64, nw i64) i64 {
+    unsafe {
+        let total = 0
+        for w in 0..nw { total += vec.popcount(a[w]) }
+        return total
+    }
+}
+
+fn bits_fill(a *u64, n i64) {
+    unsafe {
+        let nw = vec.words(n)
+        for w in 0..nw { a[w] = ~(0 as u64) }
+    }
+}
+
+// scan: tag == t (หรือ t2) และ val == x
+fn scan_tag_val(tag *u8, val *i64, n i64, t i64, x i64, out *u64) {
+    unsafe {
+        let nw = vec.words(n)
+        let tt = t as u8
+        for w in 0..nw {
+            let base = w * 64
+            let lim = n - base
+            if lim > 64 { lim = 64 }
+            let bits: u64 = 0
+            for j in 0..lim {
+                let r = base + j
+                let hit = ((tag[r] == tt) as u64) & ((val[r] == x) as u64)
+                bits = bits | (hit << (j as u64))
+            }
+            out[w] = bits
+        }
+    }
+}
+
+// scan ตาม tag อย่างเดียว: mode 0 = tag==0 (missing), 1 = tag<=1 (null/missing), 2 = tag!=0 (exists)
+fn scan_tag(tag *u8, n i64, mode i64, out *u64) {
+    unsafe {
+        let nw = vec.words(n)
+        for w in 0..nw {
+            let base = w * 64
+            let lim = n - base
+            if lim > 64 { lim = 64 }
+            let bits: u64 = 0
+            for j in 0..lim {
+                let t = tag[base + j]
+                let hit = false
+                if mode == 0 { hit = t == (0 as u8) }
+                if mode == 1 { hit = t <= (1 as u8) }
+                if mode == 2 { hit = t != (0 as u8) }
+                bits = bits | ((hit as u64) << (j as u64))
+            }
+            out[w] = bits
+        }
+    }
+}
+
+// scan ตัวเลข: ยอมรับผลลัพธ์ตาม mask (lt=1, eq=2, gt=4)
+fn scan_num(tag *u8, val *i64, n i64, lit_int bool, xi i64, xf f64, mask i64, out *u64) {
+    unsafe {
+        let fv = val as *f64
+        let nw = vec.words(n)
+        let mlt = (mask & 1) as u64
+        let meq = ((mask >> 1) & 1) as u64
+        let mgt = ((mask >> 2) & 1) as u64
+        let tint = json.INT() as u8
+        let tflt = json.FLOAT() as u8
+        for w in 0..nw {
+            let base = w * 64
+            let lim = n - base
+            if lim > 64 { lim = 64 }
+            let bits: u64 = 0
+            if lit_int {
+                for j in 0..lim {
+                    let r = base + j
+                    let v = val[r]
+                    let f = fv[r]
+                    let isint = (tag[r] == tint) as u64
+                    let isflt = (tag[r] == tflt) as u64
+                    let xfi = xi as f64
+                    let hi = (((v < xi) as u64) & mlt) | (((v == xi) as u64) & meq) | (((v > xi) as u64) & mgt)
+                    let hf = (((f < xfi) as u64) & mlt) | (((f == xfi) as u64) & meq) | (((f > xfi) as u64) & mgt)
+                    bits = bits | (((isint & hi) | (isflt & hf)) << (j as u64))
+                }
+            } else {
+                for j in 0..lim {
+                    let r = base + j
+                    let vi = val[r] as f64
+                    let f = fv[r]
+                    let isint = (tag[r] == tint) as u64
+                    let isflt = (tag[r] == tflt) as u64
+                    let hi = (((vi < xf) as u64) & mlt) | (((vi == xf) as u64) & meq) | (((vi > xf) as u64) & mgt)
+                    let hf = (((f < xf) as u64) & mlt) | (((f == xf) as u64) & meq) | (((f > xf) as u64) & mgt)
+                    bits = bits | (((isint & hi) | (isflt & hf)) << (j as u64))
+                }
+            }
+            out[w] = bits
+        }
+    }
+}
+
+// scan: tag อยู่ใน {t1,t2} และ val (dictionary id) อยู่ใน dict bitmap
+fn scan_dict(tag *u8, val *i64, n i64, t1 i64, t2 i64, dbits *u64, out *u64) {
+    unsafe {
+        let nw = vec.words(n)
+        let a = t1 as u8
+        let b = t2 as u8
+        for w in 0..nw {
+            let base = w * 64
+            let lim = n - base
+            if lim > 64 { lim = 64 }
+            let bits: u64 = 0
+            for j in 0..lim {
+                let r = base + j
+                let t = tag[r]
+                if t == a or t == b {
+                    let id = val[r]
+                    if ((dbits[id >> 6] >> ((id & 63) as u64)) & (1 as u64)) != (0 as u64) {
+                        bits = bits | ((1 as u64) << (j as u64))
+                    }
+                }
+            }
+            out[w] = bits
+        }
+    }
+}
+
+fn op_mask(op i64) i64 {
+    unsafe {
+        if op == query.EQ() { return 2 }
+        if op == query.GT() { return 4 }
+        if op == query.GE() { return 6 }
+        if op == query.LT() { return 1 }
+        if op == query.LE() { return 3 }
+        return 0
+    }
+}
+
+// ทดสอบทุกค่าใน dictionary ของคอลัมน์ ได้ bitmap ของ id ที่ผ่าน
+fn dict_bits(p *query.Plan, nd i64, col *store.Col) *u64 {
+    unsafe {
+        let d = (*col).dict
+        let cnt = strmap.count(d)
+        let out = vec.bits_new(cnt)
+        let op = query.nget(p, nd, query.S_CMP())
+        let sp = query.arena(p) + query.nget(p, nd, query.S_SOFF())
+        let sn = query.nget(p, nd, query.S_SLEN())
+        for id in 0..cnt {
+            let a = strmap.at(d, id)
+            let an = strmap.size(d, id)
+            let hit = false
+            if op == query.CONTAINS() {
+                hit = text.contains_ci(a, an, sp, sn)
+            } else if op == query.PREFIX() {
+                hit = text.prefix_ci(a, an, sp, sn)
+            } else {
+                hit = accept(op, text.compare(a, an, sp, sn))
+            }
+            if hit { vec.bit_set(out, id) }
+        }
+        return out
+    }
+}
+
+fn leaf_bits(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
+    unsafe {
+        let out = vec.bits_new(n)
+        let op = query.nget(p, nd, query.S_OP())
+        let ci = query.nget(p, nd, query.S_COL())
+        if ci == -1 {
+            // ฟิลด์ไม่มีในข้อมูลเลย: เป็น missing ทุกแถว
+            if op == query.MISSINGOP() or (op == query.CMP() and query.nget(p, nd, query.S_KIND()) == json.NULL() and query.nget(p, nd, query.S_CMP()) == query.EQ()) {
+                bits_fill(out, n)
+            }
+            return out
+        }
+        if ci == -2 {
+            if op == query.EXISTS() { bits_fill(out, n) }
+            if op == query.CMP() {
+                let cop = query.nget(p, nd, query.S_CMP())
+                if cop == query.EQ() and query.nget(p, nd, query.S_KIND()) == json.INT() {
+                    let r = query.nget(p, nd, query.S_IV()) - 1
+                    if r >= 0 and r < n { vec.bit_set(out, r) }
+                } else {
+                    for r in 0..n {
+                        if cmp_row(p, c, nd, r) { vec.bit_set(out, r) }
+                    }
+                }
+            }
+            return out
+        }
+        let col = store.col(c, ci)
+        unsafe {
+            let tag = (*col).tag
+            let val = (*col).val
+            if op == query.EXISTS() {
+                scan_tag(tag, n, 2, out)
+                return out
+            }
+            if op == query.MISSINGOP() {
+                scan_tag(tag, n, 0, out)
+                return out
+            }
+            let cop = query.nget(p, nd, query.S_CMP())
+            let kind = query.nget(p, nd, query.S_KIND())
+            if cop == query.CONTAINS() or cop == query.PREFIX() or (kind == json.STR() and cop != query.EQ()) {
+                let db = dict_bits(p, nd, col)
+                if cop == query.CONTAINS() {
+                    scan_dict(tag, val, n, json.STR(), json.RAW(), db, out)
+                } else {
+                    scan_dict(tag, val, n, json.STR(), json.STR(), db, out)
+                }
+                sys.release(db as *u8)
+                return out
+            }
+            if kind == json.STR() {
+                let sp = query.arena(p) + query.nget(p, nd, query.S_SOFF())
+                let sn = query.nget(p, nd, query.S_SLEN())
+                let id = strmap.find((*col).dict, sp, sn)
+                if id < 0 { return out }
+                let plen = store.posting_len(col, id)
+                if plen * 16 < n {
+                    let post = store.posting_get(col, id)
+                    let d = vec.data32(post)
+                    for k in 0..plen {
+                        let r = d[k] as i64
+                        if r < n and tag[r] == (5 as u8) and val[r] == id { vec.bit_set(out, r) }
+                    }
+                } else {
+                    scan_tag_val(tag, val, n, json.STR(), id, out)
+                }
+                return out
+            }
+            if kind == json.NULL() {
+                if cop == query.EQ() { scan_tag(tag, n, 1, out) }
+                return out
+            }
+            if kind == json.BOOL() {
+                if cop == query.EQ() { scan_tag_val(tag, val, n, json.BOOL(), query.nget(p, nd, query.S_IV()), out) }
+                return out
+            }
+            let lit_int = kind == json.INT()
+            scan_num(tag, val, n, lit_int, query.nget(p, nd, query.S_IV()), query.lit_float(p, nd), op_mask(cop), out)
+            return out
+        }
+    }
+}
+
+fn eval_bits(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
+    unsafe {
+        let op = query.nget(p, nd, query.S_OP())
+        let nw = vec.words(n)
+        if op == query.AND() or op == query.OR() {
+            let a = eval_bits(p, c, query.nget(p, nd, query.S_A()), n)
+            let b = eval_bits(p, c, query.nget(p, nd, query.S_B()), n)
+            if op == query.AND() { bits_and(a, b, nw) } else { bits_or(a, b, nw) }
+            unsafe { sys.release(b as *u8) }
+            return a
+        }
+        if op == query.NOT() {
+            let a = eval_bits(p, c, query.nget(p, nd, query.S_A()), n)
+            bits_not(a, nw)
+            return a
+        }
+        return leaf_bits(p, c, nd, n)
+    }
+}
+
+// ---------- candidate path ----------
+
+// ขนาด posting ที่เล็กที่สุดใน conjunct ของ AND (หรือ -1 ถ้าไม่มี) — ตั้ง *best เป็น node
+fn best_candidate(p *query.Plan, c *store.Coll, nd i64, best *i64) i64 {
+    unsafe {
+        let op = query.nget(p, nd, query.S_OP())
+        if op == query.AND() {
+            let b1: i64 = -1
+            let b2: i64 = -1
+            let s1 = best_candidate(p, c, query.nget(p, nd, query.S_A()), &b1)
+            let s2 = best_candidate(p, c, query.nget(p, nd, query.S_B()), &b2)
+            unsafe {
+                if s1 >= 0 and (s2 < 0 or s1 <= s2) {
+                    *best = b1
+                    return s1
+                }
+                *best = b2
+            }
+            return s2
+        }
+        if op != query.CMP() or query.nget(p, nd, query.S_CMP()) != query.EQ() { return -1 }
+        let ci = query.nget(p, nd, query.S_COL())
+        let kind = query.nget(p, nd, query.S_KIND())
+        if ci == -2 and kind == json.INT() {
+            unsafe { *best = nd }
+            return 1
+        }
+        if ci >= 0 and kind == json.STR() {
+            let col = store.col(c, ci)
+            let sp = query.arena(p) + query.nget(p, nd, query.S_SOFF())
+            let sn = query.nget(p, nd, query.S_SLEN())
+            unsafe {
+                let id = strmap.find((*col).dict, sp, sn)
+                *best = nd
+                if id < 0 { return 0 }
+                query.nset(p, nd, query.S_RES(), id)
+                return store.posting_len(col, id)
+            }
+        }
+        return -1
+    }
+}
+
+// ผลลัพธ์ของ where เป็น bitmap ของแถวที่ match และยังไม่ถูกลบ (คืน null ถ้าไม่มีแถว)
+fn select(p *query.Plan, c *store.Coll) *u64 {
+    unsafe {
+        let n = (*c).n
+        let nw = vec.words(n)
+        let root = (*p).root
+        if root < 0 {
+            let all = vec.bits_new(n)
+            for w in 0..nw { all[w] = (*c).alive[w] }
+            return all
+        }
+        let bn: i64 = -1
+        let size = best_candidate(p, c, root, &bn)
+        if size >= 0 and bn == root and size * 32 >= n {
+            let lb = leaf_bits(p, c, root, n)
+            bits_and(lb, (*c).alive, nw)
+            return lb
+        }
+        if size >= 0 and size * 32 < n {
+            let out = vec.bits_new(n)
+            let ci = query.nget(p, bn, query.S_COL())
+            if ci == -2 {
+                let r = query.nget(p, bn, query.S_IV()) - 1
+                if r >= 0 and r < n and vec.bit_get((*c).alive, r) and eval_row(p, c, root, r) { vec.bit_set(out, r) }
+                return out
+            }
+            if size == 0 { return out }
+            let col = store.col(c, ci)
+            let post = store.posting_get(col, query.nget(p, bn, query.S_RES()))
+            let d = vec.data32(post)
+            for k in 0..vec.len32(post) {
+                let r = d[k] as i64
+                if r < n and vec.bit_get((*c).alive, r) {
+                    if eval_row(p, c, root, r) { vec.bit_set(out, r) }
+                }
+            }
+            return out
+        }
+        let bits = eval_bits(p, c, root, n)
+        bits_and(bits, (*c).alive, nw)
+        return bits
+    }
+}
+
+// แปลง bitmap เป็นรายการแถว (เรียงจากน้อยไปมาก) ข้าม skip ตัวแรก เก็บไม่เกิน take ตัว
+fn rows_of(bits *u64, n i64, skip i64, take i64) *vec.V64 {
+    unsafe {
+        let out = vec.new64(16)
+        let nw = vec.words(n)
+        let seen = 0
+        for w in 0..nw {
+            let x = bits[w]
+            if x != (0 as u64) {
+                let pc = vec.popcount(x)
+                if seen + pc <= skip {
+                    seen += pc
+                } else {
+                    while x != (0 as u64) {
+                        let j = vec.ctz(x)
+                        x = x & (x - (1 as u64))
+                        if seen >= skip {
+                            if vec.len64(out) >= take { return out }
+                            vec.push64(out, w * 64 + j)
+                        }
+                        seen += 1
+                    }
+                }
+            }
+        }
+        return out
+    }
+}
+
+// ---------- sort ----------
+
+// class ของค่าในการเรียง: ตัวเลข < string < bool < json < null/missing(ท้ายสุดเสมอ)
+fn sort_class(t i64) i64 {
+    unsafe {
+        if t == json.INT() or t == json.FLOAT() { return 1 }
+        if t == json.STR() { return 2 }
+        if t == json.BOOL() { return 3 }
+        if t == json.RAW() { return 4 }
+        return 9
+    }
+}
+
+struct SortKeys { cls *i64; num *f64; iv *i64; c *store.Coll; ci i64; desc bool }
+
+fn key_cmp(k *SortKeys, rows *i64, a i64, b i64) i64 {
+    unsafe {
+        let ca = (*k).cls[a]
+        let cb = (*k).cls[b]
+        if ca != cb {
+            if ca == 9 { return 1 }
+            if cb == 9 { return -1 }
+            let r = int3(ca, cb)
+            if (*k).desc { return 0 - r }
+            return r
+        }
+        let r = 0
+        if ca == 1 {
+            let ta = json.INT()
+            let tb = json.INT()
+            if (*k).ci >= 0 {
+                ta = store.tag_at((*k).c, (*k).ci, rows[a])
+                tb = store.tag_at((*k).c, (*k).ci, rows[b])
+            }
+            if ta == json.INT() and tb == json.INT() {
+                r = int3((*k).iv[a], (*k).iv[b])
+            } else {
+                r = num3((*k).num[a], (*k).num[b])
+                if r == 2 { r = 0 }
+            }
+        } else if ca == 2 or ca == 4 {
+            r = text.compare(store.str_ptr((*k).c, (*k).ci, rows[a]), store.str_len((*k).c, (*k).ci, rows[a]), store.str_ptr((*k).c, (*k).ci, rows[b]), store.str_len((*k).c, (*k).ci, rows[b]))
+        } else if ca == 3 {
+            r = int3((*k).iv[a], (*k).iv[b])
+        }
+        // stable ตาม id
+        if r == 0 { r = int3(rows[a], rows[b]) } else if (*k).desc { r = 0 - r }
+        return r
+    }
+}
+
+// merge sort ของ index 0..m-1
+fn msort(k *SortKeys, rows *i64, idx *i64, tmp *i64, lo i64, hi i64) {
+    unsafe {
+        if hi - lo < 2 { return }
+        if hi - lo <= 16 {
+            for i in (lo + 1)..hi {
+                let x = idx[i]
+                let j = i - 1
+                while j >= lo and key_cmp(k, rows, idx[j], x) > 0 {
+                    idx[j + 1] = idx[j]
+                    j -= 1
+                }
+                idx[j + 1] = x
+            }
+            return
+        }
+        let mid = (lo + hi) / 2
+        msort(k, rows, idx, tmp, lo, mid)
+        msort(k, rows, idx, tmp, mid, hi)
+        let i = lo
+        let j = mid
+        let o = lo
+        while i < mid and j < hi {
+            if key_cmp(k, rows, idx[i], idx[j]) <= 0 {
+                tmp[o] = idx[i]
+                i += 1
+            } else {
+                tmp[o] = idx[j]
+                j += 1
+            }
+            o += 1
+        }
+        while i < mid {
+            tmp[o] = idx[i]
+            i += 1
+            o += 1
+        }
+        while j < hi {
+            tmp[o] = idx[j]
+            j += 1
+            o += 1
+        }
+        for q in lo..hi { idx[q] = tmp[q] }
+    }
+}
+
+// เรียงแถวตามคอลัมน์ ci แล้วคืนช่วง [skip, skip+take)
+// ถ้า skip+take เล็ก ใช้ top-k (insertion ลง buffer ขนาด k) แทนการเรียงทั้งหมด
+fn sorted(c *store.Coll, ci i64, desc bool, bits *u64, total i64, skip i64, take i64) *vec.V64 {
+    unsafe {
+        let n = (*c).n
+        let all = rows_of(bits, n, 0, total)
+        let m = vec.len64(all)
+        let rows = vec.data64(all)
+        let k = sys.alloc(48) as *SortKeys
+        *k = SortKeys(sys.alloc(m * 8 + 8) as *i64, sys.alloc(m * 8 + 8) as *f64, sys.alloc(m * 8 + 8) as *i64, c, ci, desc)
+        for i in 0..m {
+            let r = rows[i]
+            let t = 0
+            if ci == -2 {
+                t = json.INT()
+                (*k).iv[i] = r + 1
+                (*k).num[i] = (r + 1) as f64
+            } else if ci >= 0 {
+                t = store.tag_at(c, ci, r)
+                (*k).iv[i] = store.int_at(c, ci, r)
+                if t == json.INT() or t == json.FLOAT() { (*k).num[i] = store.num_at(c, ci, r) }
+            }
+            (*k).cls[i] = sort_class(t)
+        }
+        let want = skip + take
+        if want > m { want = m }
+        let idx = sys.alloc(m * 8 + 8) as *i64
+        let cnt = 0
+        if want <= 256 and m > want * 4 {
+            // top-k
+            for i in 0..m {
+                if cnt < want {
+                    let j = cnt - 1
+                    while j >= 0 and key_cmp(k, rows, idx[j], i) > 0 {
+                        idx[j + 1] = idx[j]
+                        j -= 1
+                    }
+                    idx[j + 1] = i
+                    cnt += 1
+                } else if key_cmp(k, rows, idx[cnt - 1], i) > 0 {
+                    let j = cnt - 2
+                    while j >= 0 and key_cmp(k, rows, idx[j], i) > 0 {
+                        idx[j + 1] = idx[j]
+                        j -= 1
+                    }
+                    idx[j + 1] = i
+                }
+            }
+        } else {
+            for i in 0..m { idx[i] = i }
+            let tmp = sys.alloc(m * 8 + 8) as *i64
+            msort(k, rows, idx, tmp, 0, m)
+            sys.release(tmp as *u8)
+            cnt = m
+        }
+        let out = vec.new64(16)
+        let end = skip + take
+        if end > cnt { end = cnt }
+        let s = skip
+        while s < end {
+            vec.push64(out, rows[idx[s]])
+            s += 1
+        }
+        sys.release(idx as *u8)
+        sys.release((*k).cls as *u8)
+        sys.release((*k).num as *u8)
+        sys.release((*k).iv as *u8)
+        sys.release(k as *u8)
+        vec.free64(all)
+        return out
+    }
+}
+
+// ---------- full-text search ----------
+
+extern fn log(x f64) f64
+
+// เพิ่ม term ของคำค้นหนึ่งคำลง terms (token id, น้ำหนัก x1000, กลุ่ม) คืน false ถ้าไม่มี token ตรงเลย
+//  - คำ ASCII: token ที่ตรงพอดี (1.0) + token ที่ขึ้นต้นด้วยคำนั้น (0.5) สูงสุด 64 ตัว
+//  - คำ non-ASCII (bigram): ใช้เฉพาะ bigram ที่หายากที่สุด 2 ตัว แล้วไปตรวจ substring ซ้ำภายหลัง
+fn add_terms(c *store.Coll, tp *u8, toks *vec.V64, from i64, to i64, wide bool, terms *vec.V64, group i64) bool {
+    unsafe {
+        let ndict = strmap.count((*c).toks)
+        if wide {
+            let b1 = -1
+            let b1len = -1
+            let b2 = -1
+            let b2len = -1
+            for t in from..to {
+                let id = strmap.find((*c).toks, tp + vec.get64(toks, t * 2), vec.get64(toks, t * 2 + 1))
+                if id < 0 { return false }
+                let l = vec.len32(vec.get64((*c).tposts, id) as *vec.V32)
+                if b1 < 0 or l < b1len {
+                    b2 = b1
+                    b2len = b1len
+                    b1 = id
+                    b1len = l
+                } else if (b2 < 0 or l < b2len) and id != b1 {
+                    b2 = id
+                    b2len = l
+                }
+            }
+            if b1 < 0 { return false }
+            vec.push64(terms, b1)
+            vec.push64(terms, 1000)
+            vec.push64(terms, group)
+            if b2 >= 0 {
+                vec.push64(terms, b2)
+                vec.push64(terms, 1000)
+                vec.push64(terms, group + 1)
+            }
+            return true
+        }
+        let len = vec.get64(toks, from * 2 + 1)
+        let tokp = tp + vec.get64(toks, from * 2)
+        let exact = strmap.find((*c).toks, tokp, len)
+        let start = vec.len64(terms)
+        if exact >= 0 {
+            vec.push64(terms, exact)
+            vec.push64(terms, 1000)
+            vec.push64(terms, group)
+        }
+        let bucket = store.pfx_bucket(c, tokp, len)
+        if bucket != null {
+            let added = 0
+            let k = 0
+            let bl = vec.len32(bucket)
+            while k < bl and added < 64 {
+                let id = vec.get32(bucket, k)
+                if id != exact and strmap.size((*c).toks, id) > len {
+                    if sys.eq_bytes(strmap.at((*c).toks, id), len, tokp, len) {
+                        vec.push64(terms, id)
+                        vec.push64(terms, 500)
+                        vec.push64(terms, group)
+                        added += 1
+                    }
+                }
+                k += 1
+            }
+        }
+        return vec.len64(terms) > start
+    }
+}
+
+// ค้นข้อความ: คืนแถวที่ดีที่สุดเรียงตามคะแนน [skip, skip+take)
+// *total = จำนวนที่ match ทั้งหมด, scores_out = คะแนน (f64 bits) ของแต่ละแถวที่คืน
+fn search(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *vec.V64, estimate *i64) *vec.V64 {
+    unsafe {
+        // รอบแรกตรวจซ้ำเฉพาะผลลัพธ์อันดับต้น (เร็ว) — ถ้าไม่พอค่อยตรวจทุกแถว
+        let r = search_pass(c, q, qn, filter, skip, take, total, scores_out, estimate, false)
+        if r != null { return r }
+        vec.clear64(scores_out)
+        return search_pass(c, q, qn, filter, skip, take, total, scores_out, estimate, true)
+    }
+}
+
+fn search_pass(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *vec.V64, estimate *i64, full bool) *vec.V64 {
+    unsafe {
+        *estimate = 0
+        let n = (*c).n
+        let nw = vec.words(n)
+        let out = vec.new64(16)
+        *total = 0
+        // ---- แยกคำค้นเป็น term groups ----
+        let tb = buf.make(64)
+        let toks = vec.new64(16)
+        let terms = vec.new64(48)
+        let groups = 0
+        let ok = true
+        let i = 0
+        while i < qn and ok {
+            while i < qn and (q[i] == (32 as u8) or q[i] == (9 as u8)) { i += 1 }
+            let s = i
+            while i < qn and q[i] != (32 as u8) and q[i] != (9 as u8) { i += 1 }
+            if i > s {
+                let from = vec.len64(toks) / 2
+                text.tokenize(q + s, i - s, tb, toks)
+                let to = vec.len64(toks) / 2
+                let wide = text.has_wide(q + s, i - s)
+                if wide {
+                    if to > from {
+                        if not add_terms(c, buf.ptr(tb), toks, from, to, true, terms, groups) { ok = false }
+                        groups += 2
+                    }
+                } else {
+                    for t in from..to {
+                        if ok {
+                            if not add_terms(c, buf.ptr(tb), toks, t, t + 1, false, terms, groups) { ok = false }
+                            groups += 1
+                        }
+                    }
+                }
+            }
+        }
+        if not ok or vec.len64(terms) == 0 {
+            buf.free(tb)
+            vec.free64(toks)
+            vec.free64(terms)
+            return out
+        }
+        // ---- AND ระหว่างกลุ่ม (แต่ละกลุ่ม = OR ของ posting) ----
+        let result = vec.bits_new(n)
+        let tmp = vec.bits_new(n)
+        let first = true
+        for g in 0..groups {
+            let any = false
+            let k = 0
+            while k < vec.len64(terms) {
+                if vec.get64(terms, k + 2) == g {
+                    if not any {
+                        sys.zero(tmp as *u8, nw * 8)
+                        any = true
+                    }
+                    let pp = vec.get64((*c).tposts, vec.get64(terms, k)) as *vec.V32
+                    let d = vec.data32(pp)
+                    let m = vec.len32(pp)
+                    for x in 0..m {
+                        let r = d[x] as i64
+                        tmp[r >> 6] = tmp[r >> 6] | ((1 as u64) << ((r & 63) as u64))
+                    }
+                }
+                k += 3
+            }
+            if any {
+                if first {
+                    for w in 0..nw { result[w] = tmp[w] }
+                    first = false
+                } else {
+                    engine_and(result, tmp, nw)
+                }
+            }
+        }
+        sys.release(tmp as *u8)
+        engine_and(result, (*c).alive, nw)
+        if filter != null { engine_and(result, filter, nw) }
+        // ---- ตรวจซ้ำด้วย substring: แถวที่ข้อความถูกแก้ หรือมีคำค้นแบบ bigram ----
+        let wide_q = text.has_wide(q, qn)
+        let dirty = (*c).tdirty
+        if full {
+          for w in 0..nw {
+            let x = result[w]
+            while x != (0 as u64) {
+                let j = vec.ctz(x)
+                x = x & (x - (1 as u64))
+                let r = w * 64 + j
+                if wide_q or dirty[r] != (0 as u8) {
+                    if not verify_words(c, r, q, qn) { result[w] = result[w] & ~((1 as u64) << (j as u64)) }
+                }
+            }
+          }
+        }
+        // ---- คะแนนแบบ dense: index ของแถว = จำนวนบิตก่อนหน้า ----
+        let cum = sys.alloc(nw * 8 + 8) as *i64
+        let cnt = 0
+        for w in 0..nw {
+            cum[w] = cnt
+            cnt += vec.popcount(result[w])
+        }
+        *total = cnt
+        let score = sys.zalloc(cnt * 8 + 8) as *f64
+        let live = ((*c).live + 1) as f64
+        let k = 0
+        while k < vec.len64(terms) {
+            let pp = vec.get64((*c).tposts, vec.get64(terms, k)) as *vec.V32
+            let df = vec.len32(pp) as f64
+            let idf = log(1.0 + (live - df + 0.5) / (df + 0.5))
+            if idf < 0.01 { idf = 0.01 }
+            idf = idf * (vec.get64(terms, k + 1) as f64) / 1000.0
+            let d = vec.data32(pp)
+            let m = vec.len32(pp)
+            for x in 0..m {
+                let r = d[x] as i64
+                let word = result[r >> 6]
+                let bit = (1 as u64) << ((r & 63) as u64)
+                if (word & bit) != (0 as u64) {
+                    let idx = cum[r >> 6] + vec.popcount(word & (bit - (1 as u64)))
+                    score[idx] = score[idx] + idf
+                }
+            }
+            k += 3
+        }
+        // ---- top-k ตามคะแนน (เสมอกันเรียงตาม id) ----
+        let need = skip + take
+        let want = need
+        if not full { want = need * 2 + 16 }
+        if want > cnt { want = cnt }
+        let best = sys.alloc(want * 8 + 8) as *i64   // เก็บ dense index
+        let nb = 0
+        let idx = 0
+        for w in 0..nw {
+            let x = result[w]
+            while x != (0 as u64) {
+                x = x & (x - (1 as u64))
+                let s = score[idx]
+                if nb < want or (want > 0 and s > score[best[nb - 1]]) {
+                    let j = nb
+                    if nb >= want { j = nb - 1 } else { nb += 1 }
+                    while j > 0 and score[best[j - 1]] < s {
+                        best[j] = best[j - 1]
+                        j -= 1
+                    }
+                    best[j] = idx
+                }
+                idx += 1
+            }
+        }
+        // dense index → แถว: binary search ใน cum แล้วหาบิตที่ k ใน word นั้น
+        let rowmap = sys.alloc(want * 8 + 8) as *i64
+        for b in 0..nb {
+            let target = best[b]
+            let lo = 0
+            let hi = nw - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if cum[mid] <= target { lo = mid } else { hi = mid - 1 }
+            }
+            let x = result[lo]
+            let kth = target - cum[lo]
+            while kth > 0 {
+                x = x & (x - (1 as u64))
+                kth -= 1
+            }
+            rowmap[b] = lo * 64 + vec.ctz(x)
+        }
+        // ตรวจซ้ำแบบ lazy เฉพาะแถวที่จะส่งกลับ
+        let fin = sys.alloc(want * 8 + 8) as *i64
+        let got = 0
+        let failed = 0
+        for b in 0..nb {
+            let r = rowmap[b]
+            let ok = true
+            if not full and (wide_q or dirty[r] != (0 as u8)) {
+                ok = verify_words(c, r, q, qn)
+                if not ok { failed += 1 }
+            }
+            if ok and got < need {
+                fin[got] = b
+                got += 1
+            }
+        }
+        if not full and got < need and nb < cnt and failed > 0 {
+            sys.release(fin as *u8)
+            sys.release(rowmap as *u8)
+            sys.release(best as *u8)
+            sys.release(score as *u8)
+            sys.release(cum as *u8)
+            sys.release(result as *u8)
+            buf.free(tb)
+            vec.free64(toks)
+            vec.free64(terms)
+            vec.free64(out)
+            return null as *vec.V64
+        }
+        if not full {
+            *total = cnt - failed
+            if wide_q and nb < cnt { *estimate = 1 }
+        }
+        let s2 = skip
+        while s2 < got {
+            vec.push64(out, rowmap[fin[s2]])
+            let bits: i64 = 0
+            let fp = (&bits) as *f64
+            fp[0] = score[best[fin[s2]]]
+            vec.push64(scores_out, bits)
+            s2 += 1
+        }
+        sys.release(fin as *u8)
+        sys.release(rowmap as *u8)
+        sys.release(best as *u8)
+        sys.release(score as *u8)
+        sys.release(cum as *u8)
+        sys.release(result as *u8)
+        buf.free(tb)
+        vec.free64(toks)
+        vec.free64(terms)
+        return out
+    }
+}
+
+fn engine_and(a *u64, b *u64, nw i64) {
+    unsafe {
+        for w in 0..nw { a[w] = a[w] & b[w] }
+    }
+}
+
+// ทุกคำ (คั่นด้วยช่องว่าง) ของ q ต้องปรากฏในข้อความของแถว
+fn verify_words(c *store.Coll, row i64, q *u8, qn i64) bool {
+    unsafe {
+        let i = 0
+        while i < qn {
+            while i < qn and (q[i] == (32 as u8) or q[i] == (9 as u8)) { i += 1 }
+            let s = i
+            while i < qn and q[i] != (32 as u8) and q[i] != (9 as u8) { i += 1 }
+            if i > s {
+                if not store.row_has_text(c, row, q + s, i - s) { return false }
+            }
+        }
+        return true
+    }
+}

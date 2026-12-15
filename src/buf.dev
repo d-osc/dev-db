@@ -1,0 +1,243 @@
+// buf.dev — growable byte buffer + การเขียน JSON/ตัวเลข
+use sys
+
+struct Buf { p *u8; len i64; cap i64 }
+
+fn make(cap i64) *Buf {
+    unsafe {
+        let b = sys.alloc(24) as *Buf
+        let c = cap
+        if c < 16 { c = 16 }
+        *b = Buf(sys.alloc(c), 0, c)
+        return b
+    }
+}
+
+fn free(b *Buf) {
+    unsafe {
+        sys.release((*b).p)
+        sys.release(b as *u8)
+    }
+}
+
+fn reserve(b *Buf, extra i64) {
+    unsafe {
+        let need = (*b).len + extra
+        if need > (*b).cap {
+            let c = (*b).cap * 2
+            if c < need { c = need }
+            (*b).p = sys.grow((*b).p, c)
+            (*b).cap = c
+        }
+    }
+}
+
+fn clear(b *Buf) { unsafe { (*b).len = 0 } }
+fn len(b *Buf) i64 { unsafe { return (*b).len } }
+fn ptr(b *Buf) *u8 { unsafe { return (*b).p } }
+
+// ตัดข้อมูล n ไบต์แรกออก (ใช้กับ input/output buffer ของ connection)
+fn consume(b *Buf, n i64) {
+    unsafe {
+        let rest = (*b).len - n
+        let p = (*b).p
+        for i in 0..rest { p[i] = p[n + i] }
+        (*b).len = rest
+    }
+}
+
+fn byte(b *Buf, c i64) {
+    unsafe {
+        if (*b).len >= (*b).cap { reserve(b, 1) }
+        (*b).p[(*b).len] = c as u8
+        (*b).len += 1
+    }
+}
+
+fn bytes(b *Buf, src *u8, n i64) {
+    unsafe {
+        reserve(b, n)
+        let dst = (*b).p + (*b).len
+        for i in 0..n { dst[i] = src[i] }
+        (*b).len += n
+    }
+}
+
+fn text(b *Buf, s str) { bytes(b, sys.sptr(s), sys.slen(s)) }
+
+fn num(b *Buf, v i64) {
+    unsafe {
+        reserve(b, 24)
+        if v == 0 {
+            byte(b, 48)
+            return
+        }
+        let tmp: [u8; 24] = [0 as u8; 24]
+        let n = 0
+        let neg = v < 0
+        // ทำงานกับค่าติดลบเพื่อรองรับ i64 min
+        let x = v
+        if not neg { x = 0 - v }
+        while x != 0 {
+            let d = 0 - (x % 10)
+            tmp[n] = (48 + d) as u8
+            n += 1
+            x = x / 10
+        }
+        if neg { byte(b, 45) }
+        let i = n - 1
+        while i >= 0 {
+            byte(b, tmp[i] as i64)
+            i -= 1
+        }
+    }
+}
+
+fn digits_of(b *Buf, v i64, width i64) {
+    unsafe {
+        // เขียน v แบบเติม 0 ซ้ายให้ครบ width หลัก
+        let tmp = make(24)
+        num(tmp, v)
+        let pad = width - len(tmp)
+        for i in 0..pad { byte(b, 48) }
+        bytes(b, ptr(tmp), len(tmp))
+        free(tmp)
+    }
+}
+
+// เขียน float แบบสั้นที่สุดที่ยัง round-trip (ลอง 15 หลัก แล้ว 17 หลัก)
+fn real(b *Buf, x f64) {
+    unsafe {
+        let f = x
+        if f != f or f > 1.7976931348623157e308 or f < -1.7976931348623157e308 {
+            text(b, "null")
+            return
+        }
+        if f == 0.0 {
+            text(b, "0.0")
+            return
+        }
+        let start = len(b)
+        real_digits(b, f, 15)
+        unsafe {
+            let check = sys.cstr(ptr(b) + start, len(b) - start)
+            let back = sys.atof(check as usize as str)
+            sys.release(check)
+            if back != f {
+                (*b).len = start
+                real_digits(b, f, 17)
+            }
+        }
+    }
+}
+
+fn real_digits(b *Buf, v f64, prec i64) {
+    unsafe {
+        let x = v
+        if x < 0.0 {
+            byte(b, 45)
+            x = 0.0 - x
+        }
+        let e = sys.llround(sys.log10(x) - 0.5)
+        // ปรับ e ให้ 10^e <= x < 10^(e+1)
+        let scale = sys.pow(10.0, (prec - 1 - e) as f64)
+        let m = sys.llround(x * scale)
+        let lim = 1
+        for i in 0..prec { lim = lim * 10 }
+        while m >= lim {
+            e += 1
+            m = sys.llround(x * sys.pow(10.0, (prec - 1 - e) as f64))
+        }
+        while m < lim / 10 {
+            e -= 1
+            m = sys.llround(x * sys.pow(10.0, (prec - 1 - e) as f64))
+        }
+        // digits ของ m (prec หลัก) แล้วตัด 0 ท้าย
+        let dg: [u8; 24] = [0 as u8; 24]
+        let t = m
+        let i = prec - 1
+        while i >= 0 {
+            dg[i] = (48 + t % 10) as u8
+            t = t / 10
+            i -= 1
+        }
+        let nd = prec
+        while nd > 1 and dg[nd - 1] == (48 as u8) { nd -= 1 }
+        if e >= 0 and e < 16 {
+            // ส่วนจำนวนเต็ม e+1 หลัก
+            for k in 0..(e + 1) {
+                if k < nd { byte(b, dg[k] as i64) } else { byte(b, 48) }
+            }
+            byte(b, 46)
+            if nd > e + 1 {
+                for k in (e + 1)..nd { byte(b, dg[k] as i64) }
+            } else {
+                byte(b, 48)
+            }
+        } else if e < 0 and e >= -6 {
+            text(b, "0.")
+            for k in 0..(0 - e - 1) { byte(b, 48) }
+            for k in 0..nd { byte(b, dg[k] as i64) }
+        } else {
+            byte(b, dg[0] as i64)
+            byte(b, 46)
+            if nd > 1 {
+                for k in 1..nd { byte(b, dg[k] as i64) }
+            } else {
+                byte(b, 48)
+            }
+            byte(b, 101)
+            num(b, e)
+        }
+    }
+}
+
+fn hexdigit(v i64) i64 {
+    unsafe {
+        if v < 10 { return 48 + v }
+        return 87 + v
+    }
+}
+
+// เขียน JSON string พร้อม escape (src เป็น UTF-8)
+fn jstr(b *Buf, src *u8, n i64) {
+    unsafe {
+        reserve(b, n + 2)
+        byte(b, 34)
+        for i in 0..n {
+            let c = src[i] as i64
+            if c == 34 {
+                byte(b, 92)
+                byte(b, 34)
+            } else if c == 92 {
+                byte(b, 92)
+                byte(b, 92)
+            } else if c < 32 {
+                if c == 10 {
+                    text(b, "\\n")
+                } else if c == 13 {
+                    text(b, "\\r")
+                } else if c == 9 {
+                    text(b, "\\t")
+                } else {
+                    text(b, "\\u00")
+                    byte(b, hexdigit(c >> 4))
+                    byte(b, hexdigit(c & 15))
+                }
+            } else {
+                byte(b, c)
+            }
+        }
+        byte(b, 34)
+    }
+}
+
+fn jlit(b *Buf, s str) { jstr(b, sys.sptr(s), sys.slen(s)) }
+
+// เขียน "key":
+fn key(b *Buf, s str) {
+    unsafe {
+        jlit(b, s)
+        byte(b, 58)
+    }
+}

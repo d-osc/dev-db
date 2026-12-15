@@ -1,0 +1,589 @@
+// server.dev — network server: TCP line protocol + HTTP/1.1 + Server-Sent Events บนพอร์ตเดียว
+//
+// โครงสร้าง thread:
+//   main thread  : accept() แล้วกระจาย connection ให้ worker แบบ round-robin
+//   N workers    : แต่ละตัวดูแล connection หลายพันตัวด้วย WSAPoll (non-blocking I/O)
+//                  อ่านคำสั่ง → รัน → เขียนคำตอบ ภายใน thread เดียวกัน (อ่านขนานกันได้ทุก worker)
+//   flusher      : fsync WAL ทุก 100ms (โหมด sync=interval)
+// event realtime จาก writer ถูกต่อท้าย outb ของ connection ปลายทางแล้ว "ปลุก" worker ด้วย UDP
+use sys
+use buf
+use vec
+use conn
+use exec
+use help
+
+struct Worker { id i64; wake u64; port i64; lock *u8; inbox *vec.V64; conns *vec.V64; fds *u8; fdcap i64; db *exec.DB; resp *buf.Buf; sender u64 }
+
+fn POLLRD() i64 { return 256 }
+fn POLLWR() i64 { return 16 }
+
+fn worker_make(id i64, db *exec.DB, sender u64) *Worker {
+    unsafe {
+        let w = sys.alloc(88) as *Worker
+        let wake = sys.udp_wake_socket()
+        *w = Worker(id, wake, sys.udp_port(wake), sys.lock_new(), vec.new64(16), vec.new64(64), sys.zalloc(16 * 64), 64, db, buf.make(65536), sender)
+        return w
+    }
+}
+
+fn add_conn(w *Worker, c *conn.Conn) {
+    unsafe {
+        sys.wlock((*w).lock)
+        vec.push64((*w).inbox, c as i64)
+        sys.wunlock((*w).lock)
+        sys.udp_poke((*w).sender, (*w).port)
+    }
+}
+
+// ---------- utils ----------
+
+fn starts(p *u8, n i64, s str) bool {
+    unsafe {
+        let k = sys.sptr(s)
+        let m = sys.slen(s)
+        if n < m { return false }
+        return sys.eq_bytes(p, m, k, m)
+    }
+}
+
+fn is_space(c i64) bool { return c == 32 or c == 9 or c == 10 or c == 13 }
+
+fn send_now(c *conn.Conn) {
+    unsafe {
+        sys.wlock((*c).lock)
+        let o = (*c).outb
+        let sent = 0
+        let total = buf.len(o)
+        while sent < total {
+            let chunk = total - sent
+            if chunk > 1048576 { chunk = 1048576 }
+            let w = sys.sock_send((*c).sock, buf.ptr(o) + sent, chunk)
+            if w <= 0 {
+                if not sys.would_block() { (*c).closing = 1 }
+                break
+            }
+            sent += w
+        }
+        if sent > 0 { buf.consume(o, sent) }
+        sys.wunlock((*c).lock)
+    }
+}
+
+fn pending(c *conn.Conn) i64 {
+    unsafe {
+        sys.wlock((*c).lock)
+        let n = buf.len((*c).outb)
+        sys.wunlock((*c).lock)
+        return n
+    }
+}
+
+// ---------- line protocol ----------
+
+// หาคำสั่งที่สมบูรณ์ใน inb: newline ที่อยู่นอก string และนอก {..}/[..]
+fn process_lines(w *Worker, c *conn.Conn) {
+    unsafe {
+        let ib = (*c).inb
+        let p = buf.ptr(ib)
+        let n = buf.len(ib)
+        let start = 0
+        let i = (*c).scan
+        let resp = (*w).resp
+        let produced = false
+        while i < n {
+            let ch = p[i] as i64
+            if (*c).instr != 0 {
+                if (*c).esc != 0 {
+                    (*c).esc = 0
+                } else if ch == 92 {
+                    (*c).esc = 1
+                } else if ch == 34 {
+                    (*c).instr = 0
+                }
+            } else if ch == 34 {
+                (*c).instr = 1
+            } else if ch == 123 or ch == 91 {
+                (*c).depth += 1
+            } else if (ch == 125 or ch == 93) and (*c).depth > 0 {
+                (*c).depth -= 1
+            } else if ch == 10 and (*c).depth == 0 {
+                let s = start
+                let e = i
+                while s < e and is_space(p[s] as i64) { s += 1 }
+                while e > s and is_space(p[e - 1] as i64) { e -= 1 }
+                if e > s {
+                    buf.clear(resp)
+                    exec.run((*w).db, c, p + s, e - s, resp)
+                    buf.byte(resp, 10)
+                    conn.append(c, buf.ptr(resp), buf.len(resp))
+                    produced = true
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        if start > 0 { buf.consume(ib, start) }
+        (*c).scan = i - start
+        if buf.len(ib) > 67108864 {
+            let msg = "{\"ok\":false,\"error\":\"command too large (64 MB limit) or missing newline\"}\n"
+            conn.append(c, sys.sptr(msg), sys.slen(msg))
+            (*c).closing = 2
+        }
+    }
+}
+
+// ---------- HTTP ----------
+
+fn find_seq(p *u8, n i64, s str) i64 {
+    unsafe {
+        let k = sys.sptr(s)
+        let m = sys.slen(s)
+        let i = 0
+        while i + m <= n {
+            if p[i] == k[0] and sys.eq_bytes(p + i, m, k, m) { return i }
+            i += 1
+        }
+        return -1
+    }
+}
+
+fn header_value(p *u8, n i64, name str, out_len *i64) i64 {
+    unsafe {
+        // ค้นหาแบบไม่สนตัวพิมพ์ "\r\nname:" แล้วคืน offset ของค่า
+        let k = sys.sptr(name)
+        let m = sys.slen(name)
+        let i = 0
+        while i + m + 3 < n {
+            if p[i] == (10 as u8) {
+                let ok = true
+                for j in 0..m {
+                    let a = p[i + 1 + j] as i64
+                    if a >= 65 and a <= 90 { a += 32 }
+                    if a != (k[j] as i64) {
+                        ok = false
+                        break
+                    }
+                }
+                if ok and p[i + 1 + m] == (58 as u8) {
+                    let s = i + 2 + m
+                    while s < n and p[s] == (32 as u8) { s += 1 }
+                    let e = s
+                    while e < n and p[e] != (13 as u8) and p[e] != (10 as u8) { e += 1 }
+                    *out_len = e - s
+                    return s
+                }
+            }
+            i += 1
+        }
+        *out_len = 0
+        return -1
+    }
+}
+
+fn hexv(c i64) i64 {
+    unsafe {
+        if c >= 48 and c <= 57 { return c - 48 }
+        if c >= 97 and c <= 102 { return c - 87 }
+        if c >= 65 and c <= 70 { return c - 55 }
+        return 0
+    }
+}
+
+// ถอด %XX และ + ของ query string
+fn url_decode(p *u8, n i64, out *buf.Buf) {
+    unsafe {
+        let i = 0
+        while i < n {
+            let c = p[i] as i64
+            if c == 37 and i + 2 < n {
+                buf.byte(out, hexv(p[i + 1] as i64) * 16 + hexv(p[i + 2] as i64))
+                i += 3
+            } else if c == 43 {
+                buf.byte(out, 32)
+                i += 1
+            } else {
+                buf.byte(out, c)
+                i += 1
+            }
+        }
+    }
+}
+
+// ค่า parameter q จาก query string ของ path
+fn query_param(path *u8, n i64, out *buf.Buf) bool {
+    unsafe {
+        let q = 0
+        while q < n and path[q] != (63 as u8) { q += 1 }
+        let i = q + 1
+        while i < n {
+            let s = i
+            while i < n and path[i] != (38 as u8) { i += 1 }
+            if i - s >= 2 and path[s] == (113 as u8) and path[s + 1] == (61 as u8) {
+                url_decode(path + s + 2, i - s - 2, out)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+fn http_head(o *buf.Buf, status str, ctype str, len i64, keep bool) {
+    unsafe {
+        buf.text(o, "HTTP/1.1 ")
+        buf.text(o, status)
+        buf.text(o, "\r\nContent-Type: ")
+        buf.text(o, ctype)
+        buf.text(o, "\r\nContent-Length: ")
+        buf.num(o, len)
+        buf.text(o, "\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nServer: DevDB\r\n")
+        if keep { buf.text(o, "Connection: keep-alive\r\n\r\n") } else { buf.text(o, "Connection: close\r\n\r\n") }
+    }
+}
+
+// รันหลายคำสั่งใน body (แยกด้วย newline นอก JSON) — 1 คำสั่งคืน object, หลายคำสั่งคืน array
+fn run_body(w *Worker, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
+    unsafe {
+        let count = 0
+        let allok = true
+        let start = 0
+        let depth = 0
+        let instr = false
+        let esc = false
+        let tmp = buf.make(1024)
+        let i = 0
+        while i <= n {
+            let ch = 10
+            if i < n { ch = p[i] as i64 }
+            let boundary = false
+            if instr {
+                if esc {
+                    esc = false
+                } else if ch == 92 {
+                    esc = true
+                } else if ch == 34 {
+                    instr = false
+                }
+                if i == n { boundary = true }
+            } else if ch == 34 {
+                instr = true
+            } else if ch == 123 or ch == 91 {
+                depth += 1
+            } else if (ch == 125 or ch == 93) and depth > 0 {
+                depth -= 1
+            } else if ch == 10 and (depth == 0 or i == n) {
+                boundary = true
+            }
+            if boundary {
+                let s = start
+                let e = i
+                while s < e and is_space(p[s] as i64) { s += 1 }
+                while e > s and is_space(p[e - 1] as i64) { e -= 1 }
+                if e > s {
+                    if count > 0 { buf.byte(tmp, 44) }
+                    if not exec.run((*w).db, c, p + s, e - s, tmp) { allok = false }
+                    count += 1
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        if count == 0 {
+            buf.text(out, "{\"ok\":false,\"error\":\"empty query\",\"hint\":\"POST a DQL command as the body, e.g. find users limit 5 — or GET / for help\"}")
+            allok = false
+        } else if count == 1 {
+            buf.bytes(out, buf.ptr(tmp), buf.len(tmp))
+        } else {
+            buf.byte(out, 91)
+            buf.bytes(out, buf.ptr(tmp), buf.len(tmp))
+            buf.byte(out, 93)
+        }
+        buf.free(tmp)
+        return allok
+    }
+}
+
+fn respond(c *conn.Conn, status str, ctype str, body *buf.Buf, keep bool) {
+    unsafe {
+        let o = buf.make(buf.len(body) + 256)
+        http_head(o, status, ctype, buf.len(body), keep)
+        buf.bytes(o, buf.ptr(body), buf.len(body))
+        conn.append(c, buf.ptr(o), buf.len(o))
+        buf.free(o)
+    }
+}
+
+// จัดการ request ที่สมบูรณ์หนึ่งรายการ
+fn http_request(w *Worker, c *conn.Conn, p *u8, hlen i64, body *u8, blen i64) {
+    unsafe {
+        let i = 0
+        while i < hlen and p[i] != (32 as u8) { i += 1 }
+        let mp = p
+        let mn = i
+        i += 1
+        let ps = i
+        while i < hlen and p[i] != (32 as u8) { i += 1 }
+        let path = p + ps
+        let pn = i - ps
+        // path ไม่รวม query string
+        let pathlen = 0
+        while pathlen < pn and path[pathlen] != (63 as u8) { pathlen += 1 }
+        let cl: i64 = 0
+        let cv = header_value(p, hlen, "connection", &cl)
+        let keep = not (cv >= 0 and cl == 5 and (p[cv] == (99 as u8) or p[cv] == (67 as u8)))
+        let body_out = buf.make(1024)
+        if starts(mp, mn, "OPTIONS") {
+            respond(c, "204 No Content", "text/plain", body_out, keep)
+        } else if pathlen == 7 and starts(path, pathlen, "/health") {
+            buf.text(body_out, "{\"ok\":true,\"status\":\"up\"}")
+            respond(c, "200 OK", "application/json", body_out, keep)
+        } else if pathlen == 6 and starts(path, pathlen, "/watch") {
+            let q = buf.make(256)
+            if not query_param(path, pn, q) and blen > 0 { buf.bytes(q, body, blen) }
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\nServer: DevDB\r\n\r\n"
+            conn.append(c, sys.sptr(hdr), sys.slen(hdr))
+            (*c).mode = conn.SSE()
+            // ยอมให้ส่งแค่ "users where ..." ได้ด้วย
+            let qp = buf.ptr(q)
+            let qn = buf.len(q)
+            while qn > 0 and is_space(qp[0] as i64) {
+                qp = qp + 1
+                qn -= 1
+            }
+            let cmdb = buf.make(qn + 8)
+            if not (starts(qp, qn, "watch") or starts(qp, qn, "subscribe") or starts(qp, qn, "listen")) { buf.text(cmdb, "watch ") }
+            buf.bytes(cmdb, qp, qn)
+            if not exec.run((*w).db, c, buf.ptr(cmdb), buf.len(cmdb), body_out) { (*c).closing = 2 }
+            conn.push_event(c, buf.ptr(body_out), buf.len(body_out))
+            buf.free(cmdb)
+            buf.free(q)
+        } else if pathlen <= 1 or (pathlen == 6 and starts(path, pathlen, "/query")) or (pathlen == 2 and starts(path, pathlen, "/q")) {
+            let q = buf.make(256)
+            let has = query_param(path, pn, q)
+            if not has and blen > 0 {
+                buf.bytes(q, body, blen)
+                has = true
+            }
+            if not has and pathlen <= 1 {
+                // หน้าแรก: แสดง help แบบข้อความธรรมดา
+                buf.text(body_out, help_header())
+                let h = help_text()
+                buf.bytes(body_out, sys.sptr(h), sys.slen(h))
+                buf.byte(body_out, 10)
+                respond(c, "200 OK", "text/plain; charset=utf-8", body_out, keep)
+            } else {
+                let ok = run_body(w, c, buf.ptr(q), buf.len(q), body_out)
+                if ok { respond(c, "200 OK", "application/json", body_out, keep) } else { respond(c, "400 Bad Request", "application/json", body_out, keep) }
+            }
+            buf.free(q)
+        } else {
+            buf.text(body_out, "{\"ok\":false,\"error\":\"not found\",\"hint\":\"use POST /query, GET /query?q=..., GET /watch?q=..., GET /health or GET / for help\"}")
+            respond(c, "404 Not Found", "application/json", body_out, keep)
+        }
+        buf.free(body_out)
+        if not keep and (*c).mode != conn.SSE() { (*c).closing = 2 }
+    }
+}
+
+fn help_header() str { return "DevDB HTTP API — POST /query with DQL commands in the body (one per line).\nExample: curl -d 'find users where age > 30 limit 5' http://127.0.0.1:7070/query\n\n" }
+
+fn help_text() str { return help.text() }
+
+fn process_http(w *Worker, c *conn.Conn) {
+    unsafe {
+        while (*c).mode == conn.HTTP() and (*c).closing == 0 {
+            let ib = (*c).inb
+            let p = buf.ptr(ib)
+            let n = buf.len(ib)
+            let h = find_seq(p, n, "\r\n\r\n")
+            if h < 0 {
+                if n > 65536 {
+                    let b = buf.make(64)
+                    buf.text(b, "{\"ok\":false,\"error\":\"request headers too large\"}")
+                    respond(c, "431 Request Header Fields Too Large", "application/json", b, false)
+                    buf.free(b)
+                    (*c).closing = 2
+                }
+                return
+            }
+            let cl: i64 = 0
+            let cv = header_value(p, h + 2, "content-length", &cl)
+            let blen = 0
+            if cv >= 0 {
+                for k in 0..cl {
+                    let d = p[cv + k] as i64
+                    if d >= 48 and d <= 57 { blen = blen * 10 + (d - 48) }
+                }
+            }
+            if blen > 268435456 {
+                (*c).closing = 1
+                return
+            }
+            if n < h + 4 + blen { return }
+            http_request(w, c, p, h, p + h + 4, blen)
+            buf.consume(ib, h + 4 + blen)
+        }
+        if (*c).mode == conn.SSE() { buf.clear((*c).inb) }
+    }
+}
+
+// ---------- worker loop ----------
+
+fn detect(c *conn.Conn) {
+    unsafe {
+        let ib = (*c).inb
+        let p = buf.ptr(ib)
+        let n = buf.len(ib)
+        // HTTP: METHOD ตัวพิมพ์ใหญ่ตามด้วย " /"
+        let i = 0
+        while i < n and i < 8 and (p[i] as i64) >= 65 and (p[i] as i64) <= 90 { i += 1 }
+        if i >= 3 and i + 1 < n and p[i] == (32 as u8) and p[i + 1] == (47 as u8) {
+            (*c).mode = conn.HTTP()
+        } else if n > 0 and (i < 3 or i >= 8 or i + 1 < n) {
+            (*c).mode = conn.LINE()
+        } else if n >= 10 {
+            (*c).mode = conn.LINE()
+        }
+    }
+}
+
+fn read_conn(c *conn.Conn) {
+    unsafe {
+        let ib = (*c).inb
+        while true {
+            buf.reserve(ib, 65536)
+            let r = sys.sock_recv((*c).sock, buf.ptr(ib) + buf.len(ib), 65536)
+            if r > 0 {
+                (*ib).len += r
+                if r < 65536 { return }
+            } else if r == 0 {
+                (*c).closing = 2
+                return
+            } else {
+                if not sys.would_block() { (*c).closing = 1 }
+                return
+            }
+        }
+    }
+}
+
+fn close_conn(c *conn.Conn) {
+    unsafe {
+        exec.drop_conn_subs(c)
+        unsafe { sys.sock_close((*c).sock) }
+        conn.free(c)
+    }
+}
+
+fn worker_loop(w *Worker) i64 {
+    unsafe {
+        let drain = sys.alloc(64)
+        while true {
+            // รับ connection ใหม่
+            sys.wlock((*w).lock)
+            for i in 0..vec.len64((*w).inbox) { vec.push64((*w).conns, vec.get64((*w).inbox, i)) }
+            vec.clear64((*w).inbox)
+            sys.wunlock((*w).lock)
+            let conns = (*w).conns
+            let nc = vec.len64(conns)
+            if nc + 1 > (*w).fdcap {
+                let cap = (nc + 1) * 2
+                sys.release((*w).fds)
+                (*w).fds = sys.zalloc(cap * 16)
+                (*w).fdcap = cap
+            }
+            let fds = (*w).fds
+            ((fds) as *u64)[0] = (*w).wake
+            ((fds + 8) as *i16)[0] = POLLRD() as i16
+            ((fds + 10) as *i16)[0] = 0 as i16
+            for i in 0..nc {
+                let c = vec.get64(conns, i) as *conn.Conn
+                let e = fds + (i + 1) * 16
+                (e as *u64)[0] = (*c).sock
+                let ev = POLLRD()
+                if pending(c) > 0 { ev = ev | POLLWR() }
+                ((e + 8) as *i16)[0] = ev as i16
+                ((e + 10) as *i16)[0] = 0 as i16
+            }
+            sys.poll(fds, nc + 1, 1000)
+            if (((fds + 10) as *i16)[0] as i64) != 0 {
+                while sys.sock_recv((*w).wake, drain, 64) > 0 { }
+            }
+            for i in 0..nc {
+                let c = vec.get64(conns, i) as *conn.Conn
+                let re = (((fds + (i + 1) * 16 + 10) as *i16)[0] as i64)
+                if (re & (POLLRD() | 1 | 2 | 4)) != 0 and (*c).closing == 0 {
+                    read_conn(c)
+                    if (*c).mode == conn.UNKNOWN() { detect(c) }
+                    if (*c).mode == conn.LINE() { process_lines(w, c) }
+                    if (*c).mode == conn.HTTP() { process_http(w, c) }
+                    if (*c).mode == conn.SSE() { buf.clear((*c).inb) }
+                }
+                if pending(c) > 0 { send_now(c) }
+            }
+            // ปิด connection ที่จบแล้ว
+            let i = 0
+            while i < vec.len64(conns) {
+                let c = vec.get64(conns, i) as *conn.Conn
+                let done = (*c).closing == 1 or ((*c).closing == 2 and pending(c) == 0)
+                if done {
+                    vec.swap_remove64(conns, i)
+                    close_conn(c)
+                } else {
+                    i += 1
+                }
+            }
+        }
+        return 0
+    }
+}
+
+fn flusher_loop(db *exec.DB) i64 {
+    unsafe {
+        while true {
+            sys.sleep_ms(100)
+            exec.flush(db)
+        }
+        return 0
+    }
+}
+
+fn worker_entry(wp i64) i64 { unsafe { return worker_loop(wp as *Worker) } }
+fn flusher_entry(dbp i64) i64 { unsafe { return flusher_loop(dbp as *exec.DB) } }
+
+// เริ่ม server (ไม่ return)
+fn serve(db *exec.DB, ip i64, port i64, nworkers i64) i64 {
+    unsafe {
+        let ls = sys.tcp_listen(ip, port)
+        if ls == sys.INVALID() {
+            sys.err("devdb: cannot listen on the port (already in use?)\n")
+            return 1
+        }
+        let sender = sys.udp_wake_socket()
+        let workers = vec.new64(nworkers)
+        for i in 0..nworkers {
+            let w = worker_make(i, db, sender)
+            vec.push64(workers, w as i64)
+            let wp = w as i64
+            let t = spawn(fn() i64 { return worker_entry(wp) })
+        }
+        let dbp = db as i64
+        if (*db).sync == 1 {
+            let ft = spawn(fn() i64 { return flusher_entry(dbp) })
+        }
+        let next = 0
+        while true {
+            let s = sys.sock_accept(ls)
+            if s != sys.INVALID() {
+                sys.nonblock(s)
+                sys.nodelay(s)
+                let w = vec.get64(workers, next % nworkers) as *Worker
+                let c = conn.make(s, (*w).port, sender, next)
+                add_conn(w, c)
+                next += 1
+            }
+        }
+        return 0
+    }
+}

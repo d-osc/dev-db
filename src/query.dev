@@ -1,0 +1,758 @@
+// query.dev — parser ของภาษา DQL (DevDB Query Language)
+//
+// ออกแบบให้คนและ AI agent เขียนได้ในบรรทัดเดียว เช่น
+//   find users where age >= 18 and city = "BKK" order by age desc limit 10
+// รายละเอียดไวยากรณ์ทั้งหมดอยู่ใน help ของ exec.dev และ docs/DQL.md
+use sys
+use buf
+use vec
+use json
+
+// ---- ชนิดคำสั่ง ----
+fn INSERT() i64 { return 1 }
+fn GET() i64 { return 2 }
+fn FIND() i64 { return 3 }
+fn COUNT() i64 { return 4 }
+fn SEARCH() i64 { return 5 }
+fn UPDATE() i64 { return 6 }
+fn DELETE() i64 { return 7 }
+fn WATCH() i64 { return 8 }
+fn UNWATCH() i64 { return 9 }
+fn COLLECTIONS() i64 { return 10 }
+fn DESCRIBE() i64 { return 11 }
+fn DROP() i64 { return 12 }
+fn HELP() i64 { return 13 }
+fn PING() i64 { return 14 }
+fn STATS() i64 { return 15 }
+fn COMPACT() i64 { return 16 }
+fn PUT() i64 { return 17 }
+fn UPSERT() i64 { return 18 }
+
+// ---- node ของ predicate (แต่ละ node มี 12 ช่อง i64) ----
+fn NS() i64 { return 12 }
+fn AND() i64 { return 1 }
+fn OR() i64 { return 2 }
+fn NOT() i64 { return 3 }
+fn CMP() i64 { return 4 }
+fn EXISTS() i64 { return 5 }
+fn MISSINGOP() i64 { return 6 }
+
+fn EQ() i64 { return 1 }
+fn NE() i64 { return 2 }
+fn GT() i64 { return 3 }
+fn GE() i64 { return 4 }
+fn LT() i64 { return 5 }
+fn LE() i64 { return 6 }
+fn CONTAINS() i64 { return 7 }
+fn PREFIX() i64 { return 8 }
+
+// slot ของ node
+fn S_OP() i64 { return 0 }
+fn S_CMP() i64 { return 1 }
+fn S_A() i64 { return 2 }
+fn S_B() i64 { return 3 }
+fn S_FOFF() i64 { return 4 }
+fn S_FLEN() i64 { return 5 }
+fn S_KIND() i64 { return 6 }
+fn S_IV() i64 { return 7 }
+fn S_SOFF() i64 { return 8 }
+fn S_SLEN() i64 { return 9 }
+fn S_COL() i64 { return 10 }
+fn S_RES() i64 { return 11 }
+
+struct Plan { nodes *vec.V64; arena *buf.Buf; root i64 }
+
+struct Cmd { kind i64; cp *u8; cn i64; plan *Plan; ofoff i64; ofn i64; desc i64; limit i64; offset i64; fields *vec.V64; jp *u8; jn i64; ids *vec.V64; qoff i64; qn i64; byoff i64; byn i64; err *buf.Buf; errpos i64; text *u8; tlen i64; setp *u8; setn i64 }
+
+fn plan_make() *Plan {
+    unsafe {
+        let p = sys.alloc(24) as *Plan
+        *p = Plan(vec.new64(NS() * 4), buf.make(64), -1)
+        return p
+    }
+}
+
+fn plan_free(p *Plan) {
+    unsafe {
+        vec.free64((*p).nodes)
+        buf.free((*p).arena)
+        sys.release(p as *u8)
+    }
+}
+
+fn nget(p *Plan, node i64, slot i64) i64 {
+    unsafe { return vec.get64((*p).nodes, node * NS() + slot) }
+}
+
+fn nset(p *Plan, node i64, slot i64, v i64) {
+    unsafe { vec.set64((*p).nodes, node * NS() + slot, v) }
+}
+
+fn node(p *Plan, op i64) i64 {
+    unsafe {
+        let idx = vec.len64((*p).nodes) / NS()
+        for k in 0..NS() { vec.push64((*p).nodes, 0) }
+        nset(p, idx, S_OP(), op)
+        nset(p, idx, S_A(), -1)
+        nset(p, idx, S_B(), -1)
+        nset(p, idx, S_COL(), -1)
+        nset(p, idx, S_RES(), -1)
+        return idx
+    }
+}
+
+fn nodes(p *Plan) i64 { unsafe { return vec.len64((*p).nodes) / NS() } }
+fn arena(p *Plan) *u8 { unsafe { return buf.ptr((*p).arena) } }
+
+fn cmd_make(text *u8, n i64) *Cmd {
+    unsafe {
+        let c = sys.alloc(184) as *Cmd
+        *c = Cmd(0, null, 0, plan_make(), 0, 0, 0, -1, 0, null, null, 0, null, 0, 0, 0, 0, buf.make(64), 0, text, n, null, 0)
+        return c
+    }
+}
+
+fn cmd_free(c *Cmd) {
+    unsafe {
+        plan_free((*c).plan)
+        if (*c).fields != null { vec.free64((*c).fields) }
+        if (*c).ids != null { vec.free64((*c).ids) }
+        buf.free((*c).err)
+        sys.release(c as *u8)
+    }
+}
+
+// ---------- lexer helpers ----------
+
+fn is_ident(c i64) bool {
+    unsafe {
+        return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 46 or c == 36 or c == 45 or c >= 128
+    }
+}
+
+fn lowerc(c i64) i64 {
+    unsafe {
+        if c >= 65 and c <= 90 { return c + 32 }
+        return c
+    }
+}
+
+// keyword แบบไม่สนตัวพิมพ์ ต้องตามด้วยอักขระที่ไม่ใช่ identifier
+fn kw(l *json.Lex, s str) bool {
+    unsafe {
+        json.ws(l)
+        let k = sys.sptr(s)
+        let n = sys.slen(s)
+        if (*l).i + n > (*l).n { return false }
+        for j in 0..n {
+            if lowerc((*l).p[(*l).i + j] as i64) != (k[j] as i64) { return false }
+        }
+        if (*l).i + n < (*l).n and is_ident((*l).p[(*l).i + n] as i64) { return false }
+        (*l).i += n
+        return true
+    }
+}
+
+fn sym(l *json.Lex, s str) bool {
+    unsafe {
+        json.ws(l)
+        let k = sys.sptr(s)
+        let n = sys.slen(s)
+        if (*l).i + n > (*l).n { return false }
+        for j in 0..n {
+            if (*l).p[(*l).i + j] != k[j] { return false }
+        }
+        (*l).i += n
+        return true
+    }
+}
+
+fn at_end(l *json.Lex) bool {
+    unsafe {
+        json.ws(l)
+        unsafe { return (*l).i >= (*l).n }
+    }
+}
+
+// identifier: คืนความยาว (0 = ไม่พบ) และตั้ง start ไว้ใน *start
+fn ident(l *json.Lex, start *i64) i64 {
+    unsafe {
+        json.ws(l)
+        let s = (*l).i
+        // รองรับชื่อในเครื่องหมาย `...` ด้วย
+        if (*l).i < (*l).n and (*l).p[(*l).i] == (96 as u8) {
+            (*l).i += 1
+            let s2 = (*l).i
+            while (*l).i < (*l).n and (*l).p[(*l).i] != (96 as u8) { (*l).i += 1 }
+            let len = (*l).i - s2
+            if (*l).i < (*l).n { (*l).i += 1 }
+            *start = s2
+            return len
+        }
+        while (*l).i < (*l).n and is_ident((*l).p[(*l).i] as i64) { (*l).i += 1 }
+        *start = s
+        return (*l).i - s
+    }
+}
+
+fn integer(l *json.Lex, out *i64) bool {
+    unsafe {
+        json.ws(l)
+        let s = (*l).i
+        let neg = false
+        if (*l).i < (*l).n and (*l).p[(*l).i] == (45 as u8) {
+            neg = true
+            (*l).i += 1
+        }
+        let v = 0
+        let digits = 0
+        while (*l).i < (*l).n {
+            let c = (*l).p[(*l).i] as i64
+            if c < 48 or c > 57 { break }
+            v = v * 10 + (c - 48)
+            digits += 1
+            (*l).i += 1
+        }
+        if digits == 0 {
+            (*l).i = s
+            return false
+        }
+        if neg { v = 0 - v }
+        *out = v
+        return true
+    }
+}
+
+fn error(c *Cmd, l *json.Lex, msg str) bool {
+    unsafe {
+        if buf.len((*c).err) == 0 {
+            buf.text((*c).err, msg)
+            (*c).errpos = (*l).i
+        }
+        return false
+    }
+}
+
+// ---------- literal ----------
+
+// อ่าน literal ลง node: string ("..." หรือ '...'), number, true/false/null
+fn literal(c *Cmd, l *json.Lex, nd i64) bool {
+    unsafe {
+        let p = (*c).plan
+        json.ws(l)
+        let ch = json.peek(l)
+        if ch == 39 {
+            // single-quoted string: '...' รองรับ \' และ \\
+            (*l).i += 1
+            let off = buf.len((*p).arena)
+            while (*l).i < (*l).n and (*l).p[(*l).i] != (39 as u8) {
+                let b = (*l).p[(*l).i] as i64
+                if b == 92 and (*l).i + 1 < (*l).n {
+                    (*l).i += 1
+                    b = (*l).p[(*l).i] as i64
+                }
+                buf.byte((*p).arena, b)
+                (*l).i += 1
+            }
+            if (*l).i >= (*l).n { return error(c, l, "unterminated string") }
+            (*l).i += 1
+            nset(p, nd, S_KIND(), json.STR())
+            nset(p, nd, S_SOFF(), off)
+            nset(p, nd, S_SLEN(), buf.len((*p).arena) - off)
+            return true
+        }
+        if ch == 34 {
+            let off = buf.len((*p).arena)
+            if not json.string(l, (*p).arena) { return error(c, l, "bad string literal") }
+            nset(p, nd, S_KIND(), json.STR())
+            nset(p, nd, S_SOFF(), off)
+            nset(p, nd, S_SLEN(), buf.len((*p).arena) - off)
+            return true
+        }
+        let v = json.val()
+        let sb = buf.make(8)
+        let ok = false
+        if ch != 123 and ch != 91 { ok = json.value(l, v, sb) }
+        if ok {
+            nset(p, nd, S_KIND(), (*v).kind)
+            if (*v).kind == json.FLOAT() {
+                let bits: i64 = 0
+                let fp = (&bits) as *f64
+                fp[0] = (*v).fv
+                nset(p, nd, S_IV(), bits)
+            } else {
+                nset(p, nd, S_IV(), (*v).iv)
+            }
+        }
+        sys.release(v as *u8)
+        buf.free(sb)
+        if not ok { return error(c, l, "expected a value: number, \"string\", true, false or null") }
+        return true
+    }
+}
+
+fn lit_float(p *Plan, nd i64) f64 {
+    unsafe {
+        let bits = nget(p, nd, S_IV())
+        if nget(p, nd, S_KIND()) == json.INT() { return bits as f64 }
+        let fp = (&bits) as *f64
+        return fp[0]
+    }
+}
+
+// ---------- expression ----------
+
+fn expr(c *Cmd, l *json.Lex, depth i64) i64 {
+    unsafe {
+        if depth > 64 {
+            error(c, l, "expression nested too deeply")
+            return -1
+        }
+        let left = conj(c, l, depth)
+        if left < 0 { return -1 }
+        while kw(l, "or") or sym(l, "||") {
+            let right = conj(c, l, depth)
+            if right < 0 { return -1 }
+            let n = node((*c).plan, OR())
+            nset((*c).plan, n, S_A(), left)
+            nset((*c).plan, n, S_B(), right)
+            left = n
+        }
+        return left
+    }
+}
+
+fn conj(c *Cmd, l *json.Lex, depth i64) i64 {
+    unsafe {
+        let left = unary(c, l, depth)
+        if left < 0 { return -1 }
+        while kw(l, "and") or sym(l, "&&") {
+            let right = unary(c, l, depth)
+            if right < 0 { return -1 }
+            let n = node((*c).plan, AND())
+            nset((*c).plan, n, S_A(), left)
+            nset((*c).plan, n, S_B(), right)
+            left = n
+        }
+        return left
+    }
+}
+
+fn unary(c *Cmd, l *json.Lex, depth i64) i64 {
+    unsafe {
+        let bang = false
+        json.ws(l)
+        if json.peek(l) == 33 and (*l).i + 1 < (*l).n and (*l).p[(*l).i + 1] != (61 as u8) {
+            (*l).i += 1
+            bang = true
+        }
+        if bang or kw(l, "not") {
+            let inner = unary(c, l, depth + 1)
+            if inner < 0 { return -1 }
+            let n = node((*c).plan, NOT())
+            nset((*c).plan, n, S_A(), inner)
+            return n
+        }
+        if sym(l, "(") {
+            let inner = expr(c, l, depth + 1)
+            if inner < 0 { return -1 }
+            if not sym(l, ")") {
+                error(c, l, "expected ')'")
+                return -1
+            }
+            return inner
+        }
+        return compare(c, l)
+    }
+}
+
+fn negate(p *Plan, inner i64) i64 {
+    unsafe {
+        let n = node(p, NOT())
+        nset(p, n, S_A(), inner)
+        return n
+    }
+}
+
+fn compare(c *Cmd, l *json.Lex) i64 {
+    unsafe {
+        let p = (*c).plan
+        let fs: i64 = 0
+        let fl = ident(l, &fs)
+        if fl == 0 {
+            error(c, l, "expected a field name")
+            return -1
+        }
+        let foff = buf.len((*p).arena)
+        buf.bytes((*p).arena, (*l).p + fs, fl)
+        if kw(l, "exists") {
+            let n = node(p, EXISTS())
+            nset(p, n, S_FOFF(), foff)
+            nset(p, n, S_FLEN(), fl)
+            return n
+        }
+        if kw(l, "missing") {
+            let n = node(p, MISSINGOP())
+            nset(p, n, S_FOFF(), foff)
+            nset(p, n, S_FLEN(), fl)
+            return n
+        }
+        if kw(l, "is") {
+            let neg = kw(l, "not")
+            if not kw(l, "null") {
+                error(c, l, "expected 'null' after 'is'")
+                return -1
+            }
+            let n = node(p, CMP())
+            nset(p, n, S_CMP(), EQ())
+            nset(p, n, S_FOFF(), foff)
+            nset(p, n, S_FLEN(), fl)
+            nset(p, n, S_KIND(), json.NULL())
+            if neg { return negate(p, n) }
+            return n
+        }
+        let notin = false
+        if kw(l, "not") {
+            if not kw(l, "in") {
+                error(c, l, "expected 'in' after 'not'")
+                return -1
+            }
+            notin = true
+        }
+        if notin or kw(l, "in") {
+            if not sym(l, "[") and not sym(l, "(") {
+                error(c, l, "expected '[' after 'in'")
+                return -1
+            }
+            let acc = -1
+            while true {
+                if sym(l, "]") or sym(l, ")") { break }
+                let n = node(p, CMP())
+                nset(p, n, S_CMP(), EQ())
+                nset(p, n, S_FOFF(), foff)
+                nset(p, n, S_FLEN(), fl)
+                if not literal(c, l, n) { return -1 }
+                if acc < 0 {
+                    acc = n
+                } else {
+                    let o = node(p, OR())
+                    nset(p, o, S_A(), acc)
+                    nset(p, o, S_B(), n)
+                    acc = o
+                }
+                sym(l, ",")
+                if at_end(l) {
+                    error(c, l, "expected ']' to close the list")
+                    return -1
+                }
+            }
+            if acc < 0 {
+                // in [] ว่าง = เท็จเสมอ
+                let ex = node(p, EXISTS())
+                nset(p, ex, S_FOFF(), foff)
+                nset(p, ex, S_FLEN(), fl)
+                let mi = node(p, MISSINGOP())
+                nset(p, mi, S_FOFF(), foff)
+                nset(p, mi, S_FLEN(), fl)
+                acc = node(p, AND())
+                nset(p, acc, S_A(), ex)
+                nset(p, acc, S_B(), mi)
+            }
+            if notin { return negate(p, acc) }
+            return acc
+        }
+        let op = 0
+        if sym(l, "==") { op = EQ() }
+        if op == 0 and sym(l, "!=") { op = NE() }
+        if op == 0 and sym(l, "<>") { op = NE() }
+        if op == 0 and sym(l, ">=") { op = GE() }
+        if op == 0 and sym(l, "<=") { op = LE() }
+        if op == 0 and sym(l, ">") { op = GT() }
+        if op == 0 and sym(l, "<") { op = LT() }
+        if op == 0 and sym(l, "=") { op = EQ() }
+        if op == 0 and sym(l, "~") { op = CONTAINS() }
+        if op == 0 and kw(l, "contains") { op = CONTAINS() }
+        if op == 0 and kw(l, "like") { op = CONTAINS() }
+        if op == 0 and kw(l, "prefix") { op = PREFIX() }
+        if op == 0 and kw(l, "startswith") { op = PREFIX() }
+        if op == 0 {
+            error(c, l, "expected an operator: = != > >= < <= in contains prefix exists missing")
+            return -1
+        }
+        let n = node(p, CMP())
+        nset(p, n, S_FOFF(), foff)
+        nset(p, n, S_FLEN(), fl)
+        if not literal(c, l, n) { return -1 }
+        if (op == CONTAINS() or op == PREFIX()) and nget(p, n, S_KIND()) != json.STR() {
+            error(c, l, "contains/prefix need a string value")
+            return -1
+        }
+        if op == NE() {
+            nset(p, n, S_CMP(), EQ())
+            return negate(p, n)
+        }
+        nset(p, n, S_CMP(), op)
+        return n
+    }
+}
+
+// ---------- clauses ----------
+
+fn parse_fields(c *Cmd, l *json.Lex) bool {
+    unsafe {
+        let p = (*c).plan
+        if (*c).fields == null { (*c).fields = vec.new64(8) }
+        while true {
+            let fs: i64 = 0
+            let fl = ident(l, &fs)
+            if fl == 0 { return error(c, l, "expected a field name after 'fields'") }
+            let off = buf.len((*p).arena)
+            buf.bytes((*p).arena, (*l).p + fs, fl)
+            vec.push64((*c).fields, off)
+            vec.push64((*c).fields, fl)
+            if not sym(l, ",") { break }
+        }
+        return true
+    }
+}
+
+fn parse_clauses(c *Cmd, l *json.Lex) bool {
+    unsafe {
+        let p = (*c).plan
+        while not at_end(l) {
+            if kw(l, "where") {
+                if (*p).root >= 0 { return error(c, l, "duplicate 'where'") }
+                let r = expr(c, l, 0)
+                if r < 0 { return false }
+                (*p).root = r
+            } else if kw(l, "order") or kw(l, "sort") {
+                kw(l, "by")
+                let fs: i64 = 0
+                let fl = ident(l, &fs)
+                if fl == 0 { return error(c, l, "expected a field after 'order by'") }
+                (*c).ofoff = buf.len((*p).arena)
+                (*c).ofn = fl
+                buf.bytes((*p).arena, (*l).p + fs, fl)
+                if kw(l, "desc") {
+                    (*c).desc = 1
+                } else {
+                    kw(l, "asc")
+                }
+            } else if kw(l, "limit") {
+                let v: i64 = 0
+                if not integer(l, &v) or v < 0 { return error(c, l, "expected a number after 'limit'") }
+                (*c).limit = v
+            } else if kw(l, "offset") or kw(l, "skip") {
+                let v: i64 = 0
+                if not integer(l, &v) or v < 0 { return error(c, l, "expected a number after 'offset'") }
+                (*c).offset = v
+            } else if kw(l, "fields") or kw(l, "select") {
+                if not parse_fields(c, l) { return false }
+            } else if kw(l, "by") or kw(l, "group") {
+                kw(l, "by")
+                let fs: i64 = 0
+                let fl = ident(l, &fs)
+                if fl == 0 { return error(c, l, "expected a field after 'by'") }
+                (*c).byoff = buf.len((*p).arena)
+                (*c).byn = fl
+                buf.bytes((*p).arena, (*l).p + fs, fl)
+            } else {
+                return error(c, l, "unexpected text; expected where / order by / limit / offset / fields / by")
+            }
+        }
+        return true
+    }
+}
+
+fn coll_name(c *Cmd, l *json.Lex) bool {
+    unsafe {
+        kw(l, "from")
+        kw(l, "in")
+        kw(l, "into")
+        let fs: i64 = 0
+        let fl = ident(l, &fs)
+        if fl == 0 { return error(c, l, "expected a collection name") }
+        (*c).cp = (*l).p + fs
+        (*c).cn = fl
+        return true
+    }
+}
+
+// JSON object/array ทั้งก้อน (ชี้กลับไปยังข้อความคำสั่ง)
+fn json_span(c *Cmd, l *json.Lex) bool {
+    unsafe {
+        json.ws(l)
+        let ch = json.peek(l)
+        if ch != 123 and ch != 91 { return error(c, l, "expected a JSON object {...} or array [...]") }
+        let s = (*l).i
+        if not json.skip_nested(l) { return error(c, l, "unbalanced JSON brackets") }
+        (*c).jp = (*l).p + s
+        (*c).jn = (*l).i - s
+        return true
+    }
+}
+
+fn id_list(c *Cmd, l *json.Lex) bool {
+    unsafe {
+        (*c).ids = vec.new64(4)
+        sym(l, "[")
+        while true {
+            let v: i64 = 0
+            if not integer(l, &v) { break }
+            vec.push64((*c).ids, v)
+            if not sym(l, ",") { break }
+        }
+        sym(l, "]")
+        if vec.len64((*c).ids) == 0 { return error(c, l, "expected an id (number)") }
+        return true
+    }
+}
+
+// ---------- entry ----------
+
+fn parse(c *Cmd) bool {
+    unsafe {
+        let l = json.lex((*c).text, (*c).tlen)
+        let ok = parse_inner(c, l)
+        if ok and not at_end(l) { ok = error(c, l, "unexpected text after the command") }
+        sys.release(l as *u8)
+        return ok
+    }
+}
+
+fn parse_inner(c *Cmd, l *json.Lex) bool {
+    unsafe {
+        let p = (*c).plan
+        if kw(l, "insert") or kw(l, "add") {
+            (*c).kind = INSERT()
+            if not coll_name(c, l) { return false }
+            return json_span(c, l)
+        }
+        if kw(l, "upsert") {
+            (*c).kind = UPSERT()
+            if not coll_name(c, l) { return false }
+            if not kw(l, "on") { return error(c, l, "expected 'on <field>' — e.g. upsert users on email {...}") }
+            let fs: i64 = 0
+            let fl = ident(l, &fs)
+            if fl == 0 { return error(c, l, "expected a key field after 'on'") }
+            (*c).byoff = buf.len((*p).arena)
+            (*c).byn = fl
+            buf.bytes((*p).arena, (*l).p + fs, fl)
+            return json_span(c, l)
+        }
+        if kw(l, "get") {
+            (*c).kind = GET()
+            if not coll_name(c, l) { return false }
+            if not id_list(c, l) { return false }
+            if kw(l, "fields") { return parse_fields(c, l) }
+            return true
+        }
+        if kw(l, "find") or kw(l, "select") or kw(l, "list") {
+            (*c).kind = FIND()
+            if not coll_name(c, l) { return false }
+            return parse_clauses(c, l)
+        }
+        if kw(l, "count") {
+            (*c).kind = COUNT()
+            if not coll_name(c, l) { return false }
+            return parse_clauses(c, l)
+        }
+        if kw(l, "stats") {
+            (*c).kind = STATS()
+            if not coll_name(c, l) { return false }
+            let fs: i64 = 0
+            let fl = ident(l, &fs)
+            if fl == 0 { return error(c, l, "expected a numeric field: stats <collection> <field>") }
+            (*c).ofoff = buf.len((*p).arena)
+            (*c).ofn = fl
+            buf.bytes((*p).arena, (*l).p + fs, fl)
+            return parse_clauses(c, l)
+        }
+        if kw(l, "search") {
+            (*c).kind = SEARCH()
+            if not coll_name(c, l) { return false }
+            json.ws(l)
+            let tmp = node(p, CMP())
+            if not literal(c, l, tmp) or nget(p, tmp, S_KIND()) != json.STR() {
+                return error(c, l, "expected search text in quotes: search <collection> \"words\"")
+            }
+            (*c).qoff = nget(p, tmp, S_SOFF())
+            (*c).qn = nget(p, tmp, S_SLEN())
+            vec.clear64((*p).nodes)
+            return parse_clauses(c, l)
+        }
+        if kw(l, "update") or kw(l, "set") {
+            (*c).kind = UPDATE()
+            if not coll_name(c, l) { return false }
+            if kw(l, "where") {
+                let r = expr(c, l, 0)
+                if r < 0 { return false }
+                (*p).root = r
+                if not kw(l, "set") { return error(c, l, "expected 'set {...}' after the condition") }
+                return json_span(c, l)
+            }
+            if not id_list(c, l) { return false }
+            kw(l, "set")
+            return json_span(c, l)
+        }
+        if kw(l, "delete") or kw(l, "remove") {
+            (*c).kind = DELETE()
+            if not coll_name(c, l) { return false }
+            if kw(l, "where") {
+                let r = expr(c, l, 0)
+                if r < 0 { return false }
+                (*p).root = r
+                return true
+            }
+            return id_list(c, l)
+        }
+        if kw(l, "watch") or kw(l, "subscribe") or kw(l, "listen") {
+            (*c).kind = WATCH()
+            if not coll_name(c, l) { return false }
+            if kw(l, "where") {
+                let r = expr(c, l, 0)
+                if r < 0 { return false }
+                (*p).root = r
+            }
+            if kw(l, "fields") { return parse_fields(c, l) }
+            return true
+        }
+        if kw(l, "unwatch") or kw(l, "unsubscribe") {
+            (*c).kind = UNWATCH()
+            return id_list(c, l)
+        }
+        if kw(l, "collections") or kw(l, "tables") or kw(l, "show") {
+            kw(l, "collections")
+            (*c).kind = COLLECTIONS()
+            return true
+        }
+        if kw(l, "describe") or kw(l, "schema") or kw(l, "desc") {
+            (*c).kind = DESCRIBE()
+            return coll_name(c, l)
+        }
+        if kw(l, "drop") {
+            (*c).kind = DROP()
+            return coll_name(c, l)
+        }
+        if kw(l, "help") or sym(l, "?") {
+            (*c).kind = HELP()
+            while not at_end(l) { (*l).i += 1 }
+            return true
+        }
+        if kw(l, "ping") {
+            (*c).kind = PING()
+            return true
+        }
+        if kw(l, "compact") {
+            (*c).kind = COMPACT()
+            return true
+        }
+        if kw(l, "_put") {
+            (*c).kind = PUT()
+            if not coll_name(c, l) { return false }
+            if not id_list(c, l) { return false }
+            return json_span(c, l)
+        }
+        return error(c, l, "unknown command; try: insert, get, find, count, search, stats, update, upsert, delete, watch, describe, collections, help")
+    }
+}

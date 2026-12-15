@@ -1,0 +1,413 @@
+// bench.dev — benchmark ของ engine (ภายใน process) และ load test ผ่าน network
+use sys
+use buf
+use vec
+use exec
+use conn
+
+fn rnd(state *i64) i64 {
+    unsafe {
+        // xorshift64*
+        let x = *state
+        x = x ^ (x >> 12)
+        x = x ^ (x << 25)
+        x = x ^ (x >> 27)
+        *state = x
+        let r = x * 2685821657736338717
+        if r < 0 { r = 0 - (r + 1) }
+        return r
+    }
+}
+
+fn pick(state *i64, n i64) i64 { return rnd(state) % n }
+
+fn word(i i64) str {
+    unsafe {
+        let w = i % 40
+        if w == 0 { return "fast" }
+        if w == 1 { return "database" }
+        if w == 2 { return "realtime" }
+        if w == 3 { return "search" }
+        if w == 4 { return "agent" }
+        if w == 5 { return "coffee" }
+        if w == 6 { return "travel" }
+        if w == 7 { return "music" }
+        if w == 8 { return "garden" }
+        if w == 9 { return "design" }
+        if w == 10 { return "engineer" }
+        if w == 11 { return "startup" }
+        if w == 12 { return "football" }
+        if w == 13 { return "cooking" }
+        if w == 14 { return "photo" }
+        if w == 15 { return "reading" }
+        if w == 16 { return "cloud" }
+        if w == 17 { return "network" }
+        if w == 18 { return "mobile" }
+        if w == 19 { return "security" }
+        if w == 20 { return "ฐานข้อมูล" }
+        if w == 21 { return "กาแฟ" }
+        if w == 22 { return "ท่องเที่ยว" }
+        if w == 23 { return "ดนตรี" }
+        if w == 24 { return "ทะเล" }
+        if w == 25 { return "ภูเขา" }
+        if w == 26 { return "learning" }
+        if w == 27 { return "python" }
+        if w == 28 { return "rust" }
+        if w == 29 { return "devlang" }
+        if w == 30 { return "marketing" }
+        if w == 31 { return "finance" }
+        if w == 32 { return "health" }
+        if w == 33 { return "yoga" }
+        if w == 34 { return "running" }
+        if w == 35 { return "cats" }
+        if w == 36 { return "dogs" }
+        if w == 37 { return "movies" }
+        if w == 38 { return "games" }
+        return "art"
+    }
+}
+
+fn city(i i64) str {
+    unsafe {
+        let w = i % 12
+        if w == 0 { return "Bangkok" }
+        if w == 1 { return "Chiang Mai" }
+        if w == 2 { return "Phuket" }
+        if w == 3 { return "Khon Kaen" }
+        if w == 4 { return "Tokyo" }
+        if w == 5 { return "Singapore" }
+        if w == 6 { return "London" }
+        if w == 7 { return "Berlin" }
+        if w == 8 { return "New York" }
+        if w == 9 { return "Sydney" }
+        if w == 10 { return "Seoul" }
+        return "Paris"
+    }
+}
+
+fn first(i i64) str {
+    unsafe {
+        let w = i % 16
+        if w == 0 { return "Ann" }
+        if w == 1 { return "Bob" }
+        if w == 2 { return "Somchai" }
+        if w == 3 { return "Suda" }
+        if w == 4 { return "Ken" }
+        if w == 5 { return "Mai" }
+        if w == 6 { return "Lena" }
+        if w == 7 { return "Omar" }
+        if w == 8 { return "Priya" }
+        if w == 9 { return "Chen" }
+        if w == 10 { return "Nok" }
+        if w == 11 { return "Arthit" }
+        if w == 12 { return "Maria" }
+        if w == 13 { return "John" }
+        if w == 14 { return "Yuki" }
+        return "Ploy"
+    }
+}
+
+fn gen_doc(b *buf.Buf, st *i64, i i64) {
+    unsafe {
+        buf.text(b, "{\"name\":\"")
+        buf.text(b, first(pick(st, 16)))
+        buf.byte(b, 32)
+        buf.text(b, first(pick(st, 16)))
+        buf.num(b, i % 997)
+        buf.text(b, "\",\"email\":\"user")
+        buf.num(b, i)
+        buf.text(b, "@example.com\",\"age\":")
+        buf.num(b, 18 + pick(st, 63))
+        buf.text(b, ",\"city\":\"")
+        // Bangkok มีสัดส่วนมากกว่าเมืองอื่น
+        let c = pick(st, 16)
+        if c >= 12 { c = 0 }
+        buf.text(b, city(c))
+        buf.text(b, "\",\"score\":")
+        buf.real(b, (pick(st, 100000) as f64) / 1000.0)
+        buf.text(b, ",\"active\":")
+        if pick(st, 3) == 0 { buf.text(b, "false") } else { buf.text(b, "true") }
+        buf.text(b, ",\"bio\":\"")
+        let nw = 4 + pick(st, 6)
+        for k in 0..nw {
+            if k > 0 { buf.byte(b, 32) }
+            buf.text(b, word(pick(st, 40)))
+        }
+        buf.text(b, "\"}")
+    }
+}
+
+fn line(s str) { sys.out(s) }
+
+fn pad_us(b *buf.Buf, us f64) {
+    unsafe {
+        // พิมพ์ microseconds ความกว้าง 10 ตัว ทศนิยม 1 ตำแหน่ง
+        let t = buf.make(32)
+        let whole = us as i64
+        let frac = ((us - (whole as f64)) * 10.0) as i64
+        buf.num(t, whole)
+        buf.byte(t, 46)
+        buf.num(t, frac)
+        for i in 0..(10 - buf.len(t)) { buf.byte(b, 32) }
+        buf.bytes(b, buf.ptr(t), buf.len(t))
+        buf.free(t)
+    }
+}
+
+fn timed(db *exec.DB, q str, iters i64, out *buf.Buf) {
+    unsafe {
+        let resp = buf.make(65536)
+        let p = sys.sptr(q)
+        let n = sys.slen(q)
+        // warm up
+        exec.run(db, null as *conn.Conn, p, n, resp)
+        let t0 = sys.now_us()
+        for i in 0..iters {
+            buf.clear(resp)
+            exec.run(db, null as *conn.Conn, p, n, resp)
+        }
+        let dt = sys.now_us() - t0
+        let us = (dt as f64) / (iters as f64)
+        pad_us(out, us)
+        buf.text(out, " us   ")
+        buf.text(out, q)
+        // แสดงจำนวนผลลัพธ์จากคำตอบล่าสุด
+        let rp = buf.ptr(resp)
+        let rn = buf.len(resp)
+        buf.text(out, "   -> ")
+        let shown = rn
+        if shown > 90 { shown = 90 }
+        buf.bytes(out, rp, shown)
+        if rn > 90 { buf.text(out, "...") }
+        buf.byte(out, 10)
+        sys.stdout_write(buf.ptr(out), buf.len(out))
+        buf.clear(out)
+        buf.free(resp)
+    }
+}
+
+fn reader_thread(db *exec.DB, ms i64, seed i64) i64 {
+    unsafe {
+        let resp = buf.make(65536)
+        let st: i64 = seed
+        let count = 0
+        let deadline = sys.now_us() + ms * 1000
+        unsafe {
+            while sys.now_us() < deadline {
+                for k in 0..16 {
+                    buf.clear(resp)
+                    let which = pick(&st, 4)
+                    if which == 0 {
+                        let q = "find users where city = \"Phuket\" and age > 40 limit 10"
+                        exec.run(db, null as *conn.Conn, sys.sptr(q), sys.slen(q), resp)
+                    } else if which == 1 {
+                        let q = "get users 4242"
+                        exec.run(db, null as *conn.Conn, sys.sptr(q), sys.slen(q), resp)
+                    } else if which == 2 {
+                        let q = "search users \"coffee travel\" limit 10"
+                        exec.run(db, null as *conn.Conn, sys.sptr(q), sys.slen(q), resp)
+                    } else {
+                        let q = "find users where email = \"user777@example.com\""
+                        exec.run(db, null as *conn.Conn, sys.sptr(q), sys.slen(q), resp)
+                    }
+                    count += 1
+                }
+            }
+        }
+        buf.free(resp)
+        return count
+    }
+}
+
+fn engine(rows i64, threads i64) i64 {
+    unsafe {
+        let db = exec.db_make()
+        let out = buf.make(4096)
+        let st: i64 = 88172645463325252
+        buf.text(out, "DevDB engine benchmark — ")
+        buf.num(out, rows)
+        buf.text(out, " documents (in-process, no network, no WAL)\n\n")
+        sys.stdout_write(buf.ptr(out), buf.len(out))
+        buf.clear(out)
+        // ---- insert ----
+        let batch = buf.make(1 << 20)
+        let resp = buf.make(4096)
+        let t0 = sys.now_us()
+        let done = 0
+        while done < rows {
+            buf.clear(batch)
+            buf.text(batch, "insert users [")
+            let k = 0
+            while k < 1000 and done < rows {
+                if k > 0 { buf.byte(batch, 44) }
+                gen_doc(batch, &st, done)
+                k += 1
+                done += 1
+            }
+            buf.byte(batch, 93)
+            buf.clear(resp)
+            exec.run(db, null as *conn.Conn, buf.ptr(batch), buf.len(batch), resp)
+        }
+        let dt = sys.now_us() - t0
+        buf.text(out, "insert: ")
+        buf.num(out, rows)
+        buf.text(out, " docs in ")
+        buf.num(out, dt / 1000)
+        buf.text(out, " ms  = ")
+        buf.num(out, (rows * 1000000) / (dt + 1))
+        buf.text(out, " docs/sec (bulk, 1000 per command, incl. JSON parse + text index)\n\n")
+        buf.text(out, "  avg time  query\n")
+        sys.stdout_write(buf.ptr(out), buf.len(out))
+        buf.clear(out)
+        // ---- queries ----
+        timed(db, "get users 4242", 2000, out)
+        timed(db, "find users where email = \"user777@example.com\"", 2000, out)
+        timed(db, "find users where city = \"Phuket\" limit 10", 500, out)
+        timed(db, "count users where city = \"Bangkok\"", 50, out)
+        timed(db, "count users where age > 30", 50, out)
+        timed(db, "count users where age >= 25 and age < 35 and active = true", 50, out)
+        timed(db, "find users where city = \"Phuket\" and age > 40 limit 10", 500, out)
+        timed(db, "find users where city in [\"Tokyo\",\"Seoul\"] and score > 90 order by score desc limit 10", 20, out)
+        timed(db, "find users where age > 70 order by score desc limit 10", 20, out)
+        timed(db, "count users where name contains \"chai\"", 20, out)
+        timed(db, "count users where email prefix \"user99\"", 20, out)
+        timed(db, "count users by city", 10, out)
+        timed(db, "stats users score where active = true", 10, out)
+        timed(db, "search users \"coffee travel\" limit 10", 20, out)
+        timed(db, "search users \"ฐานข้อมูล ทะเล\" limit 10", 20, out)
+        timed(db, "search users \"data\" where city = \"Tokyo\" limit 5", 20, out)
+        timed(db, "update users 4242 {\"score\":99.5}", 2000, out)
+        timed(db, "insert users {\"name\":\"Bench\",\"age\":30,\"city\":\"Bangkok\",\"bio\":\"fast realtime insert\"}", 2000, out)
+        // ---- concurrent reads ----
+        buf.text(out, "\nconcurrent reads: ")
+        buf.num(out, threads)
+        buf.text(out, " threads x 2s (mix: filter / get / search / unique lookup)\n")
+        sys.stdout_write(buf.ptr(out), buf.len(out))
+        buf.clear(out)
+        let dbp = db as i64
+        let tasks = vec.new64(threads)
+        let total = 0
+        // ใช้ Vec ของ Task ไม่ได้ (managed) จึง spawn ทีละตัวแล้ว await ตามลำดับแบบ recursive
+        total = run_readers(dbp, threads, 0)
+        buf.text(out, "  total ")
+        buf.num(out, total)
+        buf.text(out, " queries = ")
+        buf.num(out, total / 2)
+        buf.text(out, " queries/sec\n")
+        sys.stdout_write(buf.ptr(out), buf.len(out))
+        return 0
+    }
+}
+
+fn reader_entry(dbp i64, s i64) i64 { unsafe { return reader_thread(dbp as *exec.DB, 2000, s) } }
+
+// สร้าง reader thread ทั้งหมดพร้อมกัน แล้วรวมผล (recursive เพื่อถือ Task ไว้ใน stack)
+fn run_readers(dbp i64, left i64, seed i64) i64 {
+    unsafe {
+        if left <= 0 { return 0 }
+        let s = seed * 7919 + 12345
+        let t = spawn(fn() i64 { return reader_entry(dbp, s) })
+        let rest = run_readers(dbp, left - 1, seed + 1)
+        return await(t) + rest
+    }
+}
+
+// ---------- network load test ----------
+
+fn load_client(ip i64, port i64, ms i64, q i64, qn i64) i64 {
+    unsafe {
+        let s = sys.tcp_connect(ip, port)
+        if s == sys.INVALID() { return -1 }
+        let depth = 16
+        let msg = buf.make(qn * depth + depth)
+        for k in 0..depth {
+            buf.bytes(msg, q as *u8, qn)
+            buf.byte(msg, 10)
+        }
+        let rb = sys.alloc(1 << 20)
+        let count = 0
+        let deadline = sys.now_us() + ms * 1000
+        while sys.now_us() < deadline {
+            if not sys.send_all(s, buf.ptr(msg), buf.len(msg)) { break }
+            let got = 0
+            while got < depth {
+                let r = sys.sock_recv(s, rb, 1 << 20)
+                if r <= 0 {
+                    got = depth + 1
+                    break
+                }
+                for i in 0..r {
+                    if rb[i] == (10 as u8) { got += 1 }
+                }
+            }
+            if got > depth { break }
+            count += depth
+        }
+        sys.sock_close(s)
+        return count
+    }
+}
+
+fn run_clients(ip i64, port i64, left i64, ms i64, q i64, qn i64) i64 {
+    unsafe {
+        if left <= 0 { return 0 }
+        let t = spawn(fn() i64 { return load_client(ip, port, ms, q, qn) })
+        let rest = run_clients(ip, port, left - 1, ms, q, qn)
+        let mine = await(t)
+        if mine < 0 { return rest }
+        return mine + rest
+    }
+}
+
+fn load(ip i64, port i64, clients i64, seconds i64, q *u8, qn i64) i64 {
+    unsafe {
+        sys.net_init()
+        let out = buf.make(256)
+        buf.text(out, "load test: ")
+        buf.num(out, clients)
+        buf.text(out, " concurrent connections x ")
+        buf.num(out, seconds)
+        buf.text(out, "s, pipeline 16\nquery: ")
+        buf.bytes(out, q, qn)
+        buf.byte(out, 10)
+        sys.stdout_write(buf.ptr(out), buf.len(out))
+        buf.clear(out)
+        // ตัวอย่างคำตอบ เพื่อยืนยันว่า query ถูกต้อง
+        let probe = sys.tcp_connect(ip, port)
+        if probe == sys.INVALID() {
+            sys.err("devdb: cannot connect to the server\n")
+            return 1
+        }
+        sys.send_all(probe, q, qn)
+        sys.send_all(probe, sys.sptr("\n"), 1)
+        let pb = sys.alloc(1 << 20)
+        let pn = 0
+        while pn == 0 or pb[pn - 1] != (10 as u8) {
+            let r = sys.sock_recv(probe, pb + pn, (1 << 20) - pn)
+            if r <= 0 { break }
+            pn += r
+        }
+        sys.sock_close(probe)
+        buf.text(out, "sample response: ")
+        if pn > 160 {
+            buf.bytes(out, pb, 160)
+            buf.text(out, "...\n")
+        } else {
+            buf.bytes(out, pb, pn)
+        }
+        sys.stdout_write(buf.ptr(out), buf.len(out))
+        buf.clear(out)
+        let t0 = sys.now_us()
+        let total = run_clients(ip, port, clients, seconds * 1000, q as i64, qn)
+        let dt = sys.now_us() - t0
+        buf.text(out, "completed ")
+        buf.num(out, total)
+        buf.text(out, " requests in ")
+        buf.num(out, dt / 1000)
+        buf.text(out, " ms = ")
+        buf.num(out, (total * 1000000) / (dt + 1))
+        buf.text(out, " requests/sec\n")
+        sys.stdout_write(buf.ptr(out), buf.len(out))
+        return 0
+    }
+}

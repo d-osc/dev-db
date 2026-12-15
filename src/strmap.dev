@@ -1,0 +1,115 @@
+// strmap.dev — dictionary ของสตริง (string interning)
+// สตริงแต่ละค่าได้ id หนาแน่น 0..count-1 ตามลำดับที่เพิ่ม
+// ใช้เป็น dictionary encoding ของคอลัมน์ ชื่อฟิลด์ ชื่อ collection และ token ของ full-text
+use sys
+use buf
+use vec
+
+struct SMap { slots *i64; cap i64; count i64; offs *vec.V64; lens *vec.V64; hs *vec.V64; arena *buf.Buf }
+
+fn hash(p *u8, n i64) i64 {
+    unsafe {
+        let h: u64 = 0xcbf29ce484222325
+        for i in 0..n {
+            h = (h ^ (p[i] as u64)) * (0x100000001b3 as u64)
+        }
+        h = h ^ (h >> (32 as u64))
+        return (h & (0x7FFFFFFFFFFFFFFF as u64)) as i64
+    }
+}
+
+fn make() *SMap {
+    unsafe {
+        let m = sys.alloc(56) as *SMap
+        *m = SMap(sys.zalloc(16 * 8) as *i64, 16, 0, vec.new64(8), vec.new64(8), vec.new64(8), buf.make(64))
+        return m
+    }
+}
+
+fn free(m *SMap) {
+    unsafe {
+        sys.release((*m).slots as *u8)
+        vec.free64((*m).offs)
+        vec.free64((*m).lens)
+        vec.free64((*m).hs)
+        buf.free((*m).arena)
+        sys.release(m as *u8)
+    }
+}
+
+fn count(m *SMap) i64 { unsafe { return (*m).count } }
+
+// pointer ไปยังไบต์ของ id (ใช้ได้จนกว่าจะมีการ intern ครั้งถัดไป)
+fn at(m *SMap, id i64) *u8 {
+    unsafe { return buf.ptr((*m).arena) + vec.get64((*m).offs, id) }
+}
+
+fn size(m *SMap, id i64) i64 {
+    unsafe { return vec.get64((*m).lens, id) }
+}
+
+fn find(m *SMap, p *u8, n i64) i64 {
+    unsafe {
+        let h = hash(p, n)
+        let mask = (*m).cap - 1
+        let i = h & mask
+        let base = buf.ptr((*m).arena)
+        let hs = vec.data64((*m).hs)
+        let offs = vec.data64((*m).offs)
+        let lens = vec.data64((*m).lens)
+        while true {
+            let s = (*m).slots[i]
+            if s == 0 { return -1 }
+            let id = s - 1
+            if hs[id] == h and lens[id] == n {
+                if sys.eq_bytes(base + offs[id], n, p, n) { return id }
+            }
+            i = (i + 1) & mask
+        }
+        return -1
+    }
+}
+
+fn rehash(m *SMap) {
+    unsafe {
+        let nc = (*m).cap * 2
+        let slots = sys.zalloc(nc * 8) as *i64
+        let mask = nc - 1
+        let hs = vec.data64((*m).hs)
+        for id in 0..(*m).count {
+            let i = hs[id] & mask
+            while slots[i] != 0 { i = (i + 1) & mask }
+            slots[i] = id + 1
+        }
+        sys.release((*m).slots as *u8)
+        (*m).slots = slots
+        (*m).cap = nc
+    }
+}
+
+// คืน id ของสตริง (เพิ่มใหม่ถ้ายังไม่มี) — p ต้องไม่ชี้เข้าไปใน arena ของ m เอง
+fn intern(m *SMap, p *u8, n i64) i64 {
+    unsafe {
+        let found = find(m, p, n)
+        if found >= 0 { return found }
+        let h = hash(p, n)
+        let id = (*m).count
+        vec.push64((*m).offs, buf.len((*m).arena))
+        vec.push64((*m).lens, n)
+        vec.push64((*m).hs, h)
+        buf.bytes((*m).arena, p, n)
+        (*m).count += 1
+        if (*m).count * 2 > (*m).cap {
+            rehash(m)
+        } else {
+            let mask = (*m).cap - 1
+            let i = h & mask
+            while (*m).slots[i] != 0 { i = (i + 1) & mask }
+            (*m).slots[i] = id + 1
+        }
+        return id
+    }
+}
+
+fn intern_s(m *SMap, s str) i64 { return intern(m, sys.sptr(s), sys.slen(s)) }
+fn find_s(m *SMap, s str) i64 { return find(m, sys.sptr(s), sys.slen(s)) }

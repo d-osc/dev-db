@@ -1,0 +1,142 @@
+// text.dev — tokenizer สำหรับ full-text search
+//
+// - ASCII: คำที่เป็นตัวอักษร/ตัวเลขต่อเนื่อง แปลงเป็นตัวพิมพ์เล็ก
+// - ภาษาที่ไม่เว้นวรรค (ไทย จีน ญี่ปุ่น ฯลฯ) และอักขระ non-ASCII อื่น ๆ:
+//   ใช้ bigram ของ code point ที่ติดกัน (ช่วงยาว 1 ตัวใช้ unigram)
+//   ทำให้ค้น "ฐานข้อมูล" เจอใน "ระบบฐานข้อมูลเร็ว" ได้โดยไม่ต้องมีพจนานุกรม
+use sys
+use buf
+use vec
+
+fn is_alnum(c i64) bool {
+    unsafe {
+        return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57)
+    }
+}
+
+fn lower(c i64) i64 {
+    unsafe {
+        if c >= 65 and c <= 90 { return c + 32 }
+        return c
+    }
+}
+
+// ความยาว code point จาก lead byte
+fn cplen(c i64) i64 {
+    unsafe {
+        if c < 128 { return 1 }
+        if c >= 240 { return 4 }
+        if c >= 224 { return 3 }
+        if c >= 192 { return 2 }
+        return 1
+    }
+}
+
+fn emit(out *buf.Buf, toks *vec.V64, p *u8, n i64, lowercase bool) {
+    unsafe {
+        let start = buf.len(out)
+        if lowercase {
+            for i in 0..n { buf.byte(out, lower(p[i] as i64)) }
+        } else {
+            buf.bytes(out, p, n)
+        }
+        vec.push64(toks, start)
+        vec.push64(toks, n)
+    }
+}
+
+// ตัด token ของ p[0..n]; เขียนไบต์ของ token ลง out และคู่ (offset,len) ลง toks
+fn tokenize(p *u8, n i64, out *buf.Buf, toks *vec.V64) {
+    unsafe {
+        let i = 0
+        while i < n {
+            let c = p[i] as i64
+            if is_alnum(c) {
+                let s = i
+                while i < n and is_alnum(p[i] as i64) { i += 1 }
+                let len = i - s
+                if len > 64 { len = 64 }
+                emit(out, toks, p + s, len, true)
+            } else if c >= 128 {
+                // ช่วงของ code point non-ASCII ที่ติดกัน
+                let s = i
+                let prev = -1
+                let count = 0
+                while i < n and (p[i] as i64) >= 128 {
+                    let l = cplen(p[i] as i64)
+                    if i + l > n { l = n - i }
+                    if prev >= 0 {
+                        emit(out, toks, p + prev, (i + l) - prev, false)
+                    }
+                    prev = i
+                    i += l
+                    count += 1
+                }
+                if count == 1 { emit(out, toks, p + s, i - s, false) }
+            } else {
+                i += 1
+            }
+        }
+    }
+}
+
+// มี token ที่เป็น non-ASCII หรือไม่ (ต้องตรวจซ้ำด้วย substring เพราะ bigram อาจไม่ติดกัน)
+fn has_wide(p *u8, n i64) bool {
+    unsafe {
+        for i in 0..n {
+            if (p[i] as i64) >= 128 { return true }
+        }
+        return false
+    }
+}
+
+// ค้นหา needle ใน hay แบบไม่สนตัวพิมพ์ใหญ่เล็ก (ASCII)
+fn contains_ci(hay *u8, hn i64, needle *u8, nn i64) bool {
+    unsafe {
+        if nn == 0 { return true }
+        if nn > hn { return false }
+        let first = lower(needle[0] as i64)
+        let lastc = lower(needle[nn - 1] as i64)
+        let last = hn - nn
+        for i in 0..(last + 1) {
+            if lower(hay[i] as i64) == first and lower(hay[i + nn - 1] as i64) == lastc {
+                let ok = true
+                for k in 1..nn {
+                    if lower(hay[i + k] as i64) != lower(needle[k] as i64) {
+                        ok = false
+                        break
+                    }
+                }
+                if ok { return true }
+            }
+        }
+        return false
+    }
+}
+
+fn prefix_ci(hay *u8, hn i64, needle *u8, nn i64) bool {
+    unsafe {
+        if nn > hn { return false }
+        for k in 0..nn {
+            if lower(hay[k] as i64) != lower(needle[k] as i64) { return false }
+        }
+        return true
+    }
+}
+
+// เปรียบเทียบไบต์แบบ lexicographic: -1, 0, 1
+fn compare(a *u8, an i64, b *u8, bn i64) i64 {
+    unsafe {
+        let m = an
+        if bn < m { m = bn }
+        for i in 0..m {
+            let x = a[i] as i64
+            let y = b[i] as i64
+            if x < y { return -1 }
+            if x > y { return 1 }
+        }
+        if an < bn { return -1 }
+        if an > bn { return 1 }
+        return 0
+    }
+}

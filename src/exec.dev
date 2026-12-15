@@ -1,0 +1,1478 @@
+// exec.dev — ตัวรันคำสั่ง DQL: catalog, การอ่าน/เขียน, realtime watch และ WAL
+//
+// การ lock:
+//   db.lock      : catalog ของ collection (อ่านพร้อมกันได้)
+//   coll.lock    : อ่านพร้อมกันได้หลาย thread / เขียนทีละหนึ่ง (SRW lock)
+//   db.walk      : ลำดับการเขียน WAL — ถือหลัง coll.lock เสมอ (coll → wal)
+use sys
+use buf
+use vec
+use strmap
+use json
+use text
+use store
+use query
+use engine
+use conn
+use help
+
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64 }
+
+struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; fields *vec.V64 }
+
+fn db_make() *DB {
+    unsafe {
+        let d = sys.alloc(104) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0)
+        return d
+    }
+}
+
+// ---------- catalog ----------
+
+fn find_coll(db *DB, p *u8, n i64) *store.Coll {
+    unsafe {
+        sys.rlock((*db).lock)
+        let id = strmap.find((*db).names, p, n)
+        let c = null as *store.Coll
+        if id >= 0 {
+            c = vec.get64((*db).colls, id) as *store.Coll
+            if (*c).dropped != 0 { c = null as *store.Coll }
+        }
+        sys.runlock((*db).lock)
+        return c
+    }
+}
+
+fn ensure_coll(db *DB, p *u8, n i64) *store.Coll {
+    unsafe {
+        let c = find_coll(db, p, n)
+        if c != null { return c }
+        sys.wlock((*db).lock)
+        let id = strmap.find((*db).names, p, n)
+        if id >= 0 {
+            c = vec.get64((*db).colls, id) as *store.Coll
+            (*c).dropped = 0
+        } else {
+            strmap.intern((*db).names, p, n)
+            c = store.coll_make(p, n)
+            vec.push64((*db).colls, c as i64)
+        }
+        sys.wunlock((*db).lock)
+        return c
+    }
+}
+
+fn valid_name(p *u8, n i64) bool {
+    unsafe {
+        if n == 0 or n > 128 { return false }
+        for i in 0..n {
+            let ch = p[i] as i64
+            if not (query.is_ident(ch)) { return false }
+        }
+        return true
+    }
+}
+
+// ---------- did-you-mean ----------
+
+fn edit_distance(a *u8, an i64, b *u8, bn i64) i64 {
+    unsafe {
+        if an > 64 or bn > 64 { return 99 }
+        let row = sys.alloc((bn + 1) * 8) as *i64
+        for j in 0..(bn + 1) { row[j] = j }
+        for i in 1..(an + 1) {
+            let prev = row[0]
+            row[0] = i
+            for j in 1..(bn + 1) {
+                let cur = row[j]
+                let cost = 1
+                if text.lower(a[i - 1] as i64) == text.lower(b[j - 1] as i64) { cost = 0 }
+                let best = prev + cost
+                if row[j] + 1 < best { best = row[j] + 1 }
+                if row[j - 1] + 1 < best { best = row[j - 1] + 1 }
+                row[j] = best
+                prev = cur
+            }
+        }
+        let d = row[bn]
+        sys.release(row as *u8)
+        return d
+    }
+}
+
+// id ของชื่อที่ใกล้ที่สุดใน map (หรือ -1)
+fn closest(m *strmap.SMap, p *u8, n i64) i64 {
+    unsafe {
+        let best = -1
+        let bestd = 3
+        for id in 0..strmap.count(m) {
+            let d = edit_distance(p, n, strmap.at(m, id), strmap.size(m, id))
+            if d < bestd {
+                bestd = d
+                best = id
+            }
+        }
+        return best
+    }
+}
+
+fn list_names(out *buf.Buf, m *strmap.SMap, max i64) {
+    unsafe {
+        let cnt = strmap.count(m)
+        for id in 0..cnt {
+            if id < max {
+                if id > 0 { buf.text(out, ", ") }
+                buf.bytes(out, strmap.at(m, id), strmap.size(m, id))
+            }
+        }
+        if cnt > max { buf.text(out, ", ...") }
+    }
+}
+
+// ---------- response helpers ----------
+
+fn fail(out *buf.Buf, msg str) {
+    unsafe {
+        buf.text(out, "{\"ok\":false,\"error\":")
+        buf.jlit(out, msg)
+    }
+}
+
+fn hint_begin(out *buf.Buf) { buf.text(out, ",\"hint\":\"") }
+fn hint_end(out *buf.Buf) { buf.byte(out, 34) }
+
+// เขียนข้อความลงใน JSON string ที่เปิดไว้แล้ว (escape แต่ไม่ใส่ quote)
+fn inner(out *buf.Buf, p *u8, n i64) {
+    unsafe {
+        let t = buf.make(n + 8)
+        buf.jstr(t, p, n)
+        unsafe { buf.bytes(out, buf.ptr(t) + 1, buf.len(t) - 2) }
+        buf.free(t)
+    }
+}
+
+fn missing_coll(out *buf.Buf, db *DB, cmd *query.Cmd) {
+    unsafe {
+        buf.text(out, ",\"warning\":\"collection '")
+        inner(out, (*cmd).cp, (*cmd).cn)
+        buf.text(out, "' does not exist yet")
+        sys.rlock((*db).lock)
+        let near = closest((*db).names, (*cmd).cp, (*cmd).cn)
+        if near >= 0 {
+            buf.text(out, " — did you mean '")
+            inner(out, strmap.at((*db).names, near), strmap.size((*db).names, near))
+            buf.text(out, "'?")
+        } else if strmap.count((*db).names) > 0 {
+            buf.text(out, "; collections: ")
+            list_names(out, (*db).names, 20)
+        }
+        sys.runlock((*db).lock)
+        buf.byte(out, 34)
+    }
+}
+
+// เตือนฟิลด์ที่ไม่มีในข้อมูล พร้อมชื่อที่ใกล้เคียง
+fn warn_fields(out *buf.Buf, p *query.Plan, c *store.Coll) {
+    unsafe {
+        let first = true
+        let ar = query.arena(p)
+        for nd in 0..query.nodes(p) {
+            let op = query.nget(p, nd, query.S_OP())
+            if (op == query.CMP() or op == query.EXISTS() or op == query.MISSINGOP()) and query.nget(p, nd, query.S_COL()) == -1 {
+                let fo = query.nget(p, nd, query.S_FOFF())
+                let fl = query.nget(p, nd, query.S_FLEN())
+                if first {
+                    buf.text(out, ",\"warning\":\"")
+                    first = false
+                } else {
+                    buf.text(out, "; ")
+                }
+                buf.text(out, "unknown field '")
+                inner(out, ar + fo, fl)
+                buf.byte(out, 39)
+                let near = closest((*c).colmap, ar + fo, fl)
+                if near >= 0 {
+                    buf.text(out, " — did you mean '")
+                    let col = store.col(c, near)
+                    inner(out, (*col).name, (*col).nlen)
+                    buf.text(out, "'?")
+                }
+            }
+        }
+        if not first {
+            buf.text(out, " (fields: ")
+            list_names(out, (*c).colmap, 30)
+            buf.text(out, ")\"")
+        }
+    }
+}
+
+// ---------- WAL ----------
+
+fn log_cmd(db *DB, p *u8, n i64) {
+    unsafe {
+        if (*db).logging == 0 or (*db).wal < 0 { return }
+        let line = sys.alloc(n + 1)
+        for i in 0..n {
+            let ch = p[i]
+            if ch == (10 as u8) or ch == (13 as u8) { line[i] = 32 as u8 } else { line[i] = ch }
+        }
+        line[n] = 10 as u8
+        sys.wlock((*db).walk)
+        sys.fwrite_all((*db).wal as i32, line, n + 1)
+        (*db).dirty = 1
+        (*db).writes += 1
+        if (*db).sync == 2 {
+            sys.fsync((*db).wal as i32)
+            (*db).dirty = 0
+        }
+        sys.wunlock((*db).walk)
+        sys.release(line)
+    }
+}
+
+// เรียกเป็นระยะจาก thread ของ server (โหมด sync interval)
+fn flush(db *DB) {
+    unsafe {
+        sys.wlock((*db).walk)
+        let need = (*db).dirty != 0 and (*db).wal >= 0
+        (*db).dirty = 0
+        let fd = (*db).wal
+        sys.wunlock((*db).walk)
+        if need { sys.fsync(fd as i32) }
+    }
+}
+
+fn path(db *DB, suffix str) *u8 {
+    unsafe {
+        let b = buf.make(64)
+        buf.bytes(b, (*db).dir, (*db).dirn)
+        buf.text(b, "/devdb.wal")
+        buf.text(b, suffix)
+        let p = sys.cstr(buf.ptr(b), buf.len(b))
+        buf.free(b)
+        return p
+    }
+}
+
+fn file_exists(p *u8) bool {
+    unsafe {
+        let fd = sys.fopen_read(p)
+        if fd < (0 as i32) { return false }
+        sys.fclose(fd)
+        return true
+    }
+}
+
+// เปิด WAL: กู้จาก compaction ที่ค้าง แล้ว replay ทุกคำสั่ง คืนจำนวนคำสั่งที่ replay
+fn wal_open(db *DB, dir *u8, dirn i64) i64 {
+    unsafe {
+        (*db).dir = sys.cstr(dir, dirn)
+        (*db).dirn = dirn
+        let main = path(db, "")
+        let tmp = path(db, ".tmp")
+        let old = path(db, ".old")
+        if not file_exists(main) {
+            if file_exists(tmp) {
+                sys.rename(tmp, main)
+            } else if file_exists(old) {
+                sys.rename(old, main)
+            }
+        }
+        sys.unlink(tmp)
+        sys.unlink(old)
+        let replayed = 0
+        let fd = sys.fopen_read(main)
+        if fd >= (0 as i32) {
+            let size = sys.fsize(fd)
+            let data = sys.alloc(size + 1)
+            let got = 0
+            while got < size {
+                let r = sys.fread(fd, data + got, size - got)
+                if r <= 0 { break }
+                got += r
+            }
+            sys.fclose(fd)
+            (*db).logging = 0
+            let out = buf.make(4096)
+            let s = 0
+            for i in 0..got {
+                if data[i] == (10 as u8) {
+                    if i > s {
+                        buf.clear(out)
+                        run(db, null as *conn.Conn, data + s, i - s, out)
+                        replayed += 1
+                    }
+                    s = i + 1
+                }
+            }
+            buf.free(out)
+            sys.release(data)
+            (*db).logging = 1
+        }
+        (*db).wal = sys.fopen_append(main) as i64
+        if (*db).wal < 0 { sys.die("devdb: cannot open WAL file (does the data directory exist?)") }
+        sys.release(main)
+        sys.release(tmp)
+        sys.release(old)
+        return replayed
+    }
+}
+
+// ---------- realtime ----------
+
+fn sub_matches(s *Sub, c *store.Coll, row i64) bool {
+    unsafe {
+        let p = (*(*s).cmd).plan
+        engine.bind(p, c)
+        return engine.eval_row(p, c, (*p).root, row)
+    }
+}
+
+fn sub_fields(s *Sub, c *store.Coll) *vec.V64 {
+    unsafe { return resolve_fields((*s).cmd, c) }
+}
+
+fn emit(s *Sub, c *store.Coll, row i64, kind str, with_doc bool) {
+    unsafe {
+        let b = buf.make(256)
+        buf.text(b, "{\"event\":\"")
+        buf.text(b, kind)
+        buf.text(b, "\",\"watch\":")
+        buf.num(b, (*s).id)
+        buf.text(b, ",\"collection\":")
+        buf.jstr(b, (*c).name, (*c).nlen)
+        buf.text(b, ",\"id\":")
+        buf.num(b, row + 1)
+        if with_doc {
+            buf.text(b, ",\"doc\":")
+            let f = sub_fields(s, c)
+            store.render(c, row, b, f)
+            if f != null { vec.free64(f) }
+        }
+        buf.byte(b, 125)
+        conn.push_event((*s).cn, buf.ptr(b), buf.len(b))
+        buf.free(b)
+    }
+}
+
+fn nsubs(c *store.Coll) i64 { unsafe { return vec.len64((*c).subs) } }
+fn sub_at(c *store.Coll, i i64) *Sub { unsafe { return vec.get64((*c).subs, i) as *Sub } }
+
+// สถานะ match ก่อนเปลี่ยนแปลงของทุก subscription
+fn before(c *store.Coll, row i64) *u8 {
+    unsafe {
+        let ns = nsubs(c)
+        let flags = sys.zalloc(ns + 1)
+        unsafe {
+            for i in 0..ns {
+                if store.is_alive(c, row) and sub_matches(sub_at(c, i), c, row) { flags[i] = 1 as u8 }
+            }
+        }
+        return flags
+    }
+}
+
+fn after(c *store.Coll, row i64, flags *u8) {
+    unsafe {
+        for i in 0..nsubs(c) {
+            let s = sub_at(c, i)
+            let was = flags[i] != (0 as u8)
+            let now = store.is_alive(c, row) and sub_matches(s, c, row)
+            if was and now { emit(s, c, row, "update", true) }
+            if not was and now { emit(s, c, row, "enter", true) }
+            if was and not now { emit(s, c, row, "leave", false) }
+        }
+        sys.release(flags)
+    }
+}
+
+fn notify_insert(c *store.Coll, row i64) {
+    unsafe {
+        for i in 0..nsubs(c) {
+            let s = sub_at(c, i)
+            if sub_matches(s, c, row) { emit(s, c, row, "insert", true) }
+        }
+    }
+}
+
+fn notify_delete(c *store.Coll, row i64, flags *u8) {
+    unsafe {
+        for i in 0..nsubs(c) {
+            if flags[i] != (0 as u8) { emit(sub_at(c, i), c, row, "delete", false) }
+        }
+        sys.release(flags)
+    }
+}
+
+fn sub_free(s *Sub) {
+    unsafe {
+        query.cmd_free((*s).cmd)
+        sys.release((*s).text)
+        sys.release(s as *u8)
+    }
+}
+
+fn unlink_sub(s *Sub) {
+    unsafe {
+        let c = (*s).coll
+        sys.wlock((*c).lock)
+        let subs = (*c).subs
+        let i = 0
+        while i < vec.len64(subs) {
+            if vec.get64(subs, i) == (s as i64) {
+                vec.swap_remove64(subs, i)
+            } else {
+                i += 1
+            }
+        }
+        sys.wunlock((*c).lock)
+    }
+}
+
+// เรียกโดย server ตอนปิด connection
+fn drop_conn_subs(cn *conn.Conn) {
+    unsafe {
+        let subs = (*cn).subs
+        for i in 0..vec.len64(subs) {
+            let s = vec.get64(subs, i) as *Sub
+            unlink_sub(s)
+            sub_free(s)
+        }
+        vec.clear64(subs)
+    }
+}
+
+// ---------- fields ----------
+
+fn resolve_fields(cmd *query.Cmd, c *store.Coll) *vec.V64 {
+    unsafe {
+        if (*cmd).fields == null { return null as *vec.V64 }
+        let out = vec.new64(8)
+        let ar = query.arena((*cmd).plan)
+        let k = 0
+        while k < vec.len64((*cmd).fields) {
+            let off = vec.get64((*cmd).fields, k)
+            let len = vec.get64((*cmd).fields, k + 1)
+            if len == 2 and ar[off] == (105 as u8) and ar[off + 1] == (100 as u8) {
+                vec.push64(out, -2)
+            } else {
+                vec.push64(out, store.col_find(c, ar + off, len))
+            }
+            k += 2
+        }
+        return out
+    }
+}
+
+fn field_index(cmd *query.Cmd, c *store.Coll, off i64, len i64) i64 {
+    unsafe {
+        let ar = query.arena((*cmd).plan)
+        if len == 2 and ar[off] == (105 as u8) and ar[off + 1] == (100 as u8) { return -2 }
+        return store.col_find(c, ar + off, len)
+    }
+}
+
+// ---------- read commands ----------
+
+fn docs(out *buf.Buf, c *store.Coll, rows *vec.V64, fields *vec.V64) {
+    unsafe {
+        buf.text(out, ",\"docs\":[")
+        for i in 0..vec.len64(rows) {
+            if i > 0 { buf.byte(out, 44) }
+            store.render(c, vec.get64(rows, i), out, fields)
+        }
+        buf.byte(out, 93)
+    }
+}
+
+fn empty_result(out *buf.Buf, db *DB, cmd *query.Cmd, with_docs bool) {
+    unsafe {
+        buf.text(out, "{\"ok\":true,\"total\":0,\"count\":0")
+        if with_docs { buf.text(out, ",\"docs\":[]") }
+        missing_coll(out, db, cmd)
+    }
+}
+
+fn cmd_find(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if c == null {
+            empty_result(out, db, cmd, true)
+            return
+        }
+        let p = (*cmd).plan
+        sys.rlock((*c).lock)
+        engine.bind(p, c)
+        let bits = engine.select(p, c)
+        let n = (*c).n
+        let total = engine.bits_count(bits, vec.words(n))
+        let limit = (*cmd).limit
+        if limit < 0 { limit = 100 }
+        let rows = null as *vec.V64
+        if (*cmd).ofn > 0 {
+            let ci = field_index(cmd, c, (*cmd).ofoff, (*cmd).ofn)
+            rows = engine.sorted(c, ci, (*cmd).desc != 0, bits, total, (*cmd).offset, limit)
+        } else {
+            rows = engine.rows_of(bits, n, (*cmd).offset, limit)
+        }
+        let fields = resolve_fields(cmd, c)
+        buf.text(out, "{\"ok\":true,\"total\":")
+        buf.num(out, total)
+        buf.text(out, ",\"count\":")
+        buf.num(out, vec.len64(rows))
+        if (*cmd).offset + vec.len64(rows) < total { buf.text(out, ",\"more\":true") }
+        docs(out, c, rows, fields)
+        warn_fields(out, p, c)
+        sys.runlock((*c).lock)
+        if fields != null { vec.free64(fields) }
+        vec.free64(rows)
+        sys.release(bits as *u8)
+    }
+}
+
+fn cmd_get(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if c == null {
+            empty_result(out, db, cmd, true)
+            return
+        }
+        sys.rlock((*c).lock)
+        let fields = resolve_fields(cmd, c)
+        let ids = (*cmd).ids
+        let found = vec.new64(vec.len64(ids))
+        let miss = vec.new64(2)
+        for i in 0..vec.len64(ids) {
+            let r = vec.get64(ids, i) - 1
+            if store.is_alive(c, r) { vec.push64(found, r) } else { vec.push64(miss, r + 1) }
+        }
+        buf.text(out, "{\"ok\":true,\"count\":")
+        buf.num(out, vec.len64(found))
+        docs(out, c, found, fields)
+        if vec.len64(miss) > 0 {
+            buf.text(out, ",\"missing\":[")
+            for i in 0..vec.len64(miss) {
+                if i > 0 { buf.byte(out, 44) }
+                buf.num(out, vec.get64(miss, i))
+            }
+            buf.byte(out, 93)
+        }
+        sys.runlock((*c).lock)
+        if fields != null { vec.free64(fields) }
+        vec.free64(found)
+        vec.free64(miss)
+    }
+}
+
+fn cmd_count(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if c == null {
+            buf.text(out, "{\"ok\":true,\"count\":0")
+            missing_coll(out, db, cmd)
+            return
+        }
+        let p = (*cmd).plan
+        sys.rlock((*c).lock)
+        engine.bind(p, c)
+        let bits = engine.select(p, c)
+        let n = (*c).n
+        let total = engine.bits_count(bits, vec.words(n))
+        buf.text(out, "{\"ok\":true,\"count\":")
+        buf.num(out, total)
+        if (*cmd).byn > 0 { groups(out, cmd, c, bits) }
+        warn_fields(out, p, c)
+        sys.runlock((*c).lock)
+        sys.release(bits as *u8)
+    }
+}
+
+// count ... by field → จำนวนต่อค่า เรียงจากมากไปน้อย
+fn groups(out *buf.Buf, cmd *query.Cmd, c *store.Coll, bits *u64) {
+    unsafe {
+        let ci = field_index(cmd, c, (*cmd).byoff, (*cmd).byn)
+        let keys = strmap.make()
+        let counts = vec.new64(16)
+        let tmp = buf.make(64)
+        let n = (*c).n
+        // fast path: ค่า string นับด้วย dictionary id โดยตรง
+        let dc = null as *i64
+        let dn = 0
+        let ctag = null as *u8
+        let cval = null as *i64
+        if ci >= 0 {
+            let col = store.col(c, ci)
+            dn = strmap.count((*col).dict)
+            dc = sys.zalloc(dn * 8 + 8) as *i64
+            ctag = (*col).tag
+            cval = (*col).val
+        }
+        for w in 0..vec.words(n) {
+            let x = bits[w]
+            while x != (0 as u64) {
+                let j = vec.ctz(x)
+                x = x & (x - (1 as u64))
+                let r = w * 64 + j
+                if dc != null and ctag[r] == (5 as u8) {
+                    dc[cval[r]] += 1
+                    continue
+                }
+                buf.clear(tmp)
+                if ci == -2 {
+                    buf.num(tmp, r + 1)
+                } else if ci >= 0 and store.tag_at(c, ci, r) != 0 {
+                    store.render_value(c, ci, r, tmp)
+                } else {
+                    buf.text(tmp, "null")
+                }
+                let id = strmap.intern(keys, buf.ptr(tmp), buf.len(tmp))
+                if id >= vec.len64(counts) { vec.push64(counts, 0) }
+                vec.set64(counts, id, vec.get64(counts, id) + 1)
+            }
+        }
+        if dc != null {
+            let col = store.col(c, ci)
+            for id in 0..dn {
+                if dc[id] > 0 {
+                    buf.clear(tmp)
+                    buf.jstr(tmp, strmap.at((*col).dict, id), strmap.size((*col).dict, id))
+                    let k = strmap.intern(keys, buf.ptr(tmp), buf.len(tmp))
+                    while k >= vec.len64(counts) { vec.push64(counts, 0) }
+                    vec.set64(counts, k, vec.get64(counts, k) + dc[id])
+                }
+            }
+            sys.release(dc as *u8)
+        }
+        let ng = strmap.count(keys)
+        let order = vec.new64(ng + 1)
+        for i in 0..ng { vec.push64(order, i) }
+        // insertion sort ตามจำนวน (มาก→น้อย) — จำนวนกลุ่มมักไม่มาก
+        let d = vec.data64(order)
+        let cd = vec.data64(counts)
+        for i in 1..ng {
+            let x = d[i]
+            let j = i - 1
+            while j >= 0 and cd[d[j]] < cd[x] {
+                d[j + 1] = d[j]
+                j -= 1
+            }
+            d[j + 1] = x
+        }
+        let limit = (*cmd).limit
+        if limit < 0 { limit = 100 }
+        buf.text(out, ",\"groups\":[")
+        let shown = ng
+        if shown > limit { shown = limit }
+        let ar = query.arena((*cmd).plan)
+        for i in 0..shown {
+            if i > 0 { buf.byte(out, 44) }
+            buf.byte(out, 123)
+            buf.jstr(out, ar + (*cmd).byoff, (*cmd).byn)
+            buf.byte(out, 58)
+            buf.bytes(out, strmap.at(keys, d[i]), strmap.size(keys, d[i]))
+            buf.text(out, ",\"count\":")
+            buf.num(out, cd[d[i]])
+            buf.byte(out, 125)
+        }
+        buf.byte(out, 93)
+        buf.text(out, ",\"distinct\":")
+        buf.num(out, ng)
+        strmap.free(keys)
+        vec.free64(counts)
+        vec.free64(order)
+        buf.free(tmp)
+    }
+}
+
+fn cmd_stats(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if c == null {
+            buf.text(out, "{\"ok\":true,\"count\":0")
+            missing_coll(out, db, cmd)
+            return
+        }
+        let p = (*cmd).plan
+        sys.rlock((*c).lock)
+        engine.bind(p, c)
+        let bits = engine.select(p, c)
+        let ci = field_index(cmd, c, (*cmd).ofoff, (*cmd).ofn)
+        let n = (*c).n
+        let cnt = 0
+        let sum = 0.0
+        let mn = 0.0
+        let mx = 0.0
+        let allint = true
+        let isum = 0
+        for w in 0..vec.words(n) {
+            let x = bits[w]
+            while x != (0 as u64) {
+                let j = vec.ctz(x)
+                x = x & (x - (1 as u64))
+                let r = w * 64 + j
+                let t = json.INT()
+                let v = (r + 1) as f64
+                if ci >= 0 {
+                    t = store.tag_at(c, ci, r)
+                    if t == json.INT() or t == json.FLOAT() { v = store.num_at(c, ci, r) }
+                } else if ci == -1 {
+                    t = 0
+                }
+                if t == json.INT() or t == json.FLOAT() {
+                    if t == json.FLOAT() { allint = false }
+                    if t == json.INT() and ci >= 0 { isum = isum + store.int_at(c, ci, r) }
+                    if ci == -2 { isum = isum + r + 1 }
+                    if cnt == 0 or v < mn { mn = v }
+                    if cnt == 0 or v > mx { mx = v }
+                    sum = sum + v
+                    cnt += 1
+                }
+            }
+        }
+        buf.text(out, "{\"ok\":true,\"field\":")
+        buf.jstr(out, query.arena(p) + (*cmd).ofoff, (*cmd).ofn)
+        buf.text(out, ",\"count\":")
+        buf.num(out, cnt)
+        if cnt > 0 {
+            buf.text(out, ",\"sum\":")
+            if allint { buf.num(out, isum) } else { buf.real(out, sum) }
+            buf.text(out, ",\"min\":")
+            if allint { buf.num(out, mn as i64) } else { buf.real(out, mn) }
+            buf.text(out, ",\"max\":")
+            if allint { buf.num(out, mx as i64) } else { buf.real(out, mx) }
+            buf.text(out, ",\"avg\":")
+            buf.real(out, sum / (cnt as f64))
+        }
+        warn_fields(out, p, c)
+        sys.runlock((*c).lock)
+        sys.release(bits as *u8)
+    }
+}
+
+fn cmd_search(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if c == null {
+            empty_result(out, db, cmd, true)
+            return
+        }
+        let p = (*cmd).plan
+        sys.rlock((*c).lock)
+        engine.bind(p, c)
+        let n = (*c).n
+        let filter = null as *u64
+        if (*p).root >= 0 { filter = engine.select(p, c) }
+        let q = query.arena(p) + (*cmd).qoff
+        let limit = (*cmd).limit
+        if limit < 0 { limit = 20 }
+        let total: i64 = 0
+        let estimate: i64 = 0
+        let scores = vec.new64(16)
+        let rows = engine.search(c, q, (*cmd).qn, filter, (*cmd).offset, limit, &total, scores, &estimate)
+        let fields = resolve_fields(cmd, c)
+        buf.text(out, "{\"ok\":true,\"total\":")
+        buf.num(out, total)
+        if estimate != 0 { buf.text(out, ",\"total_is_estimate\":true") }
+        buf.text(out, ",\"count\":")
+        buf.num(out, vec.len64(rows))
+        if (*cmd).offset + vec.len64(rows) < total { buf.text(out, ",\"more\":true") }
+        buf.text(out, ",\"docs\":[")
+        for i in 0..vec.len64(rows) {
+            if i > 0 { buf.byte(out, 44) }
+            let r = vec.get64(rows, i)
+            store.render(c, r, out, fields)
+            (*out).len -= 1
+            buf.text(out, ",\"_score\":")
+            let sb = vec.get64(scores, i)
+            let sf = ((&sb) as *f64)[0]
+            buf.real(out, sys.llround(sf * 1000.0) as f64 / 1000.0)
+            buf.byte(out, 125)
+        }
+        buf.byte(out, 93)
+        warn_fields(out, p, c)
+        sys.runlock((*c).lock)
+        if fields != null { vec.free64(fields) }
+        vec.free64(rows)
+        vec.free64(scores)
+        if filter != null { sys.release(filter as *u8) }
+    }
+}
+
+fn cmd_collections(db *DB, out *buf.Buf) {
+    unsafe {
+        buf.text(out, "{\"ok\":true,\"collections\":[")
+        sys.rlock((*db).lock)
+        let first = true
+        for i in 0..vec.len64((*db).colls) {
+            let c = vec.get64((*db).colls, i) as *store.Coll
+            if (*c).dropped == 0 {
+                if not first { buf.byte(out, 44) }
+                first = false
+                sys.rlock((*c).lock)
+                buf.text(out, "{\"name\":")
+                buf.jstr(out, (*c).name, (*c).nlen)
+                buf.text(out, ",\"count\":")
+                buf.num(out, (*c).live)
+                buf.text(out, ",\"fields\":")
+                buf.num(out, store.ncols(c))
+                buf.text(out, ",\"watchers\":")
+                buf.num(out, vec.len64((*c).subs))
+                buf.byte(out, 125)
+                sys.runlock((*c).lock)
+            }
+        }
+        sys.runlock((*db).lock)
+        buf.byte(out, 93)
+    }
+}
+
+fn cmd_describe(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if c == null {
+            fail(out, "collection not found")
+            missing_coll(out, db, cmd)
+            return
+        }
+        sys.rlock((*c).lock)
+        buf.text(out, "{\"ok\":true,\"collection\":")
+        buf.jstr(out, (*c).name, (*c).nlen)
+        buf.text(out, ",\"count\":")
+        buf.num(out, (*c).live)
+        buf.text(out, ",\"fields\":[{\"name\":\"id\",\"types\":{\"int\":")
+        buf.num(out, (*c).live)
+        buf.text(out, "},\"note\":\"assigned automatically\"}")
+        for ci in 0..store.ncols(c) {
+            let col = store.col(c, ci)
+            let total = 0
+            for k in 1..7 { total += (*col).cnt[k] }
+            if total > 0 {
+                buf.text(out, ",{\"name\":")
+                buf.jstr(out, (*col).name, (*col).nlen)
+                buf.text(out, ",\"types\":{")
+                let first = true
+                for k in 1..7 {
+                    if (*col).cnt[k] > 0 {
+                        if not first { buf.byte(out, 44) }
+                        first = false
+                        buf.byte(out, 34)
+                        store.kind_name(out, k)
+                        buf.text(out, "\":")
+                        buf.num(out, (*col).cnt[k])
+                    }
+                }
+                buf.byte(out, 125)
+                if (*col).cnt[5] > 0 {
+                    buf.text(out, ",\"distinct\":")
+                    buf.num(out, strmap.count((*col).dict))
+                }
+                // ตัวอย่างค่าจากแถวล่าสุดที่มีค่า
+                let r = (*c).n - 1
+                while r >= 0 and not (store.is_alive(c, r) and store.tag_at(c, ci, r) != 0) { r -= 1 }
+                if r >= 0 {
+                    buf.text(out, ",\"example\":")
+                    let t = buf.make(64)
+                    store.render_value(c, ci, r, t)
+                    if buf.len(t) > 80 {
+                        buf.clear(t)
+                        buf.text(t, "\"(long value)\"")
+                    }
+                    buf.bytes(out, buf.ptr(t), buf.len(t))
+                    buf.free(t)
+                }
+                buf.byte(out, 125)
+            }
+        }
+        buf.text(out, "],\"text_index_terms\":")
+        buf.num(out, strmap.count((*c).toks))
+        buf.text(out, ",\"watchers\":")
+        buf.num(out, vec.len64((*c).subs))
+        sys.runlock((*c).lock)
+    }
+}
+
+// ---------- write commands ----------
+
+// ตรวจเอกสาร (object หรือ array ของ object) แล้วคืน span ของแต่ละ object เป็นคู่ (offset,len)
+fn split_docs(cmd *query.Cmd, out *buf.Buf, spans *vec.V64, sb *buf.Buf) bool {
+    unsafe {
+        let p = (*cmd).jp
+        let n = (*cmd).jn
+        if p[0] == (123 as u8) {
+            vec.push64(spans, 0)
+            vec.push64(spans, n)
+        } else {
+            let l = json.lex(p, n)
+            (*l).i = 1
+            while true {
+                json.ws(l)
+                if json.peek(l) == 93 { break }
+                if json.peek(l) != 123 {
+                    sys.release(l as *u8)
+                    fail(out, "an insert array must contain only JSON objects")
+                    return false
+                }
+                let s = (*l).i
+                if not json.skip_nested(l) { break }
+                vec.push64(spans, s)
+                vec.push64(spans, (*l).i - s)
+                json.ws(l)
+                if json.peek(l) == 44 { (*l).i += 1 }
+            }
+            sys.release(l as *u8)
+        }
+        let k = 0
+        while k < vec.len64(spans) {
+            let s = vec.get64(spans, k)
+            let len = vec.get64(spans, k + 1)
+            let e = json.check_object(p + s, len, sb)
+            if e != 0 {
+                fail(out, "invalid JSON document")
+                buf.text(out, ",\"at\":")
+                buf.num(out, e - 1)
+                hint_begin(out)
+                buf.text(out, "use double quotes for keys and strings, e.g. {\\\"name\\\":\\\"Ann\\\",\\\"age\\\":31}")
+                hint_end(out)
+                return false
+            }
+            if store.has_id_key(p + s, len, sb) {
+                fail(out, "'id' is assigned by the database")
+                hint_begin(out)
+                buf.text(out, "remove the id field, or store your own key under another name (e.g. \\\"key\\\") and use: upsert <collection> on key {...}")
+                hint_end(out)
+                return false
+            }
+            k += 2
+        }
+        return true
+    }
+}
+
+fn cmd_insert(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        if not valid_name((*cmd).cp, (*cmd).cn) {
+            fail(out, "invalid collection name")
+            return
+        }
+        let sb = buf.make(64)
+        let spans = vec.new64(8)
+        if not split_docs(cmd, out, spans, sb) {
+            buf.free(sb)
+            vec.free64(spans)
+            return
+        }
+        let c = ensure_coll(db, (*cmd).cp, (*cmd).cn)
+        let p = (*cmd).jp
+        sys.wlock((*c).lock)
+        let first = -1
+        let k = 0
+        let count = 0
+        while k < vec.len64(spans) {
+            let row = store.new_row(c)
+            if first < 0 { first = row }
+            store.apply_object(c, row, p + vec.get64(spans, k), vec.get64(spans, k + 1), false)
+            if nsubs(c) > 0 { notify_insert(c, row) }
+            count += 1
+            k += 2
+        }
+        log_cmd(db, (*cmd).text, (*cmd).tlen)
+        sys.wunlock((*c).lock)
+        buf.text(out, "{\"ok\":true")
+        if p[0] == (123 as u8) {
+            buf.text(out, ",\"id\":")
+            buf.num(out, first + 1)
+        } else {
+            buf.text(out, ",\"count\":")
+            buf.num(out, count)
+            buf.text(out, ",\"first_id\":")
+            buf.num(out, first + 1)
+            buf.text(out, ",\"last_id\":")
+            buf.num(out, first + count)
+        }
+        buf.free(sb)
+        vec.free64(spans)
+    }
+}
+
+// แก้แถวที่กำหนดด้วย JSON object (เรียกขณะถือ write lock)
+fn update_row(c *store.Coll, row i64, p *u8, n i64) {
+    unsafe {
+        if nsubs(c) > 0 {
+            let flags = before(c, row)
+            store.apply_object(c, row, p, n, true)
+            after(c, row, flags)
+        } else {
+            store.apply_object(c, row, p, n, true)
+        }
+    }
+}
+
+fn delete_one(c *store.Coll, row i64) {
+    unsafe {
+        if nsubs(c) > 0 {
+            let flags = before(c, row)
+            store.delete_row(c, row)
+            notify_delete(c, row, flags)
+        } else {
+            store.delete_row(c, row)
+        }
+    }
+}
+
+// รายการแถวเป้าหมายของ update/delete (ids หรือ where) — เรียกขณะถือ write lock
+fn targets(cmd *query.Cmd, c *store.Coll) *vec.V64 {
+    unsafe {
+        let out = vec.new64(8)
+        if (*cmd).ids != null {
+            for i in 0..vec.len64((*cmd).ids) {
+                let r = vec.get64((*cmd).ids, i) - 1
+                if store.is_alive(c, r) { vec.push64(out, r) }
+            }
+            return out
+        }
+        let p = (*cmd).plan
+        engine.bind(p, c)
+        let bits = engine.select(p, c)
+        let rows = engine.rows_of(bits, (*c).n, 0, (*c).n)
+        sys.release(bits as *u8)
+        vec.free64(out)
+        return rows
+    }
+}
+
+fn cmd_update(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let sb = buf.make(64)
+        let spans = vec.new64(2)
+        let ok = true
+        if (*cmd).jp[0] != (123 as u8) {
+            fail(out, "update needs a single JSON object")
+            ok = false
+        }
+        if ok { ok = split_docs(cmd, out, spans, sb) }
+        buf.free(sb)
+        vec.free64(spans)
+        if not ok { return }
+        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if c == null {
+            buf.text(out, "{\"ok\":true,\"updated\":0")
+            missing_coll(out, db, cmd)
+            return
+        }
+        sys.wlock((*c).lock)
+        let rows = targets(cmd, c)
+        for i in 0..vec.len64(rows) { update_row(c, vec.get64(rows, i), (*cmd).jp, (*cmd).jn) }
+        let count = vec.len64(rows)
+        if count > 0 { log_cmd(db, (*cmd).text, (*cmd).tlen) }
+        buf.text(out, "{\"ok\":true,\"updated\":")
+        buf.num(out, count)
+        if count == 1 {
+            buf.text(out, ",\"id\":")
+            buf.num(out, vec.get64(rows, 0) + 1)
+        }
+        if (*cmd).ids == null { warn_fields(out, (*cmd).plan, c) }
+        sys.wunlock((*c).lock)
+        vec.free64(rows)
+    }
+}
+
+fn cmd_delete(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if c == null {
+            buf.text(out, "{\"ok\":true,\"deleted\":0")
+            missing_coll(out, db, cmd)
+            return
+        }
+        sys.wlock((*c).lock)
+        let rows = targets(cmd, c)
+        for i in 0..vec.len64(rows) { delete_one(c, vec.get64(rows, i)) }
+        let count = vec.len64(rows)
+        if count > 0 { log_cmd(db, (*cmd).text, (*cmd).tlen) }
+        buf.text(out, "{\"ok\":true,\"deleted\":")
+        buf.num(out, count)
+        if (*cmd).ids == null { warn_fields(out, (*cmd).plan, c) }
+        sys.wunlock((*c).lock)
+        vec.free64(rows)
+    }
+}
+
+// upsert <coll> on <field> {...}: แก้เอกสารที่ field ตรงกัน หรือเพิ่มใหม่ถ้าไม่มี
+fn cmd_upsert(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        if not valid_name((*cmd).cp, (*cmd).cn) {
+            fail(out, "invalid collection name")
+            return
+        }
+        let sb = buf.make(64)
+        let spans = vec.new64(2)
+        let ok = true
+        if (*cmd).jp[0] != (123 as u8) {
+            fail(out, "upsert needs a single JSON object")
+            ok = false
+        }
+        if ok { ok = split_docs(cmd, out, spans, sb) }
+        vec.free64(spans)
+        if not ok {
+            buf.free(sb)
+            return
+        }
+        // อ่านค่าของ key field จากเอกสาร
+        let ar = query.arena((*cmd).plan)
+        let kp = ar + (*cmd).byoff
+        let kn = (*cmd).byn
+        let l = json.lex((*cmd).jp, (*cmd).jn)
+        let v = json.val()
+        let kb = buf.make(32)
+        let found_key = false
+        let keyv = buf.make(32)
+        let kkind = 0
+        let kiv = 0
+        let kfv = 0.0
+        (*l).i = 1
+        json.ws(l)
+        if json.peek(l) != 125 {
+            while true {
+                json.ws(l)
+                buf.clear(kb)
+                json.string(l, kb)
+                json.ws(l)
+                (*l).i += 1
+                json.value(l, v, sb)
+                if sys.eq_bytes(buf.ptr(kb), buf.len(kb), kp, kn) {
+                    found_key = true
+                    kkind = (*v).kind
+                    kiv = (*v).iv
+                    kfv = (*v).fv
+                    if kkind == json.STR() or kkind == json.RAW() { buf.bytes(keyv, (*v).sp, (*v).sn) }
+                }
+                json.ws(l)
+                let ch = json.peek(l)
+                (*l).i += 1
+                if ch != 44 { break }
+            }
+        }
+        sys.release(l as *u8)
+        sys.release(v as *u8)
+        buf.free(kb)
+        buf.free(sb)
+        if not found_key or kkind == json.NULL() {
+            buf.free(keyv)
+            fail(out, "the document must contain the key field with a non-null value")
+            return
+        }
+        let c = ensure_coll(db, (*cmd).cp, (*cmd).cn)
+        sys.wlock((*c).lock)
+        let row = -1
+        let ci = store.col_find(c, kp, kn)
+        if ci >= 0 {
+            let col = store.col(c, ci)
+            if kkind == json.STR() or kkind == json.RAW() {
+                let id = strmap.find((*col).dict, buf.ptr(keyv), buf.len(keyv))
+                let post = store.posting_get(col, id)
+                if post != null {
+                    for k in 0..vec.len32(post) {
+                        let r = vec.get32(post, k)
+                        if row < 0 and store.is_alive(c, r) and store.tag_at(c, ci, r) == kkind and store.int_at(c, ci, r) == id { row = r }
+                    }
+                }
+            } else {
+                let r = 0
+                while r < (*c).n and row < 0 {
+                    if store.is_alive(c, r) {
+                        let t = store.tag_at(c, ci, r)
+                        if t == kkind and kkind != json.FLOAT() and store.int_at(c, ci, r) == kiv { row = r }
+                        if t == json.FLOAT() and kkind == json.FLOAT() and store.num_at(c, ci, r) == kfv { row = r }
+                    }
+                    r += 1
+                }
+            }
+        }
+        let created = row < 0
+        if created {
+            row = store.new_row(c)
+            store.apply_object(c, row, (*cmd).jp, (*cmd).jn, false)
+            if nsubs(c) > 0 { notify_insert(c, row) }
+        } else {
+            update_row(c, row, (*cmd).jp, (*cmd).jn)
+        }
+        log_cmd(db, (*cmd).text, (*cmd).tlen)
+        sys.wunlock((*c).lock)
+        buf.free(keyv)
+        buf.text(out, "{\"ok\":true,\"id\":")
+        buf.num(out, row + 1)
+        if created { buf.text(out, ",\"created\":true") } else { buf.text(out, ",\"created\":false") }
+    }
+}
+
+// _put <coll> <id> {...} — ใช้ภายในสำหรับ snapshot ของ WAL
+fn cmd_put(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let c = ensure_coll(db, (*cmd).cp, (*cmd).cn)
+        let id = vec.get64((*cmd).ids, 0)
+        sys.wlock((*c).lock)
+        while (*c).n < id {
+            let r = store.new_row(c)
+            if r != id - 1 { store.delete_row(c, r) }
+        }
+        let row = id - 1
+        if row >= 0 {
+            if not store.is_alive(c, row) {
+                vec.bit_set((*c).alive, row)
+                (*c).live += 1
+            }
+            store.apply_object(c, row, (*cmd).jp, (*cmd).jn, false)
+        }
+        log_cmd(db, (*cmd).text, (*cmd).tlen)
+        sys.wunlock((*c).lock)
+        buf.text(out, "{\"ok\":true")
+    }
+}
+
+fn cmd_drop(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if c == null {
+            buf.text(out, "{\"ok\":true,\"dropped\":false")
+            missing_coll(out, db, cmd)
+            return
+        }
+        sys.wlock((*db).lock)
+        sys.wlock((*c).lock)
+        for i in 0..nsubs(c) {
+            let s = sub_at(c, i)
+            let b = buf.make(64)
+            buf.text(b, "{\"event\":\"drop\",\"watch\":")
+            buf.num(b, (*s).id)
+            buf.text(b, ",\"collection\":")
+            buf.jstr(b, (*c).name, (*c).nlen)
+            buf.byte(b, 125)
+            conn.push_event((*s).cn, buf.ptr(b), buf.len(b))
+            buf.free(b)
+        }
+        store.coll_reset(c)
+        (*c).dropped = 1
+        log_cmd(db, (*cmd).text, (*cmd).tlen)
+        sys.wunlock((*c).lock)
+        sys.wunlock((*db).lock)
+        buf.text(out, "{\"ok\":true,\"dropped\":true")
+    }
+}
+
+fn cmd_watch(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        if cn == null or ((*cn).mode != conn.LINE() and (*cn).mode != conn.SSE()) {
+            fail(out, "watch needs a persistent connection")
+            hint_begin(out)
+            buf.text(out, "use the TCP line protocol (devdb shell, or any socket client) or HTTP GET /watch?q=watch%20users (Server-Sent Events)")
+            hint_end(out)
+            return
+        }
+        if not valid_name((*cmd).cp, (*cmd).cn) {
+            fail(out, "invalid collection name")
+            return
+        }
+        // subscription เก็บสำเนาคำสั่งของตัวเอง (buffer ของ connection ถูกใช้ซ้ำ)
+        let t = sys.cstr((*cmd).text, (*cmd).tlen)
+        let own = query.cmd_make(t, (*cmd).tlen)
+        query.parse(own)
+        let c = ensure_coll(db, (*own).cp, (*own).cn)
+        let s = sys.alloc(48) as *Sub
+        sys.wlock((*db).sublock)
+        let id = (*db).next_sub
+        (*db).next_sub += 1
+        sys.wunlock((*db).sublock)
+        *s = Sub(id, cn, c, own, t, null)
+        sys.wlock((*c).lock)
+        vec.push64((*c).subs, s as i64)
+        engine.bind((*own).plan, c)
+        buf.text(out, "{\"ok\":true,\"watch\":")
+        buf.num(out, id)
+        buf.text(out, ",\"collection\":")
+        buf.jstr(out, (*c).name, (*c).nlen)
+        buf.text(out, ",\"events\":\"insert, update, enter, leave, delete, drop\"")
+        warn_fields(out, (*own).plan, c)
+        sys.wunlock((*c).lock)
+        vec.push64((*cn).subs, s as i64)
+    }
+}
+
+fn cmd_unwatch(cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        if cn == null {
+            fail(out, "no watches on this connection")
+            return
+        }
+        let removed = 0
+        for k in 0..vec.len64((*cmd).ids) {
+            let id = vec.get64((*cmd).ids, k)
+            let subs = (*cn).subs
+            let i = 0
+            while i < vec.len64(subs) {
+                let s = vec.get64(subs, i) as *Sub
+                if (*s).id == id {
+                    unlink_sub(s)
+                    sub_free(s)
+                    vec.swap_remove64(subs, i)
+                    removed += 1
+                } else {
+                    i += 1
+                }
+            }
+        }
+        buf.text(out, "{\"ok\":true,\"unwatched\":")
+        buf.num(out, removed)
+    }
+}
+
+// เขียนเอกสารแบบไม่มี id (สำหรับ snapshot)
+fn render_body(c *store.Coll, row i64, out *buf.Buf) {
+    unsafe {
+        buf.byte(out, 123)
+        let first = true
+        for ci in 0..store.ncols(c) {
+            let col = store.col(c, ci)
+            if ((*col).tag[row] as i64) != 0 {
+                if not first { buf.byte(out, 44) }
+                first = false
+                buf.jstr(out, (*col).name, (*col).nlen)
+                buf.byte(out, 58)
+                store.render_value(c, ci, row, out)
+            }
+        }
+        buf.byte(out, 125)
+    }
+}
+
+// compact: สร้าง index ใหม่ และเขียน WAL ใหม่เป็น snapshot ของข้อมูลปัจจุบัน
+fn cmd_compact(db *DB, out *buf.Buf) {
+    unsafe {
+        sys.rlock((*db).lock)
+        let nc = vec.len64((*db).colls)
+        for i in 0..nc { sys.wlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
+        let before = 0
+        let written = 0
+        if (*db).wal >= 0 {
+            sys.wlock((*db).walk)
+            before = (*db).writes
+            let tmp = path(db, ".tmp")
+            let main = path(db, "")
+            let old = path(db, ".old")
+            let fd = sys.fopen_write(tmp)
+            let b = buf.make(1 << 20)
+            for i in 0..nc {
+                let c = vec.get64((*db).colls, i) as *store.Coll
+                if (*c).dropped == 0 {
+                    for row in 0..(*c).n {
+                        let alive = store.is_alive(c, row)
+                        if alive or row == (*c).n - 1 {
+                            buf.text(b, "_put ")
+                            buf.bytes(b, (*c).name, (*c).nlen)
+                            buf.byte(b, 32)
+                            buf.num(b, row + 1)
+                            buf.byte(b, 32)
+                            if alive { render_body(c, row, b) } else { buf.text(b, "{}") }
+                            buf.byte(b, 10)
+                            if not alive {
+                                buf.text(b, "delete ")
+                                buf.bytes(b, (*c).name, (*c).nlen)
+                                buf.byte(b, 32)
+                                buf.num(b, row + 1)
+                                buf.byte(b, 10)
+                            }
+                            written += 1
+                        }
+                        if buf.len(b) > (1 << 20) - 65536 {
+                            sys.fwrite_all(fd, buf.ptr(b), buf.len(b))
+                            buf.clear(b)
+                        }
+                    }
+                }
+            }
+            sys.fwrite_all(fd, buf.ptr(b), buf.len(b))
+            sys.fsync(fd)
+            sys.fclose(fd)
+            buf.free(b)
+            sys.fclose((*db).wal as i32)
+            sys.rename(main, old)
+            sys.rename(tmp, main)
+            sys.unlink(old)
+            (*db).wal = sys.fopen_append(main) as i64
+            (*db).writes = 0
+            (*db).dirty = 0
+            sys.release(tmp)
+            sys.release(main)
+            sys.release(old)
+            sys.wunlock((*db).walk)
+        }
+        for i in 0..nc {
+            let c = vec.get64((*db).colls, i) as *store.Coll
+            if (*c).dropped == 0 { store.reindex(c) }
+            sys.wunlock((*c).lock)
+        }
+        sys.runlock((*db).lock)
+        buf.text(out, "{\"ok\":true,\"compacted\":true,\"log_entries_before\":")
+        buf.num(out, before)
+        buf.text(out, ",\"documents_written\":")
+        buf.num(out, written)
+    }
+}
+
+// ---------- dispatcher ----------
+
+// รันคำสั่งหนึ่งคำสั่ง เขียนผลเป็น JSON หนึ่งบรรทัด (ไม่มี newline) ลง out คืน true ถ้า ok
+fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
+    unsafe {
+        let t0 = sys.now_us()
+        let start = buf.len(out)
+        let cmd = query.cmd_make(p, n)
+        if not query.parse(cmd) {
+            fail(out, "syntax error")
+            buf.text(out, ",\"detail\":")
+            buf.jstr(out, buf.ptr((*cmd).err), buf.len((*cmd).err))
+            buf.text(out, ",\"at\":")
+            buf.num(out, (*cmd).errpos)
+            buf.text(out, ",\"near\":")
+            let e = (*cmd).errpos
+            let len = n - e
+            if len > 24 { len = 24 }
+            if len < 0 { len = 0 }
+            buf.jstr(out, p + e, len)
+            hint_begin(out)
+            buf.text(out, "send 'help' for the full syntax; example: find users where age > 30 order by age desc limit 10")
+            hint_end(out)
+        } else {
+            let k = (*cmd).kind
+            if k == query.FIND() { cmd_find(db, cmd, out) }
+            if k == query.GET() { cmd_get(db, cmd, out) }
+            if k == query.COUNT() { cmd_count(db, cmd, out) }
+            if k == query.STATS() { cmd_stats(db, cmd, out) }
+            if k == query.SEARCH() { cmd_search(db, cmd, out) }
+            if k == query.INSERT() { cmd_insert(db, cmd, out) }
+            if k == query.UPSERT() { cmd_upsert(db, cmd, out) }
+            if k == query.UPDATE() { cmd_update(db, cmd, out) }
+            if k == query.DELETE() { cmd_delete(db, cmd, out) }
+            if k == query.PUT() { cmd_put(db, cmd, out) }
+            if k == query.DROP() { cmd_drop(db, cmd, out) }
+            if k == query.WATCH() { cmd_watch(db, cn, cmd, out) }
+            if k == query.UNWATCH() { cmd_unwatch(cn, cmd, out) }
+            if k == query.COLLECTIONS() { cmd_collections(db, out) }
+            if k == query.DESCRIBE() { cmd_describe(db, cmd, out) }
+            if k == query.COMPACT() { cmd_compact(db, out) }
+            if k == query.PING() { buf.text(out, "{\"ok\":true,\"pong\":true") }
+            if k == query.HELP() {
+                buf.text(out, "{\"ok\":true,\"help\":")
+                let h = help.text()
+                buf.jstr(out, sys.sptr(h), sys.slen(h))
+            }
+        }
+        query.cmd_free(cmd)
+        buf.text(out, ",\"took_us\":")
+        buf.num(out, sys.now_us() - t0)
+        buf.byte(out, 125)
+        // ok ถ้าขึ้นต้นด้วย {"ok":t
+        return buf.len(out) > start + 7 and (buf.ptr(out))[start + 6] == (116 as u8)
+    }
+}

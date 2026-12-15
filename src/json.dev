@@ -1,0 +1,372 @@
+// json.dev — JSON scanner แบบ zero-copy สำหรับเอกสารและ literal ใน DQL
+use sys
+use buf
+
+// ชนิดค่า (ใช้ร่วมกับ tag ของคอลัมน์)
+fn MISSING() i64 { return 0 }
+fn NULL() i64 { return 1 }
+fn BOOL() i64 { return 2 }
+fn INT() i64 { return 3 }
+fn FLOAT() i64 { return 4 }
+fn STR() i64 { return 5 }
+fn RAW() i64 { return 6 }   // array/object ที่ซ้อนอยู่ เก็บเป็นข้อความ JSON
+
+struct Lex { p *u8; n i64; i i64; err i64 }
+struct Val { kind i64; iv i64; fv f64; sp *u8; sn i64 }
+
+fn lex(p *u8, n i64) *Lex {
+    unsafe {
+        let l = sys.alloc(32) as *Lex
+        *l = Lex(p, n, 0, 0)
+        return l
+    }
+}
+
+fn val() *Val {
+    unsafe {
+        let v = sys.alloc(40) as *Val
+        *v = Val(0, 0, 0.0, null, 0)
+        return v
+    }
+}
+
+fn peek(l *Lex) i64 {
+    unsafe {
+        if (*l).i >= (*l).n { return -1 }
+        return (*l).p[(*l).i] as i64
+    }
+}
+
+fn ws(l *Lex) {
+    unsafe {
+        while (*l).i < (*l).n {
+            let c = (*l).p[(*l).i] as i64
+            if c == 32 or c == 9 or c == 10 or c == 13 {
+                (*l).i += 1
+            } else {
+                return
+            }
+        }
+    }
+}
+
+fn fail(l *Lex) bool {
+    unsafe {
+        if (*l).err == 0 { (*l).err = (*l).i + 1 }
+        return false
+    }
+}
+
+fn hexval(c i64) i64 {
+    unsafe {
+        if c >= 48 and c <= 57 { return c - 48 }
+        if c >= 97 and c <= 102 { return c - 87 }
+        if c >= 65 and c <= 70 { return c - 55 }
+        return -1
+    }
+}
+
+fn hex4(l *Lex) i64 {
+    unsafe {
+        if (*l).i + 4 > (*l).n { return -1 }
+        let v = 0
+        for k in 0..4 {
+            let h = hexval((*l).p[(*l).i + k] as i64)
+            if h < 0 { return -1 }
+            v = v * 16 + h
+        }
+        (*l).i += 4
+        return v
+    }
+}
+
+fn utf8(out *buf.Buf, c i64) {
+    unsafe {
+        if c < 128 {
+            buf.byte(out, c)
+        } else if c < 2048 {
+            buf.byte(out, 192 | (c >> 6))
+            buf.byte(out, 128 | (c & 63))
+        } else if c < 65536 {
+            buf.byte(out, 224 | (c >> 12))
+            buf.byte(out, 128 | ((c >> 6) & 63))
+            buf.byte(out, 128 | (c & 63))
+        } else {
+            buf.byte(out, 240 | (c >> 18))
+            buf.byte(out, 128 | ((c >> 12) & 63))
+            buf.byte(out, 128 | ((c >> 6) & 63))
+            buf.byte(out, 128 | (c & 63))
+        }
+    }
+}
+
+// อ่าน "..." แล้วถอด escape ต่อท้าย out
+fn string(l *Lex, out *buf.Buf) bool {
+    unsafe {
+        if peek(l) != 34 { return fail(l) }
+        (*l).i += 1
+        let p = (*l).p
+        while (*l).i < (*l).n {
+            // คัดลอกช่วงที่ไม่มี escape ทีเดียว
+            let start = (*l).i
+            while (*l).i < (*l).n {
+                let c = p[(*l).i] as i64
+                if c == 34 or c == 92 or c < 32 { break }
+                (*l).i += 1
+            }
+            if (*l).i > start { buf.bytes(out, p + start, (*l).i - start) }
+            if (*l).i >= (*l).n { return fail(l) }
+            let c = p[(*l).i] as i64
+            if c == 34 {
+                (*l).i += 1
+                return true
+            }
+            if c < 32 { return fail(l) }
+            // backslash
+            (*l).i += 1
+            if (*l).i >= (*l).n { return fail(l) }
+            let e = p[(*l).i] as i64
+            (*l).i += 1
+            if e == 110 {
+                buf.byte(out, 10)
+            } else if e == 116 {
+                buf.byte(out, 9)
+            } else if e == 114 {
+                buf.byte(out, 13)
+            } else if e == 98 {
+                buf.byte(out, 8)
+            } else if e == 102 {
+                buf.byte(out, 12)
+            } else if e == 34 or e == 92 or e == 47 {
+                buf.byte(out, e)
+            } else if e == 117 {
+                let cp = hex4(l)
+                if cp < 0 { return fail(l) }
+                if cp >= 55296 and cp <= 56319 {
+                    // surrogate pair
+                    if (*l).i + 6 <= (*l).n and p[(*l).i] == (92 as u8) and p[(*l).i + 1] == (117 as u8) {
+                        (*l).i += 2
+                        let lo = hex4(l)
+                        if lo < 56320 or lo > 57343 { return fail(l) }
+                        cp = 65536 + ((cp - 55296) << 10) + (lo - 56320)
+                    } else {
+                        cp = 65533
+                    }
+                }
+                utf8(out, cp)
+            } else {
+                return fail(l)
+            }
+        }
+        return fail(l)
+    }
+}
+
+// ข้าม array/object ทั้งก้อน (รองรับ string ภายใน)
+fn skip_nested(l *Lex) bool {
+    unsafe {
+        let depth = 0
+        let p = (*l).p
+        while (*l).i < (*l).n {
+            let c = p[(*l).i] as i64
+            if c == 34 {
+                (*l).i += 1
+                while (*l).i < (*l).n {
+                    let d = p[(*l).i] as i64
+                    if d == 92 {
+                        (*l).i += 2
+                    } else if d == 34 {
+                        break
+                    } else {
+                        (*l).i += 1
+                    }
+                }
+                if (*l).i >= (*l).n { return fail(l) }
+            } else if c == 123 or c == 91 {
+                depth += 1
+            } else if c == 125 or c == 93 {
+                depth -= 1
+                if depth == 0 {
+                    (*l).i += 1
+                    return true
+                }
+                if depth < 0 { return fail(l) }
+            }
+            (*l).i += 1
+        }
+        return fail(l)
+    }
+}
+
+fn word(l *Lex, s str) bool {
+    unsafe {
+        let n = sys.slen(s)
+        if (*l).i + n > (*l).n { return false }
+        if not sys.eq_bytes((*l).p + (*l).i, n, sys.sptr(s), n) { return false }
+        // ต้องไม่ตามด้วยตัวอักษร
+        if (*l).i + n < (*l).n {
+            let c = (*l).p[(*l).i + n] as i64
+            if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 { return false }
+        }
+        (*l).i += n
+        return true
+    }
+}
+
+fn number(l *Lex, v *Val) bool {
+    unsafe {
+        let p = (*l).p
+        let start = (*l).i
+        let isfloat = false
+        if peek(l) == 45 or peek(l) == 43 { (*l).i += 1 }
+        let digits = 0
+        while (*l).i < (*l).n {
+            let c = p[(*l).i] as i64
+            if c >= 48 and c <= 57 {
+                digits += 1
+            } else if c == 46 or c == 101 or c == 69 {
+                isfloat = true
+            } else if (c == 45 or c == 43) and isfloat {
+                // เครื่องหมายของ exponent
+            } else {
+                break
+            }
+            (*l).i += 1
+        }
+        if digits == 0 {
+            (*l).i = start
+            return fail(l)
+        }
+        let n = (*l).i - start
+        if not isfloat {
+            // พยายามอ่านเป็น i64 ถ้า overflow ให้เป็น float
+            let neg = p[start] == (45 as u8)
+            let k = start
+            if p[k] == (45 as u8) or p[k] == (43 as u8) { k += 1 }
+            let acc = 0
+            let overflow = false
+            while k < (*l).i {
+                let d = (p[k] as i64) - 48
+                if acc < -922337203685477580 or (acc == -922337203685477580 and d > 8) {
+                    overflow = true
+                    break
+                }
+                acc = acc * 10 - d
+                k += 1
+            }
+            if not overflow and not (not neg and acc == -9223372036854775807 - 1) {
+                (*v).kind = INT()
+                if neg { (*v).iv = acc } else { (*v).iv = 0 - acc }
+                (*v).fv = (*v).iv as f64
+                return true
+            }
+        }
+        let tmp = sys.cstr(p + start, n)
+        (*v).kind = FLOAT()
+        (*v).fv = sys.atof(tmp as usize as str)
+        sys.release(tmp)
+        return true
+    }
+}
+
+// อ่านค่า JSON หนึ่งค่า: string ถูกถอด escape ลง sb (ล้างก่อน), raw ชี้กลับไปยัง input
+fn value(l *Lex, v *Val, sb *buf.Buf) bool {
+    unsafe {
+        ws(l)
+        let c = peek(l)
+        if c == 34 {
+            buf.clear(sb)
+            if not string(l, sb) { return false }
+            (*v).kind = STR()
+            (*v).sp = buf.ptr(sb)
+            (*v).sn = buf.len(sb)
+            return true
+        }
+        if c == 123 or c == 91 {
+            let start = (*l).i
+            if not skip_nested(l) { return false }
+            (*v).kind = RAW()
+            (*v).sp = (*l).p + start
+            (*v).sn = (*l).i - start
+            return true
+        }
+        if word(l, "true") {
+            (*v).kind = BOOL()
+            (*v).iv = 1
+            return true
+        }
+        if word(l, "false") {
+            (*v).kind = BOOL()
+            (*v).iv = 0
+            return true
+        }
+        if word(l, "null") {
+            (*v).kind = NULL()
+            return true
+        }
+        if c == 45 or c == 43 or (c >= 48 and c <= 57) { return number(l, v) }
+        return fail(l)
+    }
+}
+
+// ตรวจว่า p[0..n] เป็น JSON object ที่ถูกต้อง (ไม่ apply)
+fn check_object(p *u8, n i64, sb *buf.Buf) i64 {
+    unsafe {
+        let l = lex(p, n)
+        let v = val()
+        let ok = object_walk(l, v, sb, false, 0, 0)
+        unsafe {
+            let e = (*l).err
+            sys.release(l as *u8)
+            sys.release(v as *u8)
+            if ok { return 0 }
+            if e == 0 { return 1 }
+            return e
+        }
+    }
+}
+
+// เดิน object ทีละ key; ถ้า apply=false แค่ตรวจ syntax
+// ใช้ภายใน check_object เท่านั้น ส่วนการ apply จริงอยู่ใน store
+fn object_walk(l *Lex, v *Val, sb *buf.Buf, apply bool, a i64, b i64) bool {
+    unsafe {
+        ws(l)
+        if peek(l) != 123 { return fail(l) }
+        unsafe { (*l).i += 1 }
+        ws(l)
+        if peek(l) == 125 {
+            unsafe { (*l).i += 1 }
+            return true
+        }
+        let kb = buf.make(32)
+        while true {
+            ws(l)
+            buf.clear(kb)
+            if not string(l, kb) {
+                buf.free(kb)
+                return false
+            }
+            ws(l)
+            if peek(l) != 58 {
+                buf.free(kb)
+                return fail(l)
+            }
+            unsafe { (*l).i += 1 }
+            if not value(l, v, sb) {
+                buf.free(kb)
+                return false
+            }
+            ws(l)
+            let c = peek(l)
+            unsafe { (*l).i += 1 }
+            if c == 125 { break }
+            if c != 44 {
+                buf.free(kb)
+                unsafe { (*l).i -= 1 }
+                return fail(l)
+            }
+        }
+        buf.free(kb)
+        return true
+    }
+}

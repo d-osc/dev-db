@@ -1,0 +1,66 @@
+// conn.dev — สถานะของการเชื่อมต่อแต่ละราย (ใช้ร่วมกันระหว่าง server และ exec)
+//
+// outb ถูกเขียนได้จากหลาย thread (คำตอบของ worker เอง + event realtime จาก writer)
+// จึงต้องถือ lock ทุกครั้งที่แตะ outb
+use sys
+use buf
+use vec
+
+fn UNKNOWN() i64 { return 0 }
+fn LINE() i64 { return 1 }
+fn HTTP() i64 { return 2 }
+fn SSE() i64 { return 3 }
+
+// scan/depth/instr/esc: สถานะของตัวแยกคำสั่ง (คำสั่งจบที่ newline นอก JSON/string)
+struct Conn { sock u64; lock *u8; inb *buf.Buf; outb *buf.Buf; mode i64; closing i64; wport i64; sender u64; subs *vec.V64; id i64; keep i64; scan i64; depth i64; instr i64; esc i64 }
+
+fn make(sock u64, wport i64, sender u64, id i64) *Conn {
+    unsafe {
+        let c = sys.alloc(120) as *Conn
+        *c = Conn(sock, sys.lock_new(), buf.make(4096), buf.make(4096), 0, 0, wport, sender, vec.new64(2), id, 1, 0, 0, 0, 0)
+        return c
+    }
+}
+
+fn free(c *Conn) {
+    unsafe {
+        buf.free((*c).inb)
+        buf.free((*c).outb)
+        vec.free64((*c).subs)
+        sys.release((*c).lock)
+        sys.release(c as *u8)
+    }
+}
+
+fn wake(c *Conn) {
+    unsafe { sys.udp_poke((*c).sender, (*c).wport) }
+}
+
+// ส่ง event realtime หนึ่งรายการ (JSON หนึ่งบรรทัด) ไปยัง connection
+fn push_event(c *Conn, p *u8, n i64) {
+    unsafe {
+        sys.wlock((*c).lock)
+        let o = (*c).outb
+        // ผู้รับที่ช้าเกิน 64MB ถูกตัดการเชื่อมต่อ ป้องกันหน่วยความจำบวม
+        if buf.len(o) > 67108864 {
+            (*c).closing = 1
+        } else if (*c).mode == SSE() {
+            buf.text(o, "data: ")
+            buf.bytes(o, p, n)
+            buf.text(o, "\n\n")
+        } else {
+            buf.bytes(o, p, n)
+            buf.byte(o, 10)
+        }
+        sys.wunlock((*c).lock)
+        wake(c)
+    }
+}
+
+fn append(c *Conn, p *u8, n i64) {
+    unsafe {
+        sys.wlock((*c).lock)
+        buf.bytes((*c).outb, p, n)
+        sys.wunlock((*c).lock)
+    }
+}

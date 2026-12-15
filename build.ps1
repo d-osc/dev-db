@@ -1,0 +1,23 @@
+# build.ps1 — คอมไพล์ DevDB เป็น native executable ด้วย DevLang
+#   .\build.ps1            -> bin\devdb.exe (release, -O3)
+#   .\build.ps1 -Debug     -> bin\devdb-debug.exe
+param([switch]$Debug, [switch]$Native)
+$ErrorActionPreference = "Stop"
+Set-Location $PSScriptRoot
+New-Item -ItemType Directory -Force bin | Out-Null
+$flags = @(
+  "--cflag", "-DWIN32_LEAN_AND_MEAN",
+  "--cflag", "-Dsys_open=_open", "--cflag", "-Dsys_read=_read", "--cflag", "-Dsys_write=_write",
+  "--cflag", "-Dsys_close=_close", "--cflag", "-Dsys_commit=_commit", "--cflag", "-Dsys_lseek=_lseeki64",
+  "--cflag", "-Dsys_unlink=_unlink", "--cflag", "-Dsys_rename=rename", "--cflag", "-Dsys_mkdir=_mkdir",
+  "--ldflag", "-lws2_32", "--ldflag", "-lntdll",
+  "--cflag", "-flto=thin", "--ldflag", "-flto=thin", "--ldflag", "-fuse-ld=lld"
+)
+if ($Debug) {
+  d build src/main.dev --output bin/devdb-debug.exe @flags
+} else {
+  $extra = @("--release")
+  if ($Native) { $extra += "--native" }
+  d build src/main.dev @extra --output bin/devdb.exe @flags
+}
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

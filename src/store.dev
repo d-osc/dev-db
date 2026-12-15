@@ -1,0 +1,527 @@
+// store.dev — storage engine แบบ columnar ในหน่วยความจำ
+//
+// แต่ละ collection เก็บข้อมูลแยกตามฟิลด์ (column):
+//   tag[row]  : ชนิดค่า (json.MISSING..RAW)  1 ไบต์
+//   val[row]  : int / float bits / bool / dictionary id  8 ไบต์
+// string ทุกค่าถูก dictionary-encode ต่อคอลัมน์ → การเทียบ "=" เหลือแค่เทียบเลข
+// และแต่ละ dictionary id มี posting list ของแถว → filter ด้วย "=" แทบไม่ต้อง scan
+// full-text index: token → posting list (มี tf ซ้ำตามจำนวนครั้งที่พบ)
+use sys
+use buf
+use vec
+use strmap
+use json
+use text
+
+struct Col { name *u8; nlen i64; tag *u8; val *i64; dict *strmap.SMap; posts *vec.V64; cnt *i64 }
+
+struct Coll { name *u8; nlen i64; lock *u8; n i64; cap i64; alive *u64; live i64; cols *vec.V64; colmap *strmap.SMap; toks *strmap.SMap; tposts *vec.V64; tdirty *u8; subs *vec.V64; dropped i64; scratch *buf.Buf; pfx *vec.V64 }
+
+fn coll_make(name *u8, nlen i64) *Coll {
+    unsafe {
+        let c = sys.alloc(128) as *Coll
+        let cap = 1024
+        *c = Coll(sys.cstr(name, nlen), nlen, sys.lock_new(), 0, cap, vec.bits_new(cap), 0, vec.new64(8), strmap.make(), strmap.make(), vec.new64(64), sys.zalloc(cap), vec.new64(4), 0, buf.make(256), null)
+        return c
+    }
+}
+
+// ล้างข้อมูลทั้งหมด (drop) — โครงสร้าง Coll ยังอยู่เพื่อความปลอดภัยของ thread อื่น
+fn coll_reset(c *Coll) {
+    unsafe {
+        for i in 0..vec.len64((*c).cols) {
+            let col = vec.get64((*c).cols, i) as *Col
+            col_free(col)
+        }
+        vec.clear64((*c).cols)
+        strmap.free((*c).colmap)
+        (*c).colmap = strmap.make()
+        text_reset(c)
+        sys.zero((*c).alive as *u8, vec.words((*c).cap) * 8)
+        sys.zero((*c).tdirty, (*c).cap)
+        (*c).n = 0
+        (*c).live = 0
+    }
+}
+
+fn text_reset(c *Coll) {
+    unsafe {
+        for i in 0..vec.len64((*c).tposts) {
+            vec.free32(vec.get64((*c).tposts, i) as *vec.V32)
+        }
+        vec.clear64((*c).tposts)
+        strmap.free((*c).toks)
+        (*c).toks = strmap.make()
+        if (*c).pfx != null {
+            for i in 0..vec.len64((*c).pfx) {
+                let b = vec.get64((*c).pfx, i)
+                if b != 0 { vec.free32(b as *vec.V32) }
+            }
+            vec.free64((*c).pfx)
+            (*c).pfx = null
+        }
+    }
+}
+
+fn col_make(name *u8, nlen i64, cap i64) *Col {
+    unsafe {
+        let col = sys.alloc(56) as *Col
+        *col = Col(sys.cstr(name, nlen), nlen, sys.zalloc(cap), sys.alloc(cap * 8) as *i64, strmap.make(), vec.new64(16), sys.zalloc(8 * 8) as *i64)
+        return col
+    }
+}
+
+fn col_free(col *Col) {
+    unsafe {
+        sys.release((*col).name)
+        sys.release((*col).tag)
+        sys.release((*col).val as *u8)
+        strmap.free((*col).dict)
+        for i in 0..vec.len64((*col).posts) {
+            let p = vec.get64((*col).posts, i)
+            if p != 0 { vec.free32(p as *vec.V32) }
+        }
+        vec.free64((*col).posts)
+        sys.release((*col).cnt as *u8)
+        sys.release(col as *u8)
+    }
+}
+
+fn ncols(c *Coll) i64 { unsafe { return vec.len64((*c).cols) } }
+fn col(c *Coll, i i64) *Col { unsafe { return vec.get64((*c).cols, i) as *Col } }
+fn nrows(c *Coll) i64 { unsafe { return (*c).n } }
+
+fn is_alive(c *Coll, row i64) bool {
+    unsafe {
+        if row < 0 or row >= (*c).n { return false }
+        return vec.bit_get((*c).alive, row)
+    }
+}
+
+fn col_find(c *Coll, name *u8, nlen i64) i64 {
+    unsafe { return strmap.find((*c).colmap, name, nlen) }
+}
+
+fn col_ensure(c *Coll, name *u8, nlen i64) i64 {
+    unsafe {
+        let i = strmap.find((*c).colmap, name, nlen)
+        if i >= 0 { return i }
+        let id = strmap.intern((*c).colmap, name, nlen)
+        vec.push64((*c).cols, col_make(name, nlen, (*c).cap) as i64)
+        return id
+    }
+}
+
+fn grow(c *Coll) {
+    unsafe {
+        let old = (*c).cap
+        let nc = old * 2
+        for i in 0..vec.len64((*c).cols) {
+            let col = vec.get64((*c).cols, i) as *Col
+            (*col).tag = sys.grow((*col).tag, nc)
+            sys.zero((*col).tag + old, nc - old)
+            (*col).val = sys.grow((*col).val as *u8, nc * 8) as *i64
+        }
+        let ow = vec.words(old)
+        let nw = vec.words(nc)
+        (*c).alive = sys.grow((*c).alive as *u8, nw * 8 + 8) as *u64
+        sys.zero(((*c).alive as *u8) + ow * 8, (nw - ow) * 8 + 8)
+        (*c).tdirty = sys.grow((*c).tdirty, nc)
+        sys.zero((*c).tdirty + old, nc - old)
+        (*c).cap = nc
+    }
+}
+
+fn new_row(c *Coll) i64 {
+    unsafe {
+        if (*c).n >= (*c).cap { grow(c) }
+        let row = (*c).n
+        (*c).n += 1
+        vec.bit_set((*c).alive, row)
+        (*c).live += 1
+        return row
+    }
+}
+
+fn posting(col *Col, id i64) *vec.V32 {
+    unsafe {
+        while vec.len64((*col).posts) <= id { vec.push64((*col).posts, 0) }
+        let p = vec.get64((*col).posts, id)
+        if p == 0 {
+            let v = vec.new32(2)
+            vec.set64((*col).posts, id, v as i64)
+            return v
+        }
+        return p as *vec.V32
+    }
+}
+
+fn posting_len(col *Col, id i64) i64 {
+    unsafe {
+        if id < 0 or id >= vec.len64((*col).posts) { return 0 }
+        let p = vec.get64((*col).posts, id)
+        if p == 0 { return 0 }
+        return vec.len32(p as *vec.V32)
+    }
+}
+
+fn posting_get(col *Col, id i64) *vec.V32 {
+    unsafe {
+        if id < 0 or id >= vec.len64((*col).posts) { return null }
+        let p = vec.get64((*col).posts, id)
+        if p == 0 { return null }
+        return p as *vec.V32
+    }
+}
+
+// เขียนค่าหนึ่งช่อง; คืน true ถ้า string เปลี่ยน (ใช้ทำ text index)
+fn set_value(c *Coll, ci i64, row i64, v *json.Val) bool {
+    unsafe {
+        let col = col(c, ci)
+        let old = (*col).tag[row] as i64
+        let kind = (*v).kind
+        if old != 0 { (*col).cnt[old] -= 1 }
+        (*col).cnt[kind] += 1
+        (*col).tag[row] = kind as u8
+        if kind == json.FLOAT() {
+            ((*col).val as *f64)[row] = (*v).fv
+        } else if kind == json.STR() or kind == json.RAW() {
+            let id = strmap.intern((*col).dict, (*v).sp, (*v).sn)
+            (*col).val[row] = id
+            let p = posting(col, id)
+            if vec.last32(p) != row { vec.push32(p, row) }
+        } else {
+            (*col).val[row] = (*v).iv
+        }
+        return kind == json.STR() or old == json.STR()
+    }
+}
+
+fn clear_value(c *Coll, ci i64, row i64) {
+    unsafe {
+        let col = col(c, ci)
+        let old = (*col).tag[row] as i64
+        if old != 0 {
+            (*col).cnt[old] -= 1
+            (*col).tag[row] = 0 as u8
+        }
+    }
+}
+
+fn tag_at(c *Coll, ci i64, row i64) i64 {
+    unsafe { return (*col(c, ci)).tag[row] as i64 }
+}
+
+// string ของแถว (ต้องเป็น STR/RAW) — ptr ใช้ได้จนกว่าจะมีการเขียนคอลัมน์นี้
+fn str_ptr(c *Coll, ci i64, row i64) *u8 {
+    unsafe {
+        let col = col(c, ci)
+        return strmap.at((*col).dict, (*col).val[row])
+    }
+}
+
+fn str_len(c *Coll, ci i64, row i64) i64 {
+    unsafe {
+        let col = col(c, ci)
+        return strmap.size((*col).dict, (*col).val[row])
+    }
+}
+
+fn num_at(c *Coll, ci i64, row i64) f64 {
+    unsafe {
+        let col = col(c, ci)
+        let t = (*col).tag[row] as i64
+        if t == json.FLOAT() { return ((*col).val as *f64)[row] }
+        return (*col).val[row] as f64
+    }
+}
+
+fn int_at(c *Coll, ci i64, row i64) i64 {
+    unsafe { return (*col(c, ci)).val[row] }
+}
+
+// ---------- เขียนเอกสาร ----------
+
+// คืน 0 = สำเร็จ, -1 = ใช้ชื่อฟิลด์สงวน "id", >0 = ตำแหน่ง syntax error
+// ต้องเรียก json.check_object ก่อนเพื่อไม่ให้แถวถูกเขียนครึ่ง ๆ
+fn apply_object(c *Coll, row i64, p *u8, n i64, reindex bool) i64 {
+    unsafe {
+        let l = json.lex(p, n)
+        let v = json.val()
+        let sb = (*c).scratch
+        let kb = buf.make(32)
+        let texts_changed = false
+        let result = 0
+        json.ws(l)
+        (*l).i += 1  // {
+        json.ws(l)
+        if json.peek(l) == 125 {
+            (*l).i += 1
+        } else {
+            while true {
+                json.ws(l)
+                buf.clear(kb)
+                json.string(l, kb)
+                json.ws(l)
+                (*l).i += 1  // :
+                json.value(l, v, sb)
+                let kp = buf.ptr(kb)
+                let kn = buf.len(kb)
+                if kn == 2 and kp[0] == (105 as u8) and kp[1] == (100 as u8) {
+                    // id ถูกกำหนดโดยระบบ — ข้าม (ตรวจไว้แล้วใน exec)
+                } else if kn > 0 {
+                    let ci = col_ensure(c, kp, kn)
+                    if set_value(c, ci, row, v) { texts_changed = true }
+                }
+                json.ws(l)
+                let ch = json.peek(l)
+                (*l).i += 1
+                if ch != 44 { break }
+            }
+        }
+        buf.free(kb)
+        sys.release(l as *u8)
+        sys.release(v as *u8)
+        if texts_changed {
+            if reindex { (*c).tdirty[row] = 1 as u8 }
+            index_text(c, row)
+        }
+        return result
+    }
+}
+
+// มี key "id" ใน object หรือไม่ (ตรวจระดับบนสุดเท่านั้น)
+fn has_id_key(p *u8, n i64, sb *buf.Buf) bool {
+    unsafe {
+        let l = json.lex(p, n)
+        let v = json.val()
+        let kb = buf.make(32)
+        let found = false
+        json.ws(l)
+        (*l).i += 1
+        json.ws(l)
+        if json.peek(l) != 125 {
+            while true {
+                json.ws(l)
+                buf.clear(kb)
+                if not json.string(l, kb) { break }
+                if buf.len(kb) == 2 and buf.ptr(kb)[0] == (105 as u8) and buf.ptr(kb)[1] == (100 as u8) { found = true }
+                json.ws(l)
+                (*l).i += 1
+                if not json.value(l, v, sb) { break }
+                json.ws(l)
+                let ch = json.peek(l)
+                (*l).i += 1
+                if ch != 44 { break }
+            }
+        }
+        buf.free(kb)
+        sys.release(l as *u8)
+        sys.release(v as *u8)
+        return found
+    }
+}
+
+fn delete_row(c *Coll, row i64) {
+    unsafe {
+        if not is_alive(c, row) { return }
+        vec.bit_clear((*c).alive, row)
+        (*c).live -= 1
+        for ci in 0..ncols(c) { clear_value(c, ci, row) }
+    }
+}
+
+// ---------- full-text index ----------
+
+fn index_text(c *Coll, row i64) {
+    unsafe {
+        let out = buf.make(256)
+        let toks = vec.new64(32)
+        for ci in 0..ncols(c) {
+            let col = col(c, ci)
+            if ((*col).tag[row] as i64) == json.STR() {
+                let id = (*col).val[row]
+                text.tokenize(strmap.at((*col).dict, id), strmap.size((*col).dict, id), out, toks)
+            }
+        }
+        let tp = buf.ptr(out)
+        let k = 0
+        while k < vec.len64(toks) {
+            let off = vec.get64(toks, k)
+            let len = vec.get64(toks, k + 1)
+            let before = strmap.count((*c).toks)
+            let tid = strmap.intern((*c).toks, tp + off, len)
+            if tid == before { pfx_add(c, tid, tp + off, len) }
+            while vec.len64((*c).tposts) <= tid { vec.push64((*c).tposts, vec.new32(2) as i64) }
+            vec.push32(vec.get64((*c).tposts, tid) as *vec.V32, row)
+            k += 2
+        }
+        buf.free(out)
+        vec.free64(toks)
+    }
+}
+
+// ---------- prefix index ของ token (ใช้ขยายคำค้น "data" → "database") ----------
+// bucket 0..65535: สองไบต์แรก, 65536..131071: hash ของสามไบต์แรก
+
+fn pfx_key(p *u8, n i64) i64 {
+    unsafe {
+        if n >= 3 { return 65536 + (((p[0] as i64) * 961 + (p[1] as i64) * 31 + (p[2] as i64)) & 65535) }
+        if n == 2 { return ((p[0] as i64) << 8) | (p[1] as i64) }
+        return (p[0] as i64) << 8
+    }
+}
+
+fn pfx_add(c *Coll, tid i64, p *u8, n i64) {
+    unsafe {
+        if n < 2 or (p[0] as i64) >= 128 { return }
+        if (*c).pfx == null {
+            let t = vec.new64(131072)
+            for i in 0..131072 { vec.push64(t, 0) }
+            (*c).pfx = t
+        }
+        let keys: [i64; 2] = [pfx_key(p, 2), -1]
+        if n >= 3 { keys[1] = pfx_key(p, 3) }
+        for k in 0..2 {
+            let key = keys[k]
+            if key >= 0 {
+                let b = vec.get64((*c).pfx, key)
+                if b == 0 {
+                    b = vec.new32(4) as i64
+                    vec.set64((*c).pfx, key, b)
+                }
+                vec.push32(b as *vec.V32, tid)
+            }
+        }
+    }
+}
+
+// token id ที่อาจขึ้นต้นด้วย p (ต้องตรวจซ้ำ) หรือ null
+fn pfx_bucket(c *Coll, p *u8, n i64) *vec.V32 {
+    unsafe {
+        if (*c).pfx == null or n < 2 { return null as *vec.V32 }
+        let b = vec.get64((*c).pfx, pfx_key(p, n))
+        if b == 0 { return null as *vec.V32 }
+        return b as *vec.V32
+    }
+}
+
+// แถวนี้มีข้อความที่ match needle (substring, case-insensitive) ในฟิลด์ string ใดๆ
+fn row_has_text(c *Coll, row i64, p *u8, n i64) bool {
+    unsafe {
+        for ci in 0..ncols(c) {
+            let col = col(c, ci)
+            if ((*col).tag[row] as i64) == json.STR() {
+                let id = (*col).val[row]
+                if text.contains_ci(strmap.at((*col).dict, id), strmap.size((*col).dict, id), p, n) { return true }
+            }
+        }
+        return false
+    }
+}
+
+// สร้าง index ใหม่ทั้งหมดจากข้อมูลปัจจุบัน (ใช้ตอน compact)
+fn reindex(c *Coll) {
+    unsafe {
+        text_reset(c)
+        for ci in 0..ncols(c) {
+            let col = col(c, ci)
+            for i in 0..vec.len64((*col).posts) {
+                let p = vec.get64((*col).posts, i)
+                if p != 0 { vec.clear32(p as *vec.V32) }
+            }
+        }
+        for row in 0..(*c).n {
+            (*c).tdirty[row] = 0 as u8
+            if is_alive(c, row) {
+                for ci in 0..ncols(c) {
+                    let col = col(c, ci)
+                    let t = (*col).tag[row] as i64
+                    if t == json.STR() or t == json.RAW() {
+                        vec.push32(posting(col, (*col).val[row]), row)
+                    }
+                }
+                index_text(c, row)
+            }
+        }
+    }
+}
+
+// ---------- render ----------
+
+fn render_value(c *Coll, ci i64, row i64, out *buf.Buf) {
+    unsafe {
+        let col = col(c, ci)
+        let t = (*col).tag[row] as i64
+        if t == json.NULL() {
+            buf.text(out, "null")
+        } else if t == json.BOOL() {
+            if (*col).val[row] != 0 { buf.text(out, "true") } else { buf.text(out, "false") }
+        } else if t == json.INT() {
+            buf.num(out, (*col).val[row])
+        } else if t == json.FLOAT() {
+            buf.real(out, ((*col).val as *f64)[row])
+        } else if t == json.STR() {
+            let id = (*col).val[row]
+            buf.jstr(out, strmap.at((*col).dict, id), strmap.size((*col).dict, id))
+        } else if t == json.RAW() {
+            let id = (*col).val[row]
+            buf.bytes(out, strmap.at((*col).dict, id), strmap.size((*col).dict, id))
+        } else {
+            buf.text(out, "null")
+        }
+    }
+}
+
+// fields: null = ทุกฟิลด์, ไม่งั้นเป็น V64 ของ column index (-2 = id)
+fn render(c *Coll, row i64, out *buf.Buf, fields *vec.V64) {
+    unsafe {
+        buf.byte(out, 123)
+        let first = true
+        if fields == null {
+            buf.text(out, "\"id\":")
+            buf.num(out, row + 1)
+            first = false
+            for ci in 0..ncols(c) {
+                let col = col(c, ci)
+                if ((*col).tag[row] as i64) != 0 {
+                    buf.byte(out, 44)
+                    buf.jstr(out, (*col).name, (*col).nlen)
+                    buf.byte(out, 58)
+                    render_value(c, ci, row, out)
+                }
+            }
+        } else {
+            for k in 0..vec.len64(fields) {
+                let ci = vec.get64(fields, k)
+                if ci == -2 {
+                    if not first { buf.byte(out, 44) }
+                    buf.text(out, "\"id\":")
+                    buf.num(out, row + 1)
+                    first = false
+                } else if ci >= 0 {
+                    let col = col(c, ci)
+                    if ((*col).tag[row] as i64) != 0 {
+                        if not first { buf.byte(out, 44) }
+                        buf.jstr(out, (*col).name, (*col).nlen)
+                        buf.byte(out, 58)
+                        render_value(c, ci, row, out)
+                        first = false
+                    }
+                }
+            }
+        }
+        buf.byte(out, 125)
+    }
+}
+
+fn kind_name(out *buf.Buf, k i64) {
+    unsafe {
+        if k == 1 { buf.text(out, "null") }
+        if k == 2 { buf.text(out, "bool") }
+        if k == 3 { buf.text(out, "int") }
+        if k == 4 { buf.text(out, "float") }
+        if k == 5 { buf.text(out, "string") }
+        if k == 6 { buf.text(out, "json") }
+    }
+}

@@ -1,0 +1,374 @@
+// mcp.dev — Model Context Protocol server (stdio) สำหรับ AI agent
+//
+//   devdb mcp [--port 7070] [--host 127.0.0.1]
+//
+// อ่าน JSON-RPC ทีละบรรทัดจาก stdin แล้วส่งคำสั่ง DQL ไปยัง devdb server ที่รันอยู่
+// tools: devdb_query (รันคำสั่ง DQL ใดก็ได้), devdb_schema (collection + ฟิลด์ทั้งหมด)
+use sys
+use buf
+use vec
+use json
+use help
+
+struct Link { sock u64; ip i64; port i64; rb *buf.Buf }
+
+// ---------- JSON helpers ----------
+
+// หา value ของ key ระดับบนสุดใน object p[0..n]; คืน offset (หรือ -1) และความยาวใน *len
+fn field(p *u8, n i64, key str, len *i64) i64 {
+    unsafe {
+        let l = json.lex(p, n)
+        let v = json.val()
+        let kb = buf.make(32)
+        let sb = buf.make(64)
+        let found = -1
+        json.ws(l)
+        if json.peek(l) == 123 {
+            (*l).i += 1
+            json.ws(l)
+            if json.peek(l) != 125 {
+                while true {
+                    json.ws(l)
+                    buf.clear(kb)
+                    if not json.string(l, kb) { break }
+                    json.ws(l)
+                    if json.peek(l) != 58 { break }
+                    (*l).i += 1
+                    json.ws(l)
+                    let s = (*l).i
+                    if not json.value(l, v, sb) { break }
+                    if found < 0 and sys.eq_bytes(buf.ptr(kb), buf.len(kb), sys.sptr(key), sys.slen(key)) {
+                        found = s
+                        *len = (*l).i - s
+                    }
+                    json.ws(l)
+                    let ch = json.peek(l)
+                    (*l).i += 1
+                    if ch != 44 { break }
+                }
+            }
+        }
+        sys.release(l as *u8)
+        sys.release(v as *u8)
+        buf.free(kb)
+        buf.free(sb)
+        return found
+    }
+}
+
+// ถอด JSON string ที่ p[0..n] ลง out; คืน false ถ้าไม่ใช่ string
+fn unquote(p *u8, n i64, out *buf.Buf) bool {
+    unsafe {
+        let l = json.lex(p, n)
+        let ok = json.string(l, out)
+        sys.release(l as *u8)
+        return ok
+    }
+}
+
+fn str_is(p *u8, n i64, s str) bool {
+    unsafe {
+        let b = buf.make(n + 1)
+        let ok = unquote(p, n, b) and sys.eq_bytes(buf.ptr(b), buf.len(b), sys.sptr(s), sys.slen(s))
+        buf.free(b)
+        return ok
+    }
+}
+
+// ---------- connection ไปยัง devdb server ----------
+
+fn connect(k *Link) bool {
+    unsafe {
+        if (*k).sock != sys.INVALID() { return true }
+        (*k).sock = sys.tcp_connect((*k).ip, (*k).port)
+        buf.clear((*k).rb)
+        return (*k).sock != sys.INVALID()
+    }
+}
+
+// ส่งหนึ่งคำสั่ง แล้วต่อท้ายคำตอบหนึ่งบรรทัดลง out; คืน false ถ้าเชื่อมต่อไม่ได้
+fn roundtrip(k *Link, cmd *u8, n i64, out *buf.Buf) bool {
+    unsafe {
+        let attempt = 0
+        while attempt < 2 {
+            if connect(k) {
+                let ok = sys.send_all((*k).sock, cmd, n) and sys.send_all((*k).sock, sys.sptr("\n"), 1)
+                if ok {
+                    let rb = (*k).rb
+                    while true {
+                        let p = buf.ptr(rb)
+                        let ln = buf.len(rb)
+                        let nl = -1
+                        for i in 0..ln {
+                            if nl < 0 and p[i] == (10 as u8) { nl = i }
+                        }
+                        if nl >= 0 {
+                            buf.bytes(out, p, nl)
+                            buf.consume(rb, nl + 1)
+                            return true
+                        }
+                        buf.reserve(rb, 65536)
+                        let r = sys.sock_recv((*k).sock, buf.ptr(rb) + buf.len(rb), 65536)
+                        if r <= 0 { break }
+                        (*rb).len += r
+                    }
+                }
+                sys.sock_close((*k).sock)
+                (*k).sock = sys.INVALID()
+            }
+            attempt += 1
+        }
+        return false
+    }
+}
+
+// รันหลายคำสั่ง (แยกด้วย newline นอก JSON) ผลแต่ละคำสั่งคั่นด้วย newline; คืนจำนวนที่ผิดพลาด
+fn run_commands(k *Link, p *u8, n i64, out *buf.Buf) i64 {
+    unsafe {
+        let errors = 0
+        let start = 0
+        let depth = 0
+        let instr = false
+        let esc = false
+        let count = 0
+        let i = 0
+        while i <= n {
+            let ch = 10
+            if i < n { ch = p[i] as i64 }
+            let boundary = (i == n)
+            if instr {
+                if esc { esc = false } else if ch == 92 { esc = true } else if ch == 34 { instr = false }
+            } else if ch == 34 {
+                instr = true
+            } else if ch == 123 or ch == 91 {
+                depth += 1
+            } else if (ch == 125 or ch == 93) and depth > 0 {
+                depth -= 1
+            } else if ch == 10 and depth == 0 {
+                boundary = true
+            }
+            if boundary {
+                let s = start
+                let e = i
+                while s < e and (p[s] == (32 as u8) or p[s] == (9 as u8) or p[s] == (13 as u8) or p[s] == (10 as u8)) { s += 1 }
+                while e > s and (p[e - 1] == (32 as u8) or p[e - 1] == (9 as u8) or p[e - 1] == (13 as u8) or p[e - 1] == (10 as u8)) { e -= 1 }
+                if e > s {
+                    if count > 0 { buf.byte(out, 10) }
+                    let mark = buf.len(out)
+                    if not roundtrip(k, p + s, e - s, out) {
+                        buf.text(out, "{\"ok\":false,\"error\":\"cannot reach the DevDB server\",\"hint\":\"start it with: devdb serve --port ")
+                        buf.num(out, (*k).port)
+                        buf.text(out, "\"}")
+                        errors += 1
+                    } else if buf.len(out) > mark + 6 and (buf.ptr(out))[mark + 6] != (116 as u8) {
+                        errors += 1
+                    }
+                    count += 1
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        return errors
+    }
+}
+
+// ---------- MCP ----------
+
+fn reply_head(o *buf.Buf, id *u8, idn i64) {
+    unsafe {
+        buf.text(o, "{\"jsonrpc\":\"2.0\",\"id\":")
+        buf.bytes(o, id, idn)
+        buf.text(o, ",\"result\":")
+    }
+}
+
+fn tools(o *buf.Buf) {
+    unsafe {
+        buf.text(o, "{\"tools\":[")
+        buf.text(o, "{\"name\":\"devdb_query\",\"description\":")
+        buf.jlit(o, "Run DevDB query-language (DQL) commands against the realtime document database. One command per line; each returns one JSON result. Examples: insert users {\"name\":\"Ann\",\"age\":31} | find users where age > 30 and city = \"BKK\" order by age desc limit 10 fields name,age | count users by city | search users \"fast database\" limit 5 | update users 3 {\"vip\":true} | upsert users on email {...} | delete users where age < 0 | describe users | collections. Call devdb_help for the full grammar.")
+        buf.text(o, ",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"One or more DQL commands, one per line\"}},\"required\":[\"command\"]}}")
+        buf.text(o, ",{\"name\":\"devdb_schema\",\"description\":")
+        buf.jlit(o, "List every collection with its fields, value types, distinct counts and an example value. Use this first to learn what data exists.")
+        buf.text(o, ",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}")
+        buf.text(o, ",{\"name\":\"devdb_help\",\"description\":")
+        buf.jlit(o, "Full reference of the DevDB query language (commands, conditions, realtime watch, HTTP API).")
+        buf.text(o, ",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}")
+        buf.text(o, "]}")
+    }
+}
+
+fn text_result(o *buf.Buf, body *buf.Buf, is_error bool) {
+    unsafe {
+        buf.text(o, "{\"content\":[{\"type\":\"text\",\"text\":")
+        buf.jstr(o, buf.ptr(body), buf.len(body))
+        buf.text(o, "}]")
+        if is_error { buf.text(o, ",\"isError\":true") }
+        buf.byte(o, 125)
+    }
+}
+
+// รวม describe ของทุก collection
+fn schema(k *Link, body *buf.Buf) i64 {
+    unsafe {
+        let list = buf.make(1024)
+        if not roundtrip(k, sys.sptr("collections"), 11, list) {
+            buf.text(body, "{\"ok\":false,\"error\":\"cannot reach the DevDB server\"}")
+            buf.free(list)
+            return 1
+        }
+        buf.text(body, "[")
+        let p = buf.ptr(list)
+        let n = buf.len(list)
+        let al: i64 = 0
+        let a = field(p, n, "collections", &al)
+        let count = 0
+        if a >= 0 {
+            // เดิน array ของ object แล้ว describe ตามชื่อ
+            let l = json.lex(p + a, al)
+            (*l).i = 1
+            while true {
+                json.ws(l)
+                if json.peek(l) != 123 { break }
+                let s = (*l).i
+                if not json.skip_nested(l) { break }
+                let nl: i64 = 0
+                let nm = field(p + a + s, (*l).i - s, "name", &nl)
+                if nm >= 0 {
+                    let name = buf.make(64)
+                    unquote(p + a + s + nm, nl, name)
+                    let cmd = buf.make(80)
+                    buf.text(cmd, "describe `")
+                    buf.bytes(cmd, buf.ptr(name), buf.len(name))
+                    buf.byte(cmd, 96)
+                    if count > 0 { buf.byte(body, 44) }
+                    roundtrip(k, buf.ptr(cmd), buf.len(cmd), body)
+                    count += 1
+                    buf.free(cmd)
+                    buf.free(name)
+                }
+                json.ws(l)
+                if json.peek(l) == 44 { (*l).i += 1 }
+            }
+            sys.release(l as *u8)
+        }
+        buf.text(body, "]")
+        if count == 0 {
+            buf.clear(body)
+            buf.text(body, "{\"ok\":true,\"collections\":[],\"note\":\"the database is empty — create data with: insert <collection> {...}\"}")
+        }
+        buf.free(list)
+        return 0
+    }
+}
+
+fn handle(k *Link, p *u8, n i64, o *buf.Buf) {
+    unsafe {
+        let ml: i64 = 0
+        let m = field(p, n, "method", &ml)
+        let il: i64 = 0
+        let id = field(p, n, "id", &il)
+        if m < 0 or id < 0 { return }   // notification: ไม่ต้องตอบ
+        let mp = p + m
+        let ip = p + id
+        if str_is(mp, ml, "initialize") {
+            let pl: i64 = 0
+            let pa = field(p, n, "params", &pl)
+            let vl: i64 = 0
+            let ver = -1
+            if pa >= 0 { ver = field(p + pa, pl, "protocolVersion", &vl) }
+            reply_head(o, ip, il)
+            buf.text(o, "{\"protocolVersion\":")
+            if ver >= 0 { buf.bytes(o, p + pa + ver, vl) } else { buf.text(o, "\"2025-06-18\"") }
+            buf.text(o, ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"devdb\",\"version\":\"0.1.0\"},\"instructions\":")
+            buf.jlit(o, "DevDB is a realtime document database. Call devdb_schema to see collections and fields, then devdb_query with DQL commands (e.g. find users where age > 30 limit 10). Every document has an integer id assigned by the database.")
+            buf.text(o, "}}")
+            return
+        }
+        if str_is(mp, ml, "ping") {
+            reply_head(o, ip, il)
+            buf.text(o, "{}}")
+            return
+        }
+        if str_is(mp, ml, "tools/list") {
+            reply_head(o, ip, il)
+            tools(o)
+            buf.byte(o, 125)
+            return
+        }
+        if str_is(mp, ml, "tools/call") {
+            let pl: i64 = 0
+            let pa = field(p, n, "params", &pl)
+            let nl: i64 = 0
+            let nm = -1
+            if pa >= 0 { nm = field(p + pa, pl, "name", &nl) }
+            let body = buf.make(4096)
+            let errors = 0
+            if nm >= 0 and str_is(p + pa + nm, nl, "devdb_query") {
+                let al: i64 = 0
+                let ar = field(p + pa, pl, "arguments", &al)
+                let cl: i64 = 0
+                let cm = -1
+                if ar >= 0 { cm = field(p + pa + ar, al, "command", &cl) }
+                let cmd = buf.make(256)
+                if cm < 0 or not unquote(p + pa + ar + cm, cl, cmd) {
+                    buf.text(body, "missing string argument 'command'")
+                    errors = 1
+                } else {
+                    errors = run_commands(k, buf.ptr(cmd), buf.len(cmd), body)
+                }
+                buf.free(cmd)
+            } else if nm >= 0 and str_is(p + pa + nm, nl, "devdb_schema") {
+                errors = schema(k, body)
+            } else if nm >= 0 and str_is(p + pa + nm, nl, "devdb_help") {
+                let h = help.text()
+                buf.bytes(body, sys.sptr(h), sys.slen(h))
+            } else {
+                buf.text(body, "unknown tool")
+                errors = 1
+            }
+            reply_head(o, ip, il)
+            text_result(o, body, errors > 0)
+            buf.byte(o, 125)
+            buf.free(body)
+            return
+        }
+        buf.text(o, "{\"jsonrpc\":\"2.0\",\"id\":")
+        buf.bytes(o, ip, il)
+        buf.text(o, ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}")
+    }
+}
+
+fn serve(ip i64, port i64) i64 {
+    unsafe {
+        sys.net_init()
+        let k = sys.alloc(32) as *Link
+        *k = Link(sys.INVALID(), ip, port, buf.make(65536))
+        let inb = buf.make(65536)
+        let o = buf.make(65536)
+        while true {
+            buf.reserve(inb, 65536)
+            let r = sys.fread(0 as i32, buf.ptr(inb) + buf.len(inb), 65536)
+            if r <= 0 { break }
+            (*inb).len += r
+            let start = 0
+            let p = buf.ptr(inb)
+            for i in 0..buf.len(inb) {
+                if p[i] == (10 as u8) {
+                    if i > start {
+                        buf.clear(o)
+                        handle(k, p + start, i - start, o)
+                        if buf.len(o) > 0 {
+                            buf.byte(o, 10)
+                            sys.stdout_write(buf.ptr(o), buf.len(o))
+                        }
+                    }
+                    start = i + 1
+                }
+            }
+            buf.consume(inb, start)
+        }
+        return 0
+    }
+}

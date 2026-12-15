@@ -1,0 +1,437 @@
+// sys.dev — ชั้น OS ของ DevDB (Windows x64/ARM64)
+//
+// ฟังก์ชันที่ขึ้นต้นด้วย sys_ ถูกแมปเป็นชื่อจริงของ CRT ด้วย -D ใน build.ps1
+// (DevLang ไม่อนุญาต extern ที่ขึ้นต้นด้วย "_") ส่วน winsock ไม่ชนกับ header
+// เพราะ build ด้วย WIN32_LEAN_AND_MEAN
+
+extern fn malloc(n usize) *void
+extern fn calloc(n usize, size usize) *void
+extern fn realloc(p *void, n usize) *void
+extern fn free(p *void)
+extern fn exit(code i32)
+extern fn atof(s str) f64
+extern fn log10(x f64) f64
+extern fn pow(x f64, y f64) f64
+extern fn llround(x f64) i64
+
+extern fn RtlAcquireSRWLockShared(l *void)
+extern fn RtlReleaseSRWLockShared(l *void)
+extern fn RtlAcquireSRWLockExclusive(l *void)
+extern fn RtlReleaseSRWLockExclusive(l *void)
+extern fn RtlQueryPerformanceCounter(c *i64) i32
+extern fn RtlQueryPerformanceFrequency(c *i64) i32
+extern fn NtDelayExecution(alertable u8, interval *i64) i32
+extern fn GetCommandLineW() *u16
+
+extern fn sys_open(path *u8, flags i32, ...) i32
+extern fn sys_read(fd i32, buf *u8, n u32) i32
+extern fn sys_write(fd i32, buf *u8, n u32) i32
+extern fn sys_close(fd i32) i32
+extern fn sys_commit(fd i32) i32
+extern fn sys_lseek(fd i32, off i64, whence i32) i64
+extern fn sys_unlink(path str) i32
+extern fn sys_rename(a str, b str) i32
+extern fn sys_mkdir(path *u8) i32
+
+extern fn WSAStartup(ver u16, data *void) i32
+extern fn WSAGetLastError() i32
+extern fn WSAPoll(fds *u8, n u32, timeout i32) i32
+extern fn socket(af i32, ty i32, proto i32) u64
+extern fn bind(s u64, addr *u8, len i32) i32
+extern fn listen(s u64, backlog i32) i32
+extern fn accept(s u64, addr *u8, len *i32) u64
+extern fn connect(s u64, addr *u8, len i32) i32
+extern fn recv(s u64, buf *u8, len i32, flags i32) i32
+extern fn send(s u64, buf *u8, len i32, flags i32) i32
+extern fn sendto(s u64, buf *u8, len i32, flags i32, addr *u8, alen i32) i32
+extern fn getsockname(s u64, addr *u8, alen *i32) i32
+extern fn closesocket(s u64) i32
+extern fn ioctlsocket(s u64, cmd i32, arg *u32) i32
+extern fn shutdown(s u64, how i32) i32
+extern fn setsockopt(s u64, level i32, name i32, val *u8, len i32) i32
+
+// ---------- memory ----------
+
+fn die(msg str) {
+    unsafe {
+        let p = msg as usize as *u8
+        let n = 0
+        while p[n] != (0 as u8) { n += 1 }
+        sys_write(2 as i32, p, n as u32)
+        sys_write(2 as i32, "\n" as usize as *u8, 1 as u32)
+        exit(1 as i32)
+    }
+}
+
+fn alloc(n i64) *u8 {
+    unsafe {
+        let size = n
+        if size < 1 { size = 1 }
+        let p = malloc(size as usize) as *u8
+        if p == null { die("devdb: out of memory") }
+        return p
+    }
+}
+
+fn zalloc(n i64) *u8 {
+    unsafe {
+        let size = n
+        if size < 1 { size = 1 }
+        let p = calloc(size as usize, 1 as usize) as *u8
+        if p == null { die("devdb: out of memory") }
+        return p
+    }
+}
+
+fn grow(p *u8, n i64) *u8 {
+    unsafe {
+        let size = n
+        if size < 1 { size = 1 }
+        let q = realloc(p as *void, size as usize) as *u8
+        if q == null { die("devdb: out of memory") }
+        return q
+    }
+}
+
+fn release(p *u8) {
+    unsafe { free(p as *void) }
+}
+
+fn copy(dst *u8, src *u8, n i64) {
+    unsafe {
+        for i in 0..n { dst[i] = src[i] }
+    }
+}
+
+fn zero(dst *u8, n i64) {
+    unsafe {
+        for i in 0..n { dst[i] = 0 as u8 }
+    }
+}
+
+fn eq_bytes(a *u8, an i64, b *u8, bn i64) bool {
+    if an != bn { return false }
+    unsafe {
+        for i in 0..an {
+            if a[i] != b[i] { return false }
+        }
+    }
+    return true
+}
+
+// ไบต์ของ string literal (ใช้ได้เฉพาะ literal/str ที่มี NUL ปิดท้าย)
+fn sptr(s str) *u8 {
+    unsafe { return s as usize as *u8 }
+}
+
+fn slen(s str) i64 {
+    unsafe {
+        let p = s as usize as *u8
+        let n = 0
+        while p[n] != (0 as u8) { n += 1 }
+        return n
+    }
+}
+
+// สำเนาแบบมี NUL ปิดท้าย ใช้ส่งให้ C
+fn cstr(p *u8, n i64) *u8 {
+    unsafe {
+        let q = alloc(n + 1)
+        copy(q, p, n)
+        q[n] = 0 as u8
+        return q
+    }
+}
+
+// ---------- locks (SRWLOCK ขนาดเท่า pointer) ----------
+
+fn lock_new() *u8 { return zalloc(8) }
+fn rlock(l *u8) { unsafe { RtlAcquireSRWLockShared(l as *void) } }
+fn runlock(l *u8) { unsafe { RtlReleaseSRWLockShared(l as *void) } }
+fn wlock(l *u8) { unsafe { RtlAcquireSRWLockExclusive(l as *void) } }
+fn wunlock(l *u8) { unsafe { RtlReleaseSRWLockExclusive(l as *void) } }
+
+// ---------- time ----------
+
+fn now_us() i64 {
+    unsafe {
+        let c: i64 = 0
+        let f: i64 = 1
+        RtlQueryPerformanceCounter(&c)
+        RtlQueryPerformanceFrequency(&f)
+        return (c / f) * 1000000 + ((c % f) * 1000000) / f
+    }
+}
+
+fn sleep_ms(ms i64) {
+    unsafe {
+        let interval: i64 = 0 - ms * 10000
+        NtDelayExecution(0 as u8, &interval)
+    }
+}
+
+// ---------- files ----------
+
+fn fopen_append(path *u8) i32 {
+    // _O_WRONLY|_O_APPEND|_O_CREAT|_O_BINARY, _S_IREAD|_S_IWRITE
+    unsafe { return sys_open(path, (1 | 8 | 256 | 32768) as i32, (256 | 128) as i32) }
+}
+
+fn fopen_write(path *u8) i32 {
+    // _O_WRONLY|_O_CREAT|_O_TRUNC|_O_BINARY
+    unsafe { return sys_open(path, (1 | 256 | 512 | 32768) as i32, (256 | 128) as i32) }
+}
+
+fn fopen_read(path *u8) i32 {
+    unsafe { return sys_open(path, (0 | 32768) as i32, (256 | 128) as i32) }
+}
+
+fn fwrite_all(fd i32, p *u8, n i64) bool {
+    unsafe {
+        let done = 0
+        while done < n {
+            let chunk = n - done
+            if chunk > 1073741824 { chunk = 1073741824 }
+            let w = sys_write(fd, p + done, chunk as u32) as i64
+            if w <= 0 { return false }
+            done += w
+        }
+        return true
+    }
+}
+
+fn fread(fd i32, p *u8, n i64) i64 {
+    unsafe { return sys_read(fd, p, n as u32) as i64 }
+}
+
+fn fclose(fd i32) { unsafe { sys_close(fd) } }
+fn fsync(fd i32) { unsafe { sys_commit(fd) } }
+fn fsize(fd i32) i64 {
+    unsafe {
+        let end = sys_lseek(fd, 0, 2 as i32)
+        sys_lseek(fd, 0, 0 as i32)
+        return end
+    }
+}
+fn mkdir(path *u8) { unsafe { sys_mkdir(path) } }
+fn sock_shutdown_send(s u64) { unsafe { shutdown(s, 1 as i32) } }
+fn unlink(path *u8) { unsafe { sys_unlink(path as usize as str) } }
+fn rename(a *u8, b *u8) bool { unsafe { return sys_rename(a as usize as str, b as usize as str) == (0 as i32) } }
+
+fn stdout_write(p *u8, n i64) { fwrite_all(1 as i32, p, n) }
+fn stderr_write(p *u8, n i64) { fwrite_all(2 as i32, p, n) }
+fn out(s str) { stdout_write(sptr(s), slen(s)) }
+fn err(s str) { stderr_write(sptr(s), slen(s)) }
+
+// ---------- sockets ----------
+
+fn net_init() {
+    unsafe {
+        let data = zalloc(1024)
+        if WSAStartup(514 as u16, data as *void) != (0 as i32) { die("devdb: WSAStartup failed") }
+    }
+}
+
+// sockaddr_in ขนาด 16 ไบต์ (ip เป็น a.b.c.d แบบ host order ใน u32 ค่า a<<24|...)
+fn sockaddr(ip i64, port i64) *u8 {
+    unsafe {
+        let a = zalloc(16)
+        a[0] = 2 as u8
+        a[2] = ((port >> 8) & 255) as u8
+        a[3] = (port & 255) as u8
+        a[4] = ((ip >> 24) & 255) as u8
+        a[5] = ((ip >> 16) & 255) as u8
+        a[6] = ((ip >> 8) & 255) as u8
+        a[7] = (ip & 255) as u8
+        return a
+    }
+}
+
+fn INVALID() u64 { return 0xFFFFFFFFFFFFFFFF }
+
+fn tcp_listen(ip i64, port i64) u64 {
+    unsafe {
+        let s = socket(2 as i32, 1 as i32, 6 as i32)
+        if s == INVALID() { return s }
+        let one = zalloc(4)
+        one[0] = 1 as u8
+        setsockopt(s, 65535 as i32, 4 as i32, one, 4 as i32)   // SO_REUSEADDR
+        let a = sockaddr(ip, port)
+        if bind(s, a, 16 as i32) != (0 as i32) {
+            closesocket(s)
+            return INVALID()
+        }
+        if listen(s, 1024 as i32) != (0 as i32) {
+            closesocket(s)
+            return INVALID()
+        }
+        release(a)
+        release(one)
+        return s
+    }
+}
+
+fn tcp_connect(ip i64, port i64) u64 {
+    unsafe {
+        let s = socket(2 as i32, 1 as i32, 6 as i32)
+        if s == INVALID() { return s }
+        let a = sockaddr(ip, port)
+        let r = connect(s, a, 16 as i32)
+        release(a)
+        if r != (0 as i32) {
+            closesocket(s)
+            return INVALID()
+        }
+        nodelay(s)
+        return s
+    }
+}
+
+fn nodelay(s u64) {
+    unsafe {
+        let one = zalloc(4)
+        one[0] = 1 as u8
+        setsockopt(s, 6 as i32, 1 as i32, one, 4 as i32)   // TCP_NODELAY
+        release(one)
+    }
+}
+
+fn nonblock(s u64) {
+    unsafe {
+        let on: u32 = 1
+        ioctlsocket(s, (0 - 2147195266) as i32, &on)   // FIONBIO
+    }
+}
+
+fn sock_accept(s u64) u64 { unsafe { return accept(s, null as *u8, null as *i32) } }
+fn sock_recv(s u64, p *u8, n i64) i64 { unsafe { return recv(s, p, n as i32, 0 as i32) as i64 } }
+fn sock_send(s u64, p *u8, n i64) i64 { unsafe { return send(s, p, n as i32, 0 as i32) as i64 } }
+fn sock_close(s u64) { unsafe { closesocket(s) } }
+fn would_block() bool { unsafe { return WSAGetLastError() == (10035 as i32) } }
+
+fn send_all(s u64, p *u8, n i64) bool {
+    unsafe {
+        let done = 0
+        while done < n {
+            let w = send(s, p + done, (n - done) as i32, 0 as i32) as i64
+            if w <= 0 { return false }
+            done += w
+        }
+        return true
+    }
+}
+
+// UDP บน loopback ใช้ปลุก worker ที่รอ WSAPoll
+fn udp_wake_socket() u64 {
+    unsafe {
+        let s = socket(2 as i32, 2 as i32, 17 as i32)
+        let a = sockaddr(2130706433, 0)
+        bind(s, a, 16 as i32)
+        release(a)
+        nonblock(s)
+        return s
+    }
+}
+
+fn udp_port(s u64) i64 {
+    unsafe {
+        let a = zalloc(16)
+        let n: i32 = 16
+        getsockname(s, a, &n)
+        let port = ((a[2] as i64) << 8) | (a[3] as i64)
+        release(a)
+        return port
+    }
+}
+
+fn udp_poke(s u64, port i64) {
+    unsafe {
+        let a = sockaddr(2130706433, port)
+        let b: u8 = 1
+        sendto(s, &b, 1 as i32, 0 as i32, a, 16 as i32)
+        release(a)
+    }
+}
+
+fn poll(fds *u8, n i64, timeout i64) i64 {
+    unsafe { return WSAPoll(fds, n as u32, timeout as i32) as i64 }
+}
+
+// ---------- command line ----------
+
+// แปลง command line (UTF-16) เป็น argument แบบ UTF-8 ใน Vec ของ (ptr,len) คู่ ๆ
+// คืนจำนวน argument; argument ถูกเก็บใน out ที่ out[2i]=ptr, out[2i+1]=len
+fn args(out *i64, max i64) i64 {
+    unsafe {
+        let w = GetCommandLineW()
+        let count = 0
+        let i = 0
+        while count < max {
+            while w[i] == (32 as u16) or w[i] == (9 as u16) { i += 1 }
+            if w[i] == (0 as u16) { break }
+            let tmp = alloc(4096)
+            let n = 0
+            let quoted = false
+            while w[i] != (0 as u16) and n < 4090 {
+                let c = w[i] as i64
+                // กฎของ Windows: 2n backslash + " → n backslash + สลับ quote
+                //                2n+1 backslash + " → n backslash + " ตัวอักษร
+                if c == 92 {
+                    let nb = 0
+                    while w[i + nb] == (92 as u16) { nb += 1 }
+                    if w[i + nb] == (34 as u16) {
+                        for k in 0..(nb / 2) {
+                            tmp[n] = 92 as u8
+                            n += 1
+                        }
+                        if nb % 2 == 1 {
+                            tmp[n] = 34 as u8
+                            n += 1
+                        } else {
+                            quoted = not quoted
+                        }
+                        i += nb + 1
+                    } else {
+                        for k in 0..nb {
+                            tmp[n] = 92 as u8
+                            n += 1
+                        }
+                        i += nb
+                    }
+                    continue
+                }
+                if c == 34 {
+                    if quoted and w[i + 1] == (34 as u16) {
+                        tmp[n] = 34 as u8
+                        n += 1
+                        i += 2
+                        continue
+                    }
+                    quoted = not quoted
+                    i += 1
+                    continue
+                }
+                if not quoted and (c == 32 or c == 9) { break }
+                if c < 128 {
+                    tmp[n] = c as u8
+                    n += 1
+                } else if c < 2048 {
+                    tmp[n] = (192 | (c >> 6)) as u8
+                    tmp[n + 1] = (128 | (c & 63)) as u8
+                    n += 2
+                } else {
+                    tmp[n] = (224 | (c >> 12)) as u8
+                    tmp[n + 1] = (128 | ((c >> 6) & 63)) as u8
+                    tmp[n + 2] = (128 | (c & 63)) as u8
+                    n += 3
+                }
+                i += 1
+            }
+            tmp[n] = 0 as u8
+            out[count * 2] = tmp as i64
+            out[count * 2 + 1] = n
+            count += 1
+        }
+        return count
+    }
+}
