@@ -16,14 +16,14 @@ use engine
 use conn
 use help
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64 }
 
 struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; fields *vec.V64 }
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(104) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0)
+        let d = sys.alloc(112) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0)
         return d
     }
 }
@@ -310,6 +310,11 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
             buf.free(out)
             sys.release(data)
             (*db).logging = 1
+            // บรรทัดสุดท้ายที่ไม่มี newline = เขียนค้างตอนเครื่องล่ม → ตัดทิ้ง ไม่ให้ต่อกับคำสั่งใหม่
+            if s < got {
+                sys.truncate(main, s)
+                (*db).torn = got - s
+            }
         }
         (*db).wal = sys.fopen_append(main) as i64
         if (*db).wal < 0 { sys.die("devdb: cannot open WAL file (does the data directory exist?)") }

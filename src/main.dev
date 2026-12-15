@@ -158,7 +158,13 @@ fn cmd_serve(o *Opts) i32 {
             buf.num(info, n)
             buf.text(info, " commands in ")
             buf.num(info, (sys.now_us() - t0) / 1000)
-            buf.text(info, " ms, sync=")
+            buf.text(info, " ms")
+            if (*db).torn > 0 {
+                buf.text(info, ", dropped an incomplete last entry of ")
+                buf.num(info, (*db).torn)
+                buf.text(info, " bytes")
+            }
+            buf.text(info, ", sync=")
             if (*db).sync == 0 { buf.text(info, "off") }
             if (*db).sync == 1 { buf.text(info, "interval 100ms") }
             if (*db).sync == 2 { buf.text(info, "always") }

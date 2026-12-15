@@ -32,6 +32,7 @@ extern fn sys_lseek(fd i32, off i64, whence i32) i64
 extern fn sys_unlink(path str) i32
 extern fn sys_rename(a str, b str) i32
 extern fn sys_mkdir(path *u8) i32
+extern fn sys_chsize(fd i32, size i64) i32
 
 extern fn WSAStartup(ver u16, data *void) i32
 extern fn WSAGetLastError() i32
@@ -213,6 +214,17 @@ fn fsize(fd i32) i64 {
         return end
     }
 }
+// ตัดไฟล์ให้เหลือ size ไบต์ (ใช้ตัดบรรทัด WAL ที่เขียนค้างตอนเครื่องล่ม)
+fn truncate(path *u8, size i64) bool {
+    unsafe {
+        let fd = sys_open(path, (1 | 32768) as i32, (256 | 128) as i32)
+        if fd < (0 as i32) { return false }
+        let ok = sys_chsize(fd, size) == (0 as i32)
+        sys_close(fd)
+        return ok
+    }
+}
+
 fn mkdir(path *u8) { unsafe { sys_mkdir(path) } }
 fn sock_shutdown_send(s u64) { unsafe { shutdown(s, 1 as i32) } }
 fn unlink(path *u8) { unsafe { sys_unlink(path as usize as str) } }
