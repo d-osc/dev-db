@@ -5,7 +5,9 @@ Realtime document database written in DevLang (native build). See README.md (Tha
 ## Build and test
 
 ```powershell
-.\build.ps1                      # -> bin\devdb.exe  (release, -O3, ThinLTO)
+.\build.ps1                      # Windows -> bin\devdb.exe  (release, -O3, ThinLTO)
+./build.sh                       # Linux (glibc) -> bin/devdb  (clang+lld ThinLTO if available)
+python tests\run_all.py          # every suite
 python tests\test_server.py      # 52 end-to-end cases over TCP/HTTP/SSE + WAL restart
 # also: test_recovery, test_auth, test_features, test_ecosystem, test_replication, test_mcp
 # (set PYTHONIOENCODING=utf-8 when the console code page is not UTF-8)
@@ -32,6 +34,13 @@ After editing `docs/help.txt` or `web/ui.html`, regenerate `src/help.dev` / `src
 - No global variables: shared state is passed as pointers (`*exec.DB`, `*conn.Conn`, ...).
 - Cross-module calls are not inlined without LTO; keep hot loops on raw pointers.
 - In this environment bash heredocs drop backslashes; write `.dev` files with the editor tool.
+- OS code lives only in `src/platform/{windows,linux}/sys.dev` (same API); modules `use "os/sys"`.
+- Linux: `-D_POSIX_C_SOURCE=199506L` keeps pthread.h from declaring `pthread_rwlock_*` so sys.dev can
+  declare them with `*void`; glibc's `__pthread_*` aliases are compat-only and do not link.
+  DevLang uses `cc` (gcc) unless `--cc clang` is passed.
+- Builds use `-fno-strict-aliasing`: columns store f64 in i64 memory; without it clang -O3 miscompiles.
+- To test Linux on this Windows machine: Docker Desktop + an ubuntu:24.04 container with clang, lld,
+  python3, Rust (build DevLang from source), then `./build.sh && python3 tests/run_all.py`.
 
 ## Code map
 

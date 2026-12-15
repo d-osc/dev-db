@@ -6,7 +6,7 @@
 // ข้อจำกัดของ DevLang: extern ต้องตรงกับ declaration ใน header ที่ C ที่สร้างขึ้น include
 // (stdio, stdlib, string, pthread, time) จึงใช้ชื่อที่ header เหล่านั้นไม่ได้ประกาศ:
 //   - socket/poll/file ของ POSIX (อยู่ใน header ที่ไม่ได้ include)
-//   - RW lock ผ่าน __pthread_rwlock_* ของ glibc
+//   - RW lock ผ่าน pthread_rwlock_* (build.sh ใช้ _POSIX_C_SOURCE=199506L ให้ pthread.h ไม่ประกาศซ้ำ)
 //   ชื่อ sys_* ทั้งหมดถูกแมปเป็นชื่อจริงด้วย -D ใน build.sh (DevLang ห้าม extern ชื่อซ้ำกับฟังก์ชัน)
 
 extern fn malloc(n usize) *void

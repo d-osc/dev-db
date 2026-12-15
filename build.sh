@@ -2,19 +2,24 @@
 # build.sh — คอมไพล์ DevDB บน Linux (glibc, x86-64 หรือ ARM64) ด้วย DevLang
 #   ./build.sh            -> bin/devdb   (release, -O3)
 #   ./build.sh --debug    -> bin/devdb-debug
-#   LTO=1 ./build.sh      -> เปิด ThinLTO (ต้องใช้ clang + lld)
-# ต้องมี: d (DevLang) และ clang หรือ gcc ใน PATH
+#   LTO=0 ./build.sh      -> ปิด LTO
+# ต้องมี: d (DevLang) และ clang (แนะนำ, พร้อม lld) หรือ gcc ใน PATH
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p bin
 
 flags=(
   --module-dir os=src/platform/linux
+  # DevDB อ่าน/เขียน f64 ผ่านหน่วยความจำของ i64 (type punning) จึงปิด strict aliasing
+  --cflag -fno-strict-aliasing
+  # pthread.h ประกาศ pthread_rwlock_* ด้วย type ที่ DevLang สร้างให้ตรงไม่ได้ (pthread_rwlock_t *)
+  # ระดับ POSIX 1995 ทำให้ header ไม่ประกาศฟังก์ชันเหล่านี้ แล้ว sys.dev ประกาศเองด้วย *void
+  --cflag -D_POSIX_C_SOURCE=199506L
   # DevLang ห้าม extern ชื่อซ้ำฟังก์ชันหรือขึ้นต้นด้วย "_" จึงแมปชื่อจริงด้วย macro
-  --cflag -Dsys_rwinit=__pthread_rwlock_init
-  --cflag -Dsys_rdlock=__pthread_rwlock_rdlock
-  --cflag -Dsys_wrlock=__pthread_rwlock_wrlock
-  --cflag -Dsys_rwunlock=__pthread_rwlock_unlock
+  --cflag -Dsys_rwinit=pthread_rwlock_init
+  --cflag -Dsys_rdlock=pthread_rwlock_rdlock
+  --cflag -Dsys_wrlock=pthread_rwlock_wrlock
+  --cflag -Dsys_rwunlock=pthread_rwlock_unlock
   --cflag -Dsys_errno=__errno_location
   --cflag -Dsys_fsync=fsync
   --cflag -Dsys_unlink=unlink
@@ -24,8 +29,15 @@ flags=(
   --ldflag -lm
   --ldflag -lpthread
 )
-if [[ "${LTO:-0}" == "1" ]]; then
-  flags+=(--cflag -flto=thin --ldflag -flto=thin --ldflag -fuse-ld=lld)
+# ใช้ clang + ThinLTO ถ้ามี (การเรียกข้ามโมดูลถูก inline ได้ — เร็วขึ้นชัดเจน) ไม่งั้นใช้ cc ของระบบ
+# LTO=0 ปิด LTO, CC=gcc บังคับใช้ gcc
+if [[ "${CC:-}" != "gcc" ]] && command -v clang >/dev/null; then
+  flags+=(--cc clang)
+  if [[ "${LTO:-1}" == "1" ]] && command -v ld.lld >/dev/null; then
+    flags+=(--cflag -flto=thin --ldflag -flto=thin --ldflag -fuse-ld=lld)
+  fi
+elif [[ "${LTO:-1}" == "1" ]]; then
+  flags+=(--cflag -flto --ldflag -flto)
 fi
 
 if [[ "${1:-}" == "--debug" ]]; then

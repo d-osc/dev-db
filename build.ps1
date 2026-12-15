@@ -7,6 +7,8 @@ Set-Location $PSScriptRoot
 New-Item -ItemType Directory -Force bin | Out-Null
 $flags = @(
   "--module-dir", "os=src/platform/windows",
+  # DevDB อ่าน/เขียน f64 ผ่านหน่วยความจำของ i64 (type punning) จึงปิด strict aliasing
+  "--cflag", "-fno-strict-aliasing",
   "--cflag", "-DWIN32_LEAN_AND_MEAN",
   "--cflag", "-Dsys_open=_open", "--cflag", "-Dsys_read=_read", "--cflag", "-Dsys_write=_write",
   "--cflag", "-Dsys_close=_close", "--cflag", "-Dsys_commit=_commit", "--cflag", "-Dsys_lseek=_lseeki64",

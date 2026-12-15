@@ -1,22 +1,31 @@
 # DevDB
 
 DevDB เป็น document database แบบ realtime ที่เขียนด้วย [DevLang](https://github.com/d-osc/DevLang) ทั้งหมด
-คอมไพล์เป็น native executable ไฟล์เดียว (`bin/devdb.exe`) ไม่ต้องติดตั้ง runtime หรือ dependency เพิ่ม
+คอมไพล์เป็น native executable ไฟล์เดียว (`bin/devdb.exe` บน Windows, `bin/devdb` บน Linux) ไม่ต้องติดตั้ง runtime หรือ dependency เพิ่ม
 
 | เป้าหมาย | DevDB ทำอย่างไร |
 | --- | --- |
 | 1. find / filter / search เร็วที่สุด | เก็บข้อมูลในหน่วยความจำแบบ **columnar** ใช้ dictionary encoding กับ string ทุกค่า (`city = "BKK"` เหลือแค่เทียบเลข) มี posting list ต่อค่า, bitmap filter ที่ C compiler vectorize ได้ และ full-text index ที่รองรับภาษาไทยด้วย bigram |
 | 2. อ่าน/เขียนแบบ realtime | เขียนลงหน่วยความจำทันที (~1 µs ต่อเอกสาร) แล้วต่อท้าย WAL **`watch`** ส่ง event (insert/update/enter/leave/delete) ไปยัง client ทันทีที่ข้อมูลเปลี่ยน ทั้งผ่าน TCP และ Server-Sent Events |
 | 3. ใช้ง่าย รองรับ AI agent | ภาษา query บรรทัดเดียว (DQL) ตอบเป็น JSON บรรทัดเดียว error มี `hint` และ "did you mean" ใช้ผ่าน TCP, HTTP (`curl`) หรือ **MCP server ในตัว** (`devdb mcp`) |
-| 4. ผู้ใช้พร้อมกันจำนวนมาก | worker หลาย thread แต่ละตัวดูแลหลายพัน connection ด้วย non-blocking I/O, การอ่านขนานกันได้ทุก thread (SRW lock), ทดสอบแล้วที่ 1,000 connection พร้อมกัน |
+| 4. ผู้ใช้พร้อมกันจำนวนมาก | worker หลาย thread แต่ละตัวดูแลหลายพัน connection ด้วย non-blocking I/O, การอ่านขนานกันได้ทุก thread (read-write lock), ทดสอบแล้วที่ 1,000 connection พร้อมกัน |
 
 ## เริ่มใช้งาน
 
 ต้องมี DevLang (`d`) และ Clang ใน PATH ตามที่ DevLang ต้องการสำหรับ native build
 
+Windows (x64 / ARM64):
+
 ```powershell
 .\build.ps1
 .\bin\devdb.exe serve
+```
+
+Linux (glibc, x86-64 / ARM64) ต้องมี clang และ lld (หรือ gcc):
+
+```sh
+./build.sh
+./bin/devdb serve
 ```
 
 server ฟังที่ `127.0.0.1:7070` ใช้พอร์ตเดียวสำหรับ TCP line protocol และ HTTP และเก็บข้อมูลไว้ที่ `data\devdb.wal`
@@ -126,33 +135,34 @@ collections | describe <coll> | backup [name] | compact | ping | help
 ## ความเร็ว
 
 วัดบน Snapdragon X2 Elite (18 cores), RAM 32 GB, Windows 11 ARM64 ด้วย build ปกติ (`.\build.ps1`)
+ส่วน Linux วัดใน Docker container Ubuntu 24.04 ARM64 บนเครื่องเดียวกัน (`./build.sh`, clang 18 + ThinLTO)
 
 **Engine** (`devdb bench --rows 1000000`): 1 ล้านเอกสาร ไม่ผ่าน network
 
-| คำสั่ง | เวลาเฉลี่ย |
-| --- | ---: |
-| insert แบบ bulk (1,000 เอกสารต่อคำสั่ง รวม parse JSON และ text index) | ~270,000 docs/s |
-| `get users 4242` | 0.8 µs |
-| `find users where email = "user777@example.com"` (ค่าไม่ซ้ำ) | 7 µs |
-| `find users where city = "Phuket" limit 10` (ตรง 62k แถว) | 0.15 ms |
-| `count users where city = "Bangkok"` (ตรง 312k แถว) | 0.28 ms |
-| `count users where age > 30` (scan 1M แถว) | 0.8 ms |
-| `find users where city = "Phuket" and age > 40 limit 10` | 1.0 ms |
-| `count users by city` | 0.8 ms |
-| `search users "coffee travel" limit 10` | 0.9 ms |
-| `search users "ฐานข้อมูล ทะเล" limit 10` | 1.9 ms |
-| `update users 4242 {...}` / insert เอกสารเดียว | ~1 µs |
-| query ผสม อ่านพร้อมกัน 16 thread | ~24,000 queries/s |
+| คำสั่ง | Windows | Linux |
+| --- | ---: | ---: |
+| insert แบบ bulk (1,000 เอกสารต่อคำสั่ง รวม parse JSON และ text index) | ~260,000 docs/s | ~260,000 docs/s |
+| `get users 4242` | 0.8 µs | 0.8 µs |
+| `find users where email = "user777@example.com"` (ค่าไม่ซ้ำ) | 7 µs | 8 µs |
+| `find users where city = "Phuket" limit 10` (ตรง 62k แถว) | 0.15 ms | 0.2 ms |
+| `count users where city = "Bangkok"` (ตรง 312k แถว) | 0.3 ms | 0.37 ms |
+| `count users where age > 30` (scan 1M แถว) | 0.8–1.0 ms | 0.8 ms |
+| `find users where city = "Phuket" and age > 40 limit 10` | 1.0 ms | 1.0 ms |
+| `count users by city` | 0.8 ms | 0.9 ms |
+| `search users "coffee travel" limit 10` | 0.9 ms | 0.9 ms |
+| `search users "ฐานข้อมูล ทะเล" limit 10` | 1.9 ms | 1.8 ms |
+| `update users 4242 {...}` / insert เอกสารเดียว | ~1 µs | ~1 µs |
+| query ผสม อ่านพร้อมกัน 16 thread | ~24,000 queries/s | ~23,500 queries/s |
 
 **ผ่าน network** (`devdb load`): server 8 workers, 256 connection พร้อมกัน, pipeline 16, ข้อมูล 200k เอกสาร
 
-| คำสั่ง | requests/s |
-| --- | ---: |
-| `get users 4242` | ~2,700,000 |
-| `find users where name = "user777"` | ~1,300,000 |
-| `insert events {...}` (memory only) | ~940,000 |
-| `insert events {...}` (WAL, sync ทุก 100ms) | ~160,000 |
-| `find users where city = "Phuket" and age > 40 limit 10` | ~30,000 (ได้ ~47,000 เมื่อใช้ 16 workers) |
+| คำสั่ง | Windows | Linux |
+| --- | ---: | ---: |
+| `get users 4242` | ~2,700,000 | ~4,500,000 |
+| `find users where name = "user777"` | ~1,300,000 | – |
+| `insert events {...}` (memory only) | ~940,000 | ~710,000 |
+| `insert events {...}` (WAL, sync ทุก 100ms) | ~160,000 | – |
+| `find users where city = "Phuket" and age > 40 limit 10` | ~30,000 (~47,000 เมื่อใช้ 16 workers) | ~28,000 |
 
 throughput ของ filter query คงที่ตั้งแต่ 16 ถึง 1,000 connection ตัวเลขทั้งหมดขึ้นกับเครื่องและข้อมูล
 ลองวัดบนเครื่องของคุณด้วย `devdb bench` และ `devdb load`
@@ -160,11 +170,11 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 ## การทดสอบ
 
 ```powershell
-.\build.ps1
-python tests\test_server.py
+.\build.ps1                 # Linux: ./build.sh
+python tests\run_all.py     # รันทุกชุด
 ```
 
-ทุกชุดทดสอบผ่าน network จริงกับ `bin\devdb.exe` (รวม 142 เคส):
+ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 142 เคส) และผ่านครบทั้งบน Windows และ Linux:
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
@@ -191,13 +201,14 @@ python tests\test_server.py
 | `src/conn.dev` `mcp.dev` `bench.dev` | สถานะ connection, MCP server, benchmark |
 | `src/help.dev` `ui.dev` | สร้างจาก `docs/help.txt` และ `web/ui.html` ด้วย `tools/embed.py` |
 | `clients/` | client library สำหรับ Python และ Node.js |
-| `src/sys.dev` | ชั้น OS ของ Windows (memory, lock, file, socket) |
+| `src/platform/windows/sys.dev` | ชั้น OS ของ Windows (Winsock + WSAPoll, SRW lock, CRT file I/O) |
+| `src/platform/linux/sys.dev` | ชั้น OS ของ Linux (POSIX socket + poll, pthread rwlock, file I/O) |
 
 รายละเอียดการออกแบบอยู่ใน [docs/DESIGN.md](docs/DESIGN.md)
 
 ## ข้อจำกัด
 
-- ทำงานบน Windows เท่านั้น (ชั้น OS อยู่ใน `src/sys.dev` ไฟล์เดียว การพอร์ตไป Linux คือเขียนไฟล์นี้ใหม่ด้วย POSIX)
+- Linux ต้องใช้ glibc (ใช้ layout ของ `pthread_rwlock_t` ของ glibc) ยังไม่รองรับ musl (Alpine) และ macOS
 - ข้อมูลทั้งหมดต้องอยู่ในหน่วยความจำ (WAL ใช้กู้ข้อมูลตอนเริ่มระบบ)
 - ยังไม่มี TLS: ถ้าเปิดให้เครื่องอื่นเข้า (`--host 0.0.0.0`) ให้ใช้ `--token` และวาง reverse proxy ที่ทำ TLS (เช่น Caddy, nginx) ไว้ข้างหน้า
 - transaction ไม่มี isolation ระดับ snapshot: การอ่านภายใน transaction เห็นข้อมูลที่ commit แล้ว ไม่เห็นคำสั่งในคิวของตัวเอง

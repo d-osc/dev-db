@@ -69,7 +69,21 @@ loop ที่ scan ตัวเลข (`scan_num`) เขียนแบบไ�
 ### การ build
 
 DevLang คอมไพล์แต่ละโมดูลเป็น C แยกไฟล์ ถ้าไม่มี LTO การเรียกฟังก์ชันข้ามโมดูลใน hot loop
-(เช่น `vec.get64`) จะไม่ถูก inline `build.ps1` จึงเปิด `-flto=thin` ซึ่งทำให้บาง query เร็วขึ้น 2 เท่า
+(เช่น `vec.get64`) จะไม่ถูก inline `build.ps1` และ `build.sh` จึงเปิด `-flto=thin` ซึ่งทำให้บาง query เร็วขึ้น 2 เท่า
+(บน Linux ถ้าไม่มี clang จะใช้ `-flto` ของ gcc) ทั้งสองยังปิด strict aliasing (`-fno-strict-aliasing`)
+เพราะคอลัมน์เก็บ f64 ในหน่วยความจำเดียวกับ i64 — ถ้าเปิดไว้ clang -O3 บน Linux คำนวณการเทียบค่า float ผิด
+
+### หลาย platform
+
+ส่วนที่ขึ้นกับ OS อยู่ใน `src/platform/<os>/sys.dev` ไฟล์เดียว โมดูลอื่น import ผ่าน namespace `use "os/sys"`
+และ build script เลือกไฟล์ด้วย `--module-dir os=src/platform/windows` หรือ `os=src/platform/linux`
+ทั้งสองไฟล์มี API ชุดเดียวกัน รวมถึงการจัดการ pollfd (`pfd_size` / `pfd_set` / `pfd_readable`)
+เพราะ layout ต่างกัน (Windows 16 ไบต์, Linux 8 ไบต์)
+
+ข้อจำกัดของ DevLang ที่ต้องอ้อม: extern ต้องตรงกับ declaration ใน header ที่ C ที่สร้างขึ้น include
+บน Windows จึงใช้ `Rtl*SRWLock` ของ ntdll และ `-DWIN32_LEAN_AND_MEAN` ส่วนบน Linux ใช้
+`-D_POSIX_C_SOURCE=199506L` เพื่อให้ `pthread.h` ไม่ประกาศ `pthread_rwlock_*` แล้วประกาศเองด้วย `*void`
+และตั้ง lock เป็นแบบ prefer writer เพื่อไม่ให้การเขียนแบบ realtime ถูกการอ่านต่อเนื่องแซง
 
 ## 2. Realtime
 
@@ -154,7 +168,8 @@ transaction ทั้งก้อนพร้อมกัน เมื่อก�
 
 | หัวข้อ | เหตุผล / แนวทาง |
 | --- | --- |
-| Linux / macOS | เขียน `sys.dev` ใหม่ด้วย POSIX (epoll, pthread_rwlock, fsync) โมดูลอื่นไม่ต้องแก้ |
+| macOS / musl | เพิ่ม `src/platform/<os>/sys.dev` (kqueue หรือ poll, layout ของ rwlock ต่างจาก glibc) |
+| epoll | Linux ใช้ `poll` ตอนนี้ ซึ่งเป็น O(จำนวน connection) ต่อรอบ เปลี่ยนเป็น epoll เมื่อมีหลักหมื่น connection |
 | ข้อมูลเกิน RAM | ต้องเพิ่ม storage แบบ page บนดิสก์และ buffer pool เป็นงานใหญ่ที่เปลี่ยนสถาปัตยกรรม |
 | TLS | ใช้ SChannel ของ Windows หรือวาง reverse proxy ไว้ข้างหน้า (แนะนำตอนนี้) |
 | IOCP | WSAPoll เป็น O(จำนวน connection) ต่อรอบ เมื่อมีหลักหมื่น connection ต่อ worker ควรเปลี่ยนเป็น IOCP |
