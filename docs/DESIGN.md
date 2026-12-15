@@ -127,14 +127,37 @@ DevLang คอมไพล์แต่ละโมดูลเป็น C แย
 - **pipelining**: client ส่งหลายคำสั่งติดกันได้โดยไม่ต้องรอคำตอบ worker รันทีละคำสั่งแล้วส่งคำตอบรวดเดียว
 - **ป้องกันทรัพยากร**: คำสั่งยาวได้ไม่เกิน 64 MB, HTTP header ไม่เกิน 64 KB และ client ที่รับ event ช้าเกินไปจะถูกตัด
 
+## ความสามารถด้านข้อมูล
+
+- **nested field**: เมื่อค่าเป็น object จะเก็บ JSON เดิมไว้ และแตกค่าข้างในเป็นคอลัมน์ซ่อนชื่อ `address.city`
+  (ลึกสุด 8 ชั้น) จึงใช้ dictionary, posting list, scan และ full-text ได้เหมือนฟิลด์ปกติ ส่วน render ข้ามคอลัมน์ซ่อน
+  ทำให้เอกสารที่คืนยังเป็น object เดิม ถ้าเขียนฟิลด์แม่ใหม่จะล้างคอลัมน์ลูกของแถวนั้นก่อน
+- **array**: `tags = "x"` ทดสอบค่า array ที่ไม่ซ้ำใน dictionary ครั้งเดียว แล้ว scan ด้วย bitmap ของ dictionary id
+- **transaction**: `begin` ทำให้คำสั่งเขียนถูกตรวจ (`cmd.mode = 1`) แล้วเข้าคิวของ connection ส่วน `commit` ถือ
+  write lock ของทุก collection ที่เกี่ยวข้องตามลำดับใน catalog แล้วรันคำสั่งเดิมด้วย `cmd.mode = 2`
+  (lock และ collection ถูกเตรียมไว้แล้ว) และเขียน WAL เป็นก้อน `begin … commit` ครั้งเดียว ตอน replay
+  ก้อนที่ไม่มี `commit` (เครื่องล่มกลางการเขียน) จะถูกตัดทิ้ง
+- **join**: `find ... join users on user_id` ถือ read lock ของทั้งสอง collection ตามลำดับใน catalog แล้วหา
+  เอกสารปลายทางผ่าน id (O(1)), posting list (string) หรือ scan คอลัมน์ (ตัวเลข)
+
+ลำดับ lock ทั้งระบบคือ catalog → collection (เรียงตามลำดับใน catalog) → WAL ทั้ง compact, backup,
+transaction, join และ replication ใช้ลำดับเดียวกัน จึงไม่เกิด deadlock
+
+## Replication
+
+leader ส่ง snapshot ที่สอดคล้องกัน (ถือ read lock ของทุก collection) แล้วลงทะเบียน follower ภายใต้ WAL lock
+หลังจากนั้นทุก entry ที่เขียน WAL จะถูกส่งให้ follower ในลำดับเดียวกันและภายใต้ lock เดียวกัน follower ใช้
+entry ผ่าน `exec.run` และใช้ก้อน transaction ผ่าน `cmd_commit` เหมือน leader ผู้อ่านบน follower จึงเห็น
+transaction ทั้งก้อนพร้อมกัน เมื่อการเชื่อมต่อหลุด follower ยังให้บริการอ่านต่อ และรับ snapshot ใหม่เมื่อต่อได้
+
 ## ทางเลือกที่ยังไม่ได้ทำ (roadmap)
 
 | หัวข้อ | เหตุผล / แนวทาง |
 | --- | --- |
 | Linux / macOS | เขียน `sys.dev` ใหม่ด้วย POSIX (epoll, pthread_rwlock, fsync) โมดูลอื่นไม่ต้องแก้ |
+| ข้อมูลเกิน RAM | ต้องเพิ่ม storage แบบ page บนดิสก์และ buffer pool เป็นงานใหญ่ที่เปลี่ยนสถาปัตยกรรม |
+| TLS | ใช้ SChannel ของ Windows หรือวาง reverse proxy ไว้ข้างหน้า (แนะนำตอนนี้) |
 | IOCP | WSAPoll เป็น O(จำนวน connection) ต่อรอบ เมื่อมีหลักหมื่น connection ต่อ worker ควรเปลี่ยนเป็น IOCP |
 | sorted index | ตอนนี้ range query ใช้ scan (1M แถว ~0.8ms) ถ้าข้อมูลใหญ่มาก B+tree หรือ skiplist จะช่วย |
-| nested field | flatten เป็น `address.city` ตอน insert ทำให้ filter และ index ได้ |
-| group commit | รวบหลายคำสั่งต่อหนึ่งครั้งที่เขียน WAL เพื่อเพิ่ม throughput ของการเขียนแบบ durable |
-| auth / TLS | ใส่ token ต่อ connection และ TLS ก่อนเปิดให้เครื่องอื่นเข้าถึง |
-| replication | ส่ง WAL ต่อไปยัง replica เพราะเป็น logical log อยู่แล้ว |
+| group commit | รวบหลาย entry ต่อหนึ่งครั้งที่เขียน WAL เพื่อเพิ่ม throughput ของการเขียนแบบ durable |
+| replication แบบต่อจากจุดเดิม | ให้ follower จำตำแหน่งใน log แทนการรับ snapshot ใหม่ทุกครั้ง |

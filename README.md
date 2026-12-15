@@ -43,6 +43,42 @@ curl.exe -d "find users where age > 30 fields name,age" http://127.0.0.1:7070/qu
 
 `GET /` แสดงคู่มือภาษา query ทั้งหมด ส่วน `GET /watch?q=users%20where%20age%20%3E%2030` เปิดสตรีม Server-Sent Events
 
+**Web dashboard** อยู่ที่ http://127.0.0.1:7070/ui มีรายชื่อ collection, ช่องรัน query (ดูผลเป็นตารางหรือ JSON)
+และแผง Live ที่แสดง event ของ `watch` แบบ realtime
+
+### Client library
+
+- Python: [clients/python/devdb.py](clients/python/devdb.py) (ใช้แค่ standard library)
+- Node.js: [clients/js/devdb.mjs](clients/js/devdb.mjs) (ไม่มี dependency)
+
+```python
+from devdb import DevDB
+db = DevDB("127.0.0.1", 7070)
+db.insert("users", {"name": "Ann", "age": 31, "address": {"city": "BKK"}})
+db.find("users", where='address.city = "BKK"', order_by="age desc", limit=10)
+db.transaction(['update accounts 1 {"balance":70}', 'update accounts 2 {"balance":80}'])
+for event in db.watch("users", where="age > 30"):
+    print(event)
+```
+
+### ความปลอดภัย
+
+```powershell
+.\bin\devdb.exe serve --token "full-secret" --read-token "read-secret"
+```
+
+- client ทาง TCP ส่ง `auth <token>` ก่อน ส่วน HTTP ใช้ header `Authorization: Bearer <token>` หรือ `?token=`
+- read token อ่านและ `watch` ได้อย่างเดียว เหมาะจะให้ AI agent ใช้
+- `shell`, `mcp` และ `load` รับ `--token`
+
+### Backup และ replication
+
+```text
+backup nightly.wal                                         # snapshot ลง data\backups\nightly.wal ขณะ server ทำงาน
+devdb restore data\backups\nightly.wal --data data2         # ตอน server หยุด
+devdb serve --port 7071 --replica-of 127.0.0.1:7070        # replica อ่านอย่างเดียว ตามข้อมูล leader แบบ realtime
+```
+
 ### ใช้กับ AI agent (MCP)
 
 เปิด server ไว้ก่อน แล้วลงทะเบียน MCP server กับ Claude Code:
@@ -71,11 +107,14 @@ count <coll> [where <cond>] [by <field>]     stats <coll> <field> [where <cond>]
 search <coll> "text" [where <cond>] [limit n]
 delete <coll> <id>|[ids]|where <cond>        drop <coll>
 watch <coll> [where <cond>]                  unwatch <id>
-collections | describe <coll> | compact | ping | help
+find <coll> ... join <other> on <field> [= <other_field>] [as <name>]
+begin | commit | rollback                    auth <token>
+collections | describe <coll> | backup [name] | compact | ping | help
 ```
 
 เงื่อนไขใช้ได้: `= != > >= < <=`, `in [..]`, `not in [..]`, `contains "x"`, `prefix "x"`, `exists`,
 `missing`, `is null`, `and` / `or` / `not` / วงเล็บ ส่วน `id` ใช้เป็นฟิลด์ได้ด้วย
+ฟิลด์ใน object ซ้อนใช้จุด (`address.city = "BKK"`) และ `tags = "sale"` ตรงกับ array ที่มีค่านั้นด้วย
 
 ทุกคำตอบเป็น JSON บรรทัดเดียว:
 
@@ -123,12 +162,19 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 ```powershell
 .\build.ps1
 python tests\test_server.py
-python tests\test_mcp.py
 ```
 
-`test_server.py` (52 เคส) ทดสอบผ่าน network จริง ครอบคลุมทุกคำสั่ง, TCP/HTTP/SSE, realtime watch,
-20 writer กับ 20 reader พร้อมกัน, 500 connection ค้างเปิด, การ restart จาก WAL และ compact
-`test_mcp.py` ทดสอบ MCP protocol แบบเดียวกับที่ agent ใช้
+ทุกชุดทดสอบผ่าน network จริงกับ `bin\devdb.exe` (รวม 142 เคส):
+
+| ไฟล์ | เคส | ครอบคลุม |
+| --- | ---: | --- |
+| `test_server.py` | 52 | ทุกคำสั่ง, TCP/HTTP/SSE, watch, 20 writer + 20 reader พร้อมกัน, 500 connection, restart จาก WAL, compact |
+| `test_recovery.py` | 7 | kill server ระหว่างเขียนหนัก (insert ที่ตอบ ok ต้องไม่หาย), WAL ที่บรรทัดสุดท้ายเขียนค้าง |
+| `test_auth.py` | 15 | token เต็มสิทธิ์ / อ่านอย่างเดียว ทาง TCP, HTTP, shell และ MCP |
+| `test_features.py` | 28 | nested field, array, transaction (รวม 8 client พร้อมกันและ replay จาก WAL), join |
+| `test_ecosystem.py` | 18 | dashboard, client Python/JS, backup และ restore |
+| `test_replication.py` | 12 | snapshot, stream แบบ realtime, transaction, watch บน replica, leader restart |
+| `test_mcp.py` | 10 | MCP protocol แบบเดียวกับที่ agent ใช้ |
 
 ## โครงสร้างโค้ด
 
@@ -141,17 +187,21 @@ python tests\test_mcp.py
 | `src/query.dev` | parser ของ DQL |
 | `src/store.dev` | storage แบบ columnar, dictionary, posting list, text index |
 | `src/json.dev` `text.dev` `strmap.dev` `vec.dev` `buf.dev` | JSON, tokenizer, hash dictionary, vector/bitmap, byte buffer |
-| `src/conn.dev` `mcp.dev` `bench.dev` `help.dev` | สถานะ connection, MCP server, benchmark, ข้อความ help |
+| `src/repl.dev` | replication ฝั่ง follower |
+| `src/conn.dev` `mcp.dev` `bench.dev` | สถานะ connection, MCP server, benchmark |
+| `src/help.dev` `ui.dev` | สร้างจาก `docs/help.txt` และ `web/ui.html` ด้วย `tools/embed.py` |
+| `clients/` | client library สำหรับ Python และ Node.js |
 | `src/sys.dev` | ชั้น OS ของ Windows (memory, lock, file, socket) |
 
 รายละเอียดการออกแบบอยู่ใน [docs/DESIGN.md](docs/DESIGN.md)
 
-## ข้อจำกัดของ v0.1
+## ข้อจำกัด
 
 - ทำงานบน Windows เท่านั้น (ชั้น OS อยู่ใน `src/sys.dev` ไฟล์เดียว การพอร์ตไป Linux คือเขียนไฟล์นี้ใหม่ด้วย POSIX)
 - ข้อมูลทั้งหมดต้องอยู่ในหน่วยความจำ (WAL ใช้กู้ข้อมูลตอนเริ่มระบบ)
-- ยังไม่มี authentication และ TLS: ค่าเริ่มต้นจึงฟังแค่ `127.0.0.1` ถ้าจะเปิดให้เครื่องอื่นเข้า (`--host 0.0.0.0`) ควรมี proxy หรือ firewall คั่น
-- ไม่มี transaction ข้ามหลายคำสั่ง (แต่ละคำสั่ง atomic ภายใน collection เดียว รวม bulk insert และ `update ... where`)
-- object/array ที่ซ้อนกันเก็บเป็น JSON และใช้ `contains` ได้ แต่ยัง filter ด้วยฟิลด์ย่อย (`address.city`) ไม่ได้
+- ยังไม่มี TLS: ถ้าเปิดให้เครื่องอื่นเข้า (`--host 0.0.0.0`) ให้ใช้ `--token` และวาง reverse proxy ที่ทำ TLS (เช่น Caddy, nginx) ไว้ข้างหน้า
+- transaction ไม่มี isolation ระดับ snapshot: การอ่านภายใน transaction เห็นข้อมูลที่ commit แล้ว ไม่เห็นคำสั่งในคิวของตัวเอง
+- join ได้ครั้งละหนึ่ง collection ต่อ query และใช้กับ `find` เท่านั้น
+- replica อยู่ในหน่วยความจำ และรับ snapshot ใหม่ทั้งหมดทุกครั้งที่ต่อ leader (watcher บน replica จะได้ event `drop` ตอน resync)
 - `search` ภาษาที่ไม่เว้นวรรค (ไทย จีน ญี่ปุ่น) อาจคืน `total` เป็นค่าประมาณ (`"total_is_estimate":true`) ส่วนเอกสารที่คืนมาตรวจแล้วว่าตรงจริง
-- WAL เขียนครั้งละหนึ่งคำสั่ง ยังไม่ได้รวบหลายคำสั่งเป็น group commit
+- WAL เขียนครั้งละหนึ่ง entry ยังไม่ได้รวบหลาย entry เป็น group commit
