@@ -117,6 +117,7 @@ fn usage() {
         sys.out("  devdb bench  [--rows 1000000] [--threads 8]      in-process engine benchmark\n")
         sys.out("  devdb load   [--port 7070] [--clients 64] [--seconds 5] [--query \"find ...\"]\n")
         sys.out("  devdb mcp    [--port 7070] [--host 127.0.0.1]     MCP stdio server for AI agents\n")
+        sys.out("  devdb restore <backup-file> [--data ./data] [--force]   (server stopped)\n")
         sys.out("  devdb version\n\n")
         sys.out("Once running, send 'help' (TCP) or open http://127.0.0.1:7070/ for the query language.\n")
     }
@@ -203,6 +204,51 @@ fn cmd_serve(o *Opts) i32 {
     }
 }
 
+// devdb restore <backup-file> [--data dir] [--force] — ใช้ตอน server หยุดอยู่
+fn cmd_restore(o *Opts) i32 {
+    unsafe {
+        if (*o).argc < 3 or arg_ptr(o, 2)[0] == (45 as u8) {
+            sys.err("usage: devdb restore <backup-file> [--data ./data] [--force]  (stop the server first)\n")
+            return 2 as i32
+        }
+        let src = sys.cstr(arg_ptr(o, 2), arg_len(o, 2))
+        let di = opt(o, "--data")
+        let dp = sys.sptr("data")
+        let dn = 4
+        if di >= 0 {
+            dp = arg_ptr(o, di)
+            dn = arg_len(o, di)
+        }
+        let b = buf.make(128)
+        buf.bytes(b, dp, dn)
+        let dz = sys.cstr(buf.ptr(b), buf.len(b))
+        sys.mkdir(dz)
+        buf.text(b, "/devdb.wal")
+        let dst = sys.cstr(buf.ptr(b), buf.len(b))
+        let probe = sys.fopen_read(dst)
+        if probe >= (0 as i32) {
+            sys.fclose(probe)
+            if not flag(o, "--force") {
+                sys.err("devdb: the data directory already has devdb.wal — add --force to replace it\n")
+                return 1 as i32
+            }
+        }
+        let n = sys.copy_file(src, dst)
+        if n < 0 {
+            sys.err("devdb: cannot read the backup file or write the data directory\n")
+            return 1 as i32
+        }
+        let msg = buf.make(128)
+        buf.text(msg, "restored ")
+        buf.num(msg, n)
+        buf.text(msg, " bytes into ")
+        buf.bytes(msg, buf.ptr(b), buf.len(b))
+        buf.byte(msg, 10)
+        sys.stdout_write(buf.ptr(msg), buf.len(msg))
+        return 0 as i32
+    }
+}
+
 fn shell_reader(s u64) i64 {
     unsafe {
         let b = sys.alloc(65536)
@@ -263,6 +309,7 @@ fn main() i32 {
         *o = Opts(argv, argc)
         if argc < 2 or arg_eq(o, 1, "serve") or arg_eq(o, 1, "--port") or arg_eq(o, 1, "--data") { return cmd_serve(o) }
         if arg_eq(o, 1, "shell") or arg_eq(o, 1, "cli") { return cmd_shell(o) }
+        if arg_eq(o, 1, "restore") { return cmd_restore(o) }
         if arg_eq(o, 1, "mcp") { return mcp.serve(opt_ip(o), opt_int(o, "--port", 7070), tok_ptr(o), tok_len(o)) as i32 }
         if arg_eq(o, 1, "bench") { return bench.engine(opt_int(o, "--rows", 1000000), opt_int(o, "--threads", 8)) as i32 }
         if arg_eq(o, 1, "load") {

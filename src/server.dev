@@ -12,6 +12,7 @@ use vec
 use conn
 use exec
 use help
+use ui
 
 struct Worker { id i64; wake u64; port i64; lock *u8; inbox *vec.V64; conns *vec.V64; fds *u8; fdcap i64; db *exec.DB; resp *buf.Buf; sender u64 }
 
@@ -372,6 +373,10 @@ fn http_request(w *Worker, c *conn.Conn, p *u8, hlen i64, body *u8, blen i64) {
         } else if pathlen == 7 and starts(path, pathlen, "/health") {
             buf.text(body_out, "{\"ok\":true,\"status\":\"up\"}")
             respond(c, "200 OK", "application/json", body_out, keep)
+        } else if (pathlen == 3 and starts(path, pathlen, "/ui")) or (pathlen == 4 and starts(path, pathlen, "/ui/")) {
+            let h = ui.html()
+            buf.bytes(body_out, sys.sptr(h), sys.slen(h))
+            respond(c, "200 OK", "text/html; charset=utf-8", body_out, keep)
         } else if pathlen == 6 and starts(path, pathlen, "/watch") {
             let q = buf.make(256)
             if not query_param(path, pn, q) and blen > 0 { buf.bytes(q, body, blen) }
@@ -420,7 +425,7 @@ fn http_request(w *Worker, c *conn.Conn, p *u8, hlen i64, body *u8, blen i64) {
     }
 }
 
-fn help_header() str { return "DevDB HTTP API — POST /query with DQL commands in the body (one per line).\nExample: curl -d 'find users where age > 30 limit 5' http://127.0.0.1:7070/query\n\n" }
+fn help_header() str { return "DevDB HTTP API — POST /query with DQL commands in the body (one per line). Web dashboard: /ui\nExample: curl -d 'find users where age > 30 limit 5' http://127.0.0.1:7070/query\n\n" }
 
 fn help_text() str { return help.text() }
 

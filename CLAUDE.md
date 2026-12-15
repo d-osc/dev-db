@@ -11,7 +11,7 @@ python tests\test_mcp.py         # MCP stdio protocol
 .\bin\devdb.exe bench --rows 1000000
 ```
 
-After editing `docs/help.txt`, regenerate `src/help.dev` with `python tools/genhelp.py .`.
+After editing `docs/help.txt` or `web/ui.html`, regenerate `src/help.dev` / `src/ui.dev` with `python tools/embed.py`.
 
 ## DevLang gotchas learned while building this
 

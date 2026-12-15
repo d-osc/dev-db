@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DevDB</title>
+<style>
+  :root { --bg:#f7f7f5; --panel:#fff; --line:#e3e2de; --text:#1f1f1d; --muted:#6b6a66; --accent:#2f5bd3; --bad:#b42318; --good:#137333; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#151514; --panel:#1d1d1b; --line:#33322f; --text:#ecebe7; --muted:#9a9893; --accent:#7d9bff; --bad:#ff8a80; --good:#7bd88f; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; gap:12px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); }
+  header h1 { font-size:16px; margin:0 8px 0 0; }
+  header .grow { flex:1; }
+  input, textarea, button, select { font:inherit; color:inherit; }
+  input, textarea { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:6px 12px; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
+  main { display:grid; grid-template-columns:220px 1fr 340px; height:calc(100vh - 53px); }
+  aside, section { overflow:auto; padding:12px; }
+  aside { border-right:1px solid var(--line); }
+  #live { border-left:1px solid var(--line); }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:4px 0 8px; }
+  .coll { display:flex; justify-content:space-between; padding:6px 8px; border-radius:6px; cursor:pointer; }
+  .coll:hover { background:var(--bg); }
+  .coll span:last-child { color:var(--muted); font-variant-numeric:tabular-nums; }
+  textarea { width:100%; min-height:84px; font-family:ui-monospace, Consolas, monospace; resize:vertical; }
+  .row { display:flex; gap:8px; align-items:center; margin:8px 0; }
+  .meta { color:var(--muted); }
+  .err { color:var(--bad); white-space:pre-wrap; }
+  table { border-collapse:collapse; width:100%; background:var(--panel); border:1px solid var(--line); }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); vertical-align:top; max-width:320px; overflow:hidden; text-overflow:ellipsis; }
+  th { font-weight:600; color:var(--muted); position:sticky; top:0; background:var(--panel); }
+  td.num { text-align:right; font-variant-numeric:tabular-nums; }
+  pre { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:10px; overflow:auto; font-size:12px; }
+  .ev { border-bottom:1px solid var(--line); padding:6px 0; font-size:12px; }
+  .ev b { color:var(--accent); }
+  .ev.delete b, .ev.leave b { color:var(--bad); }
+  .ev.insert b, .ev.enter b { color:var(--good); }
+  .ev code { font-family:ui-monospace, Consolas, monospace; word-break:break-all; }
+</style>
+</head>
+<body>
+<header>
+  <h1>DevDB</h1>
+  <span class="meta" id="status">connecting…</span>
+  <span class="grow"></span>
+  <input id="token" type="password" placeholder="token (optional)" size="18">
+  <a href="/" class="meta">query language</a>
+</header>
+<main>
+  <aside>
+    <h2>Collections</h2>
+    <div id="colls"></div>
+  </aside>
+  <section>
+    <textarea id="q" spellcheck="false">collections</textarea>
+    <div class="row">
+      <button id="run">Run (Ctrl+Enter)</button>
+      <button class="ghost" id="raw">Show JSON</button>
+      <span class="meta" id="took"></span>
+    </div>
+    <div id="out"></div>
+  </section>
+  <aside id="live">
+    <h2>Live</h2>
+    <div class="row"><input id="wq" style="flex:1" placeholder='users where age > 30'><button id="watch">Watch</button></div>
+    <div id="events" class="meta">Events from a watch appear here as data changes.</div>
+  </aside>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let last = null, showRaw = false, es = null;
+$("token").value = localStorage.getItem("devdb-token") || "";
+$("token").onchange = () => { localStorage.setItem("devdb-token", $("token").value); refresh(); };
+
+async function query(text) {
+  const headers = {};
+  if ($("token").value) headers.Authorization = "Bearer " + $("token").value;
+  const r = await fetch("/query", { method: "POST", body: text, headers });
+  return r.json();
+}
+
+function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
+
+function cell(v) {
+  const td = el("td");
+  if (v === null || v === undefined) { td.textContent = ""; }
+  else if (typeof v === "object") { td.textContent = JSON.stringify(v); }
+  else { td.textContent = String(v); if (typeof v === "number") td.className = "num"; }
+  td.title = td.textContent;
+  return td;
+}
+
+function table(rows) {
+  const cols = [];
+  for (const d of rows) for (const k of Object.keys(d)) if (!cols.includes(k)) cols.push(k);
+  const t = el("table"), head = el("tr");
+  for (const c of cols) head.appendChild(el("th", c));
+  t.appendChild(head);
+  for (const d of rows) { const tr = el("tr"); for (const c of cols) tr.appendChild(cell(d[c])); t.appendChild(tr); }
+  return t;
+}
+
+function render() {
+  const out = $("out"); out.replaceChildren();
+  if (!last) return;
+  const results = Array.isArray(last) ? last : [last];
+  for (const r of results) {
+    if (showRaw) { out.appendChild(el("pre", JSON.stringify(r, null, 2))); continue; }
+    if (!r.ok) { out.appendChild(el("p", r.error + (r.detail ? ": " + r.detail : "") + (r.hint ? "\nhint: " + r.hint : ""), "err")); continue; }
+    const info = [];
+    if ("total" in r) info.push(`${r.total} matching, showing ${r.count}${r.more ? " (more available)" : ""}`);
+    else if ("count" in r) info.push(`count: ${r.count}`);
+    if (r.warning) info.push("⚠ " + r.warning);
+    if (info.length) out.appendChild(el("p", info.join(" · "), "meta"));
+    const rows = r.docs || r.groups || r.collections || r.fields || r.results;
+    if (Array.isArray(rows) && rows.length && typeof rows[0] === "object") out.appendChild(table(rows));
+    else if (!("total" in r)) out.appendChild(el("pre", JSON.stringify(r, null, 2)));
+  }
+}
+
+async function run(text) {
+  try {
+    const t0 = performance.now();
+    last = await query(text ?? $("q").value);
+    const one = Array.isArray(last) ? last[0] : last;
+    $("took").textContent = `${(performance.now() - t0).toFixed(1)} ms round trip` + (one && one.took_us != null ? ` · server ${one.took_us} µs` : "");
+  } catch (e) { last = { ok: false, error: String(e) }; }
+  render();
+}
+
+async function refresh() {
+  try {
+    const r = await query("collections");
+    $("status").textContent = r.ok ? "connected" : r.error;
+    const box = $("colls"); box.replaceChildren();
+    for (const c of r.collections || []) {
+      const d = el("div", null, "coll");
+      d.append(el("span", c.name), el("span", c.count.toLocaleString()));
+      d.onclick = () => { $("q").value = `find \`${c.name}\` limit 50`; run(); };
+      box.appendChild(d);
+    }
+    if (!(r.collections || []).length) box.appendChild(el("p", "No collections yet.", "meta"));
+  } catch (e) { $("status").textContent = "offline"; }
+}
+
+$("run").onclick = () => run();
+$("q").onkeydown = e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); } };
+$("raw").onclick = () => { showRaw = !showRaw; $("raw").textContent = showRaw ? "Show table" : "Show JSON"; render(); };
+
+$("watch").onclick = () => {
+  if (es) { es.close(); es = null; $("watch").textContent = "Watch"; return; }
+  const q = $("wq").value.trim(); if (!q) return;
+  let url = "/watch?q=" + encodeURIComponent(q);
+  if ($("token").value) url += "&token=" + encodeURIComponent($("token").value);
+  const box = $("events"); box.replaceChildren(); box.className = "";
+  es = new EventSource(url);
+  $("watch").textContent = "Stop";
+  es.onmessage = m => {
+    const ev = JSON.parse(m.data);
+    const d = el("div", null, "ev " + (ev.event || ""));
+    if (ev.event) {
+      d.append(el("b", ev.event), document.createTextNode(` ${ev.collection} #${ev.id} `));
+      if (ev.doc) d.append(el("code", JSON.stringify(ev.doc)));
+    } else {
+      d.append(el("code", JSON.stringify(ev)));
+    }
+    box.prepend(d);
+    while (box.children.length > 200) box.lastChild.remove();
+    refresh();
+  };
+  es.onerror = () => { $("status").textContent = "watch disconnected"; };
+};
+
+refresh(); run();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

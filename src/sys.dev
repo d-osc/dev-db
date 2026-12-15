@@ -33,6 +33,7 @@ extern fn sys_unlink(path str) i32
 extern fn sys_rename(a str, b str) i32
 extern fn sys_mkdir(path *u8) i32
 extern fn sys_chsize(fd i32, size i64) i32
+extern fn sys_time(t *i64) i64
 
 extern fn WSAStartup(ver u16, data *void) i32
 extern fn WSAGetLastError() i32
@@ -222,6 +223,34 @@ fn truncate(path *u8, size i64) bool {
         let ok = sys_chsize(fd, size) == (0 as i32)
         sys_close(fd)
         return ok
+    }
+}
+
+fn unix_time() i64 { unsafe { return sys_time(null as *i64) } }
+
+// คัดลอกไฟล์ทั้งไฟล์ คืนจำนวนไบต์ หรือ -1
+fn copy_file(src *u8, dst *u8) i64 {
+    unsafe {
+        let a = fopen_read(src)
+        if a < (0 as i32) { return -1 }
+        let b = fopen_write(dst)
+        if b < (0 as i32) {
+            fclose(a)
+            return -1
+        }
+        let chunk = alloc(1 << 20)
+        let total = 0
+        while true {
+            let r = fread(a, chunk, 1 << 20)
+            if r <= 0 { break }
+            fwrite_all(b, chunk, r)
+            total += r
+        }
+        fsync(b)
+        fclose(a)
+        fclose(b)
+        release(chunk)
+        return total
     }
 }
 

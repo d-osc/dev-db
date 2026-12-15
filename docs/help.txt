@@ -49,6 +49,7 @@ REALTIME (persistent connection: TCP line protocol or HTTP GET /watch?q=...)
 
 SCHEMA / ADMIN
   collections                       describe users          ping          compact          help
+  backup [name.wal]                 consistent snapshot into <data>/backups/ (restore: devdb restore <file>)
 
 AUTH (only when the server runs with --token / --read-token)
   auth <token>                      full token: everything; read token: reads and watch only

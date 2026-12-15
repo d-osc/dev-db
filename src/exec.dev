@@ -1502,6 +1502,119 @@ fn render_body(c *store.Coll, row i64, out *buf.Buf) {
     }
 }
 
+// เขียนสถานะปัจจุบันของทุก collection เป็นคำสั่ง _put (ผู้เรียกต้องถือ lock ของทุก collection แล้ว)
+fn write_snapshot(db *DB, fd i32, nc i64) i64 {
+    unsafe {
+        let written = 0
+        let b = buf.make(1 << 20)
+        for i in 0..nc {
+            let c = vec.get64((*db).colls, i) as *store.Coll
+            if (*c).dropped == 0 {
+                for row in 0..(*c).n {
+                    let alive = store.is_alive(c, row)
+                    if alive or row == (*c).n - 1 {
+                        buf.text(b, "_put ")
+                        buf.bytes(b, (*c).name, (*c).nlen)
+                        buf.byte(b, 32)
+                        buf.num(b, row + 1)
+                        buf.byte(b, 32)
+                        if alive { render_body(c, row, b) } else { buf.text(b, "{}") }
+                        buf.byte(b, 10)
+                        if not alive {
+                            buf.text(b, "delete ")
+                            buf.bytes(b, (*c).name, (*c).nlen)
+                            buf.byte(b, 32)
+                            buf.num(b, row + 1)
+                            buf.byte(b, 10)
+                        }
+                        written += 1
+                    }
+                    if buf.len(b) > (1 << 20) - 65536 {
+                        sys.fwrite_all(fd, buf.ptr(b), buf.len(b))
+                        buf.clear(b)
+                    }
+                }
+            }
+        }
+        sys.fwrite_all(fd, buf.ptr(b), buf.len(b))
+        buf.free(b)
+        return written
+    }
+}
+
+fn safe_file_name(p *u8, n i64) bool {
+    unsafe {
+        if n == 0 or n > 100 or p[0] == (46 as u8) { return false }
+        for i in 0..n {
+            let ch = p[i] as i64
+            let ok = (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57) or ch == 45 or ch == 95 or ch == 46
+            if not ok { return false }
+        }
+        return true
+    }
+}
+
+// backup [name]: snapshot ที่สอดคล้องกันทุก collection ลง <data>/backups/<name>
+// ใช้ read lock (ตามลำดับใน catalog) ระหว่างเขียน การอ่านยังทำงานต่อได้
+fn cmd_backup(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        if (*db).dir == null {
+            fail(out, "backup needs a data directory")
+            hint_begin(out)
+            buf.text(out, "this server runs with --memory; start it with --data <dir>")
+            hint_end(out)
+            return
+        }
+        let name = buf.make(64)
+        if (*cmd).setn > 0 {
+            if not safe_file_name((*cmd).setp, (*cmd).setn) {
+                buf.free(name)
+                fail(out, "invalid backup name")
+                hint_begin(out)
+                buf.text(out, "use letters, digits, '-', '_' and '.', e.g. backup nightly-01.wal")
+                hint_end(out)
+                return
+            }
+            buf.bytes(name, (*cmd).setp, (*cmd).setn)
+        } else {
+            buf.text(name, "backup-")
+            buf.num(name, sys.unix_time())
+            buf.text(name, ".wal")
+        }
+        let dirb = buf.make(128)
+        buf.bytes(dirb, (*db).dir, (*db).dirn)
+        buf.text(dirb, "/backups")
+        let dz = sys.cstr(buf.ptr(dirb), buf.len(dirb))
+        sys.mkdir(dz)
+        buf.byte(dirb, 47)
+        buf.bytes(dirb, buf.ptr(name), buf.len(name))
+        let target = sys.cstr(buf.ptr(dirb), buf.len(dirb))
+        let fd = sys.fopen_write(target)
+        if fd < (0 as i32) {
+            fail(out, "cannot create the backup file")
+        } else {
+            sys.rlock((*db).lock)
+            let nc = vec.len64((*db).colls)
+            for i in 0..nc { sys.rlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
+            let written = write_snapshot(db, fd, nc)
+            for i in 0..nc { sys.runlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
+            sys.runlock((*db).lock)
+            sys.fsync(fd)
+            let size = sys.fsize(fd)
+            sys.fclose(fd)
+            buf.text(out, "{\"ok\":true,\"backup\":")
+            buf.jstr(out, buf.ptr(dirb), buf.len(dirb))
+            buf.text(out, ",\"documents\":")
+            buf.num(out, written)
+            buf.text(out, ",\"restore\":\"stop the server, then: devdb restore <file> --data <dir>\"")
+        }
+        sys.release(dz)
+        sys.release(target)
+        buf.free(dirb)
+        buf.free(name)
+    }
+}
+
 // compact: สร้าง index ใหม่ และเขียน WAL ใหม่เป็น snapshot ของข้อมูลปัจจุบัน
 fn cmd_compact(db *DB, out *buf.Buf) {
     unsafe {
@@ -1517,40 +1630,9 @@ fn cmd_compact(db *DB, out *buf.Buf) {
             let main = path(db, "")
             let old = path(db, ".old")
             let fd = sys.fopen_write(tmp)
-            let b = buf.make(1 << 20)
-            for i in 0..nc {
-                let c = vec.get64((*db).colls, i) as *store.Coll
-                if (*c).dropped == 0 {
-                    for row in 0..(*c).n {
-                        let alive = store.is_alive(c, row)
-                        if alive or row == (*c).n - 1 {
-                            buf.text(b, "_put ")
-                            buf.bytes(b, (*c).name, (*c).nlen)
-                            buf.byte(b, 32)
-                            buf.num(b, row + 1)
-                            buf.byte(b, 32)
-                            if alive { render_body(c, row, b) } else { buf.text(b, "{}") }
-                            buf.byte(b, 10)
-                            if not alive {
-                                buf.text(b, "delete ")
-                                buf.bytes(b, (*c).name, (*c).nlen)
-                                buf.byte(b, 32)
-                                buf.num(b, row + 1)
-                                buf.byte(b, 10)
-                            }
-                            written += 1
-                        }
-                        if buf.len(b) > (1 << 20) - 65536 {
-                            sys.fwrite_all(fd, buf.ptr(b), buf.len(b))
-                            buf.clear(b)
-                        }
-                    }
-                }
-            }
-            sys.fwrite_all(fd, buf.ptr(b), buf.len(b))
+            written = write_snapshot(db, fd, nc)
             sys.fsync(fd)
             sys.fclose(fd)
-            buf.free(b)
             sys.fclose((*db).wal as i32)
             sys.rename(main, old)
             sys.rename(tmp, main)
@@ -1603,7 +1685,7 @@ fn is_write(k i64) bool {
 
 fn tx_forbidden(k i64) bool {
     unsafe {
-        return k == query.DROP() or k == query.COMPACT() or k == query.WATCH() or k == query.PUT() or k == query.BEGIN()
+        return k == query.DROP() or k == query.COMPACT() or k == query.WATCH() or k == query.PUT() or k == query.BEGIN() or k == query.BACKUP()
     }
 }
 
@@ -1784,6 +1866,7 @@ fn required(k i64) i64 {
     if k == query.INSERT() or k == query.UPSERT() or k == query.UPDATE() or k == query.DELETE() { return 2 }
     if k == query.PUT() or k == query.DROP() or k == query.COMPACT() { return 2 }
     if k == query.BEGIN() or k == query.COMMIT() or k == query.ROLLBACK() { return 2 }
+    if k == query.BACKUP() { return 2 }
     return 1
 }
 
@@ -1878,6 +1961,7 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             if k == query.COLLECTIONS() { cmd_collections(db, out) }
             if k == query.DESCRIBE() { cmd_describe(db, cmd, out) }
             if k == query.COMPACT() { cmd_compact(db, out) }
+            if k == query.BACKUP() { cmd_backup(db, cmd, out) }
             if k == query.PING() { buf.text(out, "{\"ok\":true,\"pong\":true") }
             if k == query.HELP() {
                 buf.text(out, "{\"ok\":true,\"help\":")
