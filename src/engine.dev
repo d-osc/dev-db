@@ -74,6 +74,42 @@ fn accept(op i64, r i64) bool {
     }
 }
 
+// array p[0..n] (JSON) มีสมาชิกที่เท่ากับ literal ของ node หรือไม่ — ทำให้ tags = "x" ใช้กับ array ได้
+fn array_has(p *query.Plan, nd i64, a *u8, an i64) bool {
+    unsafe {
+        if an < 2 or a[0] != (91 as u8) { return false }
+        let kind = query.nget(p, nd, query.S_KIND())
+        let l = json.lex(a, an)
+        let v = json.val()
+        let sb = buf.make(32)
+        let found = false
+        (*l).i = 1
+        json.ws(l)
+        if json.peek(l) != 93 {
+            while not found {
+                if not json.value(l, v, sb) { break }
+                let vk = (*v).kind
+                if kind == json.STR() and vk == json.STR() {
+                    found = sys.eq_bytes((*v).sp, (*v).sn, query.arena(p) + query.nget(p, nd, query.S_SOFF()), query.nget(p, nd, query.S_SLEN()))
+                } else if kind == json.BOOL() and vk == json.BOOL() {
+                    found = (*v).iv == query.nget(p, nd, query.S_IV())
+                } else if kind == json.INT() and vk == json.INT() {
+                    found = (*v).iv == query.nget(p, nd, query.S_IV())
+                } else if (kind == json.INT() or kind == json.FLOAT()) and (vk == json.INT() or vk == json.FLOAT()) {
+                    found = (*v).fv == query.lit_float(p, nd)
+                }
+                json.ws(l)
+                if json.peek(l) != 44 { break }
+                (*l).i += 1
+            }
+        }
+        sys.release(l as *u8)
+        sys.release(v as *u8)
+        buf.free(sb)
+        return found
+    }
+}
+
 fn cmp_row(p *query.Plan, c *store.Coll, nd i64, row i64) bool {
     unsafe {
         let ci = query.nget(p, nd, query.S_COL())
@@ -99,6 +135,9 @@ fn cmp_row(p *query.Plan, c *store.Coll, nd i64, row i64) bool {
         }
         if kind == json.NULL() {
             return op == query.EQ() and t <= json.NULL()
+        }
+        if op == query.EQ() and t == json.RAW() {
+            return array_has(p, nd, store.str_ptr(c, ci, row), store.str_len(c, ci, row))
         }
         if kind == json.BOOL() {
             return op == query.EQ() and t == json.BOOL() and v == query.nget(p, nd, query.S_IV())
@@ -332,7 +371,31 @@ fn dict_bits(p *query.Plan, nd i64, col *store.Col) *u64 {
     }
 }
 
+// leaf + สมาชิกของ array: field = value ตรงกับแถวที่ field เป็น array ที่มี value ด้วย
 fn leaf_bits(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
+    unsafe {
+        let out = leaf_bits_base(p, c, nd, n)
+        let ci = query.nget(p, nd, query.S_COL())
+        if ci < 0 or query.nget(p, nd, query.S_OP()) != query.CMP() or query.nget(p, nd, query.S_CMP()) != query.EQ() { return out }
+        if query.nget(p, nd, query.S_KIND()) == json.NULL() { return out }
+        let col = store.col(c, ci)
+        if (*col).cnt[json.RAW()] == 0 { return out }
+        let d = (*col).dict
+        let cnt = strmap.count(d)
+        let db = vec.bits_new(cnt)
+        for id in 0..cnt {
+            if array_has(p, nd, strmap.at(d, id), strmap.size(d, id)) { vec.bit_set(db, id) }
+        }
+        let tmp = vec.bits_new(n)
+        scan_dict((*col).tag, (*col).val, n, json.RAW(), json.RAW(), db, tmp)
+        bits_or(out, tmp, vec.words(n))
+        sys.release(tmp as *u8)
+        sys.release(db as *u8)
+        return out
+    }
+}
+
+fn leaf_bits_base(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
     unsafe {
         let out = vec.bits_new(n)
         let op = query.nget(p, nd, query.S_OP())
@@ -463,7 +526,7 @@ fn best_candidate(p *query.Plan, c *store.Coll, nd i64, best *i64) i64 {
             unsafe { *best = nd }
             return 1
         }
-        if ci >= 0 and kind == json.STR() {
+        if ci >= 0 and kind == json.STR() and (*store.col(c, ci)).cnt[json.RAW()] == 0 {
             let col = store.col(c, ci)
             let sp = query.arena(p) + query.nget(p, nd, query.S_SOFF())
             let sn = query.nget(p, nd, query.S_SLEN())

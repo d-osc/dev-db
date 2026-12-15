@@ -856,6 +856,7 @@ fn cmd_describe(db *DB, cmd *query.Cmd, out *buf.Buf) {
             if total > 0 {
                 buf.text(out, ",{\"name\":")
                 buf.jstr(out, (*col).name, (*col).nlen)
+                if (*col).hidden != 0 { buf.text(out, ",\"nested\":true") }
                 buf.text(out, ",\"types\":{")
                 let first = true
                 for k in 1..7 {
@@ -1339,7 +1340,7 @@ fn render_body(c *store.Coll, row i64, out *buf.Buf) {
         let first = true
         for ci in 0..store.ncols(c) {
             let col = store.col(c, ci)
-            if ((*col).tag[row] as i64) != 0 {
+            if ((*col).tag[row] as i64) != 0 and (*col).hidden == 0 {
                 if not first { buf.byte(out, 44) }
                 first = false
                 buf.jstr(out, (*col).name, (*col).nlen)

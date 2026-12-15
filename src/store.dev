@@ -13,7 +13,9 @@ use strmap
 use json
 use text
 
-struct Col { name *u8; nlen i64; tag *u8; val *i64; dict *strmap.SMap; posts *vec.V64; cnt *i64 }
+// hidden = คอลัมน์ย่อยที่แตกจาก object ซ้อน (เช่น address.city) ไม่แสดงตอน render เอกสาร
+// kids   = คอลัมน์ย่อยทั้งหมดของคอลัมน์ระดับบนสุดนี้ (ล้างเมื่อค่าของคอลัมน์บนถูกเขียนใหม่)
+struct Col { name *u8; nlen i64; tag *u8; val *i64; dict *strmap.SMap; posts *vec.V64; cnt *i64; hidden i64; kids *vec.V64 }
 
 struct Coll { name *u8; nlen i64; lock *u8; n i64; cap i64; alive *u64; live i64; cols *vec.V64; colmap *strmap.SMap; toks *strmap.SMap; tposts *vec.V64; tdirty *u8; subs *vec.V64; dropped i64; scratch *buf.Buf; pfx *vec.V64 }
 
@@ -65,8 +67,8 @@ fn text_reset(c *Coll) {
 
 fn col_make(name *u8, nlen i64, cap i64) *Col {
     unsafe {
-        let col = sys.alloc(56) as *Col
-        *col = Col(sys.cstr(name, nlen), nlen, sys.zalloc(cap), sys.alloc(cap * 8) as *i64, strmap.make(), vec.new64(16), sys.zalloc(8 * 8) as *i64)
+        let col = sys.alloc(72) as *Col
+        *col = Col(sys.cstr(name, nlen), nlen, sys.zalloc(cap), sys.alloc(cap * 8) as *i64, strmap.make(), vec.new64(16), sys.zalloc(8 * 8) as *i64, 0, null)
         return col
     }
 }
@@ -83,6 +85,7 @@ fn col_free(col *Col) {
         }
         vec.free64((*col).posts)
         sys.release((*col).cnt as *u8)
+        if (*col).kids != null { vec.free64((*col).kids) }
         sys.release(col as *u8)
     }
 }
@@ -271,7 +274,11 @@ fn apply_object(c *Coll, row i64, p *u8, n i64, reindex bool) i64 {
                     // id ถูกกำหนดโดยระบบ — ข้าม (ตรวจไว้แล้วใน exec)
                 } else if kn > 0 {
                     let ci = col_ensure(c, kp, kn)
+                    clear_kids(c, ci, row)
                     if set_value(c, ci, row, v) { texts_changed = true }
+                    if (*v).kind == json.RAW() and (*v).sp[0] == (123 as u8) {
+                        if flatten(c, ci, kp, kn, row, (*v).sp, (*v).sn, 0) { texts_changed = true }
+                    }
                 }
                 json.ws(l)
                 let ch = json.peek(l)
@@ -289,6 +296,78 @@ fn apply_object(c *Coll, row i64, p *u8, n i64, reindex bool) i64 {
         return result
     }
 }
+
+// ---------- nested object → คอลัมน์ย่อย ----------
+
+fn clear_kids(c *Coll, ci i64, row i64) {
+    unsafe {
+        let kids = (*col(c, ci)).kids
+        if kids == null { return }
+        for k in 0..vec.len64(kids) { clear_value(c, vec.get64(kids, k), row) }
+    }
+}
+
+// แตก object p[0..n] ของคอลัมน์ root ลงคอลัมน์ซ่อนชื่อ prefix.key (ลึกสุด 8 ชั้น)
+// คืน true ถ้ามีค่า string (ต้องทำ text index)
+fn flatten(c *Coll, root i64, prefix *u8, pn i64, row i64, p *u8, n i64, depth i64) bool {
+    unsafe {
+        if depth >= 8 { return false }
+        let l = json.lex(p, n)
+        let v = json.val()
+        let kb = buf.make(32)
+        let sb = buf.make(64)
+        let path = buf.make(pn + 32)
+        let texts = false
+        (*l).i = 1
+        json.ws(l)
+        if json.peek(l) != 125 {
+            while true {
+                json.ws(l)
+                buf.clear(kb)
+                if not json.string(l, kb) { break }
+                json.ws(l)
+                (*l).i += 1
+                if not json.value(l, v, sb) { break }
+                if buf.len(kb) > 0 {
+                    buf.clear(path)
+                    buf.bytes(path, prefix, pn)
+                    buf.byte(path, 46)
+                    buf.bytes(path, buf.ptr(kb), buf.len(kb))
+                    let before = ncols(c)
+                    let ci = col_ensure(c, buf.ptr(path), buf.len(path))
+                    let child = col(c, ci)
+                    if ncols(c) > before {
+                        (*child).hidden = 1
+                        let rc = col(c, root)
+                        if (*rc).kids == null { (*rc).kids = vec.new64(4) }
+                        vec.push64((*rc).kids, ci)
+                    }
+                    if (*child).hidden != 0 {
+                        if set_value(c, ci, row, v) { texts = true }
+                        if (*v).kind == json.RAW() and (*v).sp[0] == (123 as u8) {
+                            let sub = buf.make(buf.len(path))
+                            buf.bytes(sub, buf.ptr(path), buf.len(path))
+                            if flatten(c, root, buf.ptr(sub), buf.len(sub), row, (*v).sp, (*v).sn, depth + 1) { texts = true }
+                            buf.free(sub)
+                        }
+                    }
+                }
+                json.ws(l)
+                let ch = json.peek(l)
+                (*l).i += 1
+                if ch != 44 { break }
+            }
+        }
+        buf.free(kb)
+        buf.free(sb)
+        buf.free(path)
+        sys.release(l as *u8)
+        sys.release(v as *u8)
+        return texts
+    }
+}
+
+fn is_hidden(c *Coll, ci i64) bool { unsafe { return (*col(c, ci)).hidden != 0 } }
 
 // มี key "id" ใน object หรือไม่ (ตรวจระดับบนสุดเท่านั้น)
 fn has_id_key(p *u8, n i64, sb *buf.Buf) bool {
@@ -484,7 +563,7 @@ fn render(c *Coll, row i64, out *buf.Buf, fields *vec.V64) {
             first = false
             for ci in 0..ncols(c) {
                 let col = col(c, ci)
-                if ((*col).tag[row] as i64) != 0 {
+                if ((*col).tag[row] as i64) != 0 and (*col).hidden == 0 {
                     buf.byte(out, 44)
                     buf.jstr(out, (*col).name, (*col).nlen)
                     buf.byte(out, 58)
