@@ -38,6 +38,10 @@ REALTIME (persistent connection: TCP line protocol or HTTP GET /watch?q=...)
 SCHEMA / ADMIN
   collections                       describe users          ping          compact          help
 
+AUTH (only when the server runs with --token / --read-token)
+  auth <token>                      full token: everything; read token: reads and watch only
+  HTTP: header "Authorization: Bearer <token>" or ?token=<token>
+
 HTTP
   POST /query  body = one or more commands (one per line)   GET /query?q=<urlencoded command>
   GET /watch?q=watch%20users        (Server-Sent Events)       GET /health

@@ -111,7 +111,8 @@ fn usage() {
         sys.out(" — realtime document database written in DevLang\n\n")
         sys.out("usage:\n")
         sys.out("  devdb serve  [--port 7070] [--host 127.0.0.1] [--data ./data] [--workers 8]\n")
-        sys.out("               [--sync interval|always|off] [--memory]\n")
+        sys.out("               [--sync interval|always|off] [--memory] [--token T] [--read-token R]\n")
+        sys.out("  (shell, mcp and load accept --token T to authenticate)\n")
         sys.out("  devdb shell  [--port 7070] [--host 127.0.0.1]     interactive / pipe commands\n")
         sys.out("  devdb bench  [--rows 1000000] [--threads 8]      in-process engine benchmark\n")
         sys.out("  devdb load   [--port 7070] [--clients 64] [--seconds 5] [--query \"find ...\"]\n")
@@ -134,6 +135,16 @@ fn cmd_serve(o *Opts) i32 {
             if arg_eq(o, si, "always") { (*db).sync = 2 }
             if arg_eq(o, si, "off") { (*db).sync = 0 }
             if arg_eq(o, si, "interval") { (*db).sync = 1 }
+        }
+        let ti = opt(o, "--token")
+        if ti >= 0 {
+            (*db).tok = sys.cstr(arg_ptr(o, ti), arg_len(o, ti))
+            (*db).tokn = arg_len(o, ti)
+        }
+        let ri = opt(o, "--read-token")
+        if ri >= 0 {
+            (*db).rtok = sys.cstr(arg_ptr(o, ri), arg_len(o, ri))
+            (*db).rtokn = arg_len(o, ri)
         }
         sys.net_init()
         let info = buf.make(256)
@@ -182,7 +193,9 @@ fn cmd_serve(o *Opts) i32 {
         buf.num(info, ip & 255)
         buf.byte(info, 58)
         buf.num(info, port)
-        buf.text(info, " (TCP line protocol + HTTP), workers=")
+        buf.text(info, " (TCP line protocol + HTTP), auth=")
+        if exec.auth_enabled(db) { buf.text(info, "token") } else { buf.text(info, "off") }
+        buf.text(info, ", workers=")
         buf.num(info, workers)
         buf.text(info, "\n")
         sys.stdout_write(buf.ptr(info), buf.len(info))
@@ -202,12 +215,28 @@ fn shell_reader(s u64) i64 {
     }
 }
 
+fn tok_ptr(o *Opts) *u8 {
+    unsafe {
+        let i = opt(o, "--token")
+        if i < 0 { return null as *u8 }
+        return arg_ptr(o, i)
+    }
+}
+
+fn tok_len(o *Opts) i64 {
+    unsafe {
+        let i = opt(o, "--token")
+        if i < 0 { return 0 }
+        return arg_len(o, i)
+    }
+}
+
 fn cmd_shell(o *Opts) i32 {
     unsafe {
         let port = opt_int(o, "--port", 7070)
         let ip = opt_ip(o)
         sys.net_init()
-        let s = sys.tcp_connect(ip, port)
+        let s = sys.tcp_connect_auth(ip, port, tok_ptr(o), tok_len(o))
         if s == sys.INVALID() {
             sys.err("devdb: cannot connect — is 'devdb serve' running?\n")
             return 1 as i32
@@ -234,7 +263,7 @@ fn main() i32 {
         *o = Opts(argv, argc)
         if argc < 2 or arg_eq(o, 1, "serve") or arg_eq(o, 1, "--port") or arg_eq(o, 1, "--data") { return cmd_serve(o) }
         if arg_eq(o, 1, "shell") or arg_eq(o, 1, "cli") { return cmd_shell(o) }
-        if arg_eq(o, 1, "mcp") { return mcp.serve(opt_ip(o), opt_int(o, "--port", 7070)) as i32 }
+        if arg_eq(o, 1, "mcp") { return mcp.serve(opt_ip(o), opt_int(o, "--port", 7070), tok_ptr(o), tok_len(o)) as i32 }
         if arg_eq(o, 1, "bench") { return bench.engine(opt_int(o, "--rows", 1000000), opt_int(o, "--threads", 8)) as i32 }
         if arg_eq(o, 1, "load") {
             let qi = opt(o, "--query")
@@ -244,7 +273,7 @@ fn main() i32 {
                 qp = arg_ptr(o, qi)
                 qn = arg_len(o, qi)
             }
-            return bench.load(opt_ip(o), opt_int(o, "--port", 7070), opt_int(o, "--clients", 64), opt_int(o, "--seconds", 5), qp, qn) as i32
+            return bench.load(opt_ip(o), opt_int(o, "--port", 7070), opt_int(o, "--clients", 64), opt_int(o, "--seconds", 5), qp, qn, tok_ptr(o), tok_len(o)) as i32
         }
         if arg_eq(o, 1, "version") or arg_eq(o, 1, "--version") or arg_eq(o, 1, "-v") {
             sys.out("devdb ")

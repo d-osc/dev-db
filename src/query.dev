@@ -27,6 +27,7 @@ fn STATS() i64 { return 15 }
 fn COMPACT() i64 { return 16 }
 fn PUT() i64 { return 17 }
 fn UPSERT() i64 { return 18 }
+fn AUTH() i64 { return 19 }
 
 // ---- node ของ predicate (แต่ละ node มี 12 ช่อง i64) ----
 fn NS() i64 { return 12 }
@@ -737,6 +738,22 @@ fn parse_inner(c *Cmd, l *json.Lex) bool {
         if kw(l, "help") or sym(l, "?") {
             (*c).kind = HELP()
             while not at_end(l) { (*l).i += 1 }
+            return true
+        }
+        if kw(l, "auth") or kw(l, "login") {
+            // auth <token> — token คือข้อความที่เหลือทั้งบรรทัด (มี quote ครอบหรือไม่ก็ได้)
+            (*c).kind = AUTH()
+            json.ws(l)
+            let s = (*l).i
+            let e = (*l).n
+            while e > s and ((*l).p[e - 1] == (32 as u8) or (*l).p[e - 1] == (9 as u8) or (*l).p[e - 1] == (13 as u8)) { e -= 1 }
+            if e - s >= 2 and ((*l).p[s] == (34 as u8) or (*l).p[s] == (39 as u8)) and (*l).p[e - 1] == (*l).p[s] {
+                s += 1
+                e -= 1
+            }
+            (*c).setp = (*l).p + s
+            (*c).setn = e - s
+            (*l).i = (*l).n
             return true
         }
         if kw(l, "ping") {

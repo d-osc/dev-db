@@ -10,7 +10,7 @@ use vec
 use json
 use help
 
-struct Link { sock u64; ip i64; port i64; rb *buf.Buf }
+struct Link { sock u64; ip i64; port i64; rb *buf.Buf; tok *u8; tokn i64 }
 
 // ---------- JSON helpers ----------
 
@@ -80,7 +80,7 @@ fn str_is(p *u8, n i64, s str) bool {
 fn connect(k *Link) bool {
     unsafe {
         if (*k).sock != sys.INVALID() { return true }
-        (*k).sock = sys.tcp_connect((*k).ip, (*k).port)
+        (*k).sock = sys.tcp_connect_auth((*k).ip, (*k).port, (*k).tok, (*k).tokn)
         buf.clear((*k).rb)
         return (*k).sock != sys.INVALID()
     }
@@ -340,11 +340,11 @@ fn handle(k *Link, p *u8, n i64, o *buf.Buf) {
     }
 }
 
-fn serve(ip i64, port i64) i64 {
+fn serve(ip i64, port i64, tok *u8, tokn i64) i64 {
     unsafe {
         sys.net_init()
-        let k = sys.alloc(32) as *Link
-        *k = Link(sys.INVALID(), ip, port, buf.make(65536))
+        let k = sys.alloc(48) as *Link
+        *k = Link(sys.INVALID(), ip, port, buf.make(65536), tok, tokn)
         let inb = buf.make(65536)
         let o = buf.make(65536)
         while true {

@@ -299,6 +299,26 @@ fn tcp_connect(ip i64, port i64) u64 {
     }
 }
 
+// เชื่อมต่อแล้วส่ง "auth <token>" (ถ้ามี token) และทิ้งบรรทัดคำตอบ
+fn tcp_connect_auth(ip i64, port i64, tok *u8, tokn i64) u64 {
+    unsafe {
+        let s = tcp_connect(ip, port)
+        if s == INVALID() or tokn <= 0 { return s }
+        let msg = alloc(tokn + 6)
+        let pre = sptr("auth ")
+        for i in 0..5 { msg[i] = pre[i] }
+        for i in 0..tokn { msg[5 + i] = tok[i] }
+        msg[5 + tokn] = 10 as u8
+        send_all(s, msg, tokn + 6)
+        release(msg)
+        let b: u8 = 0
+        while recv(s, &b, 1 as i32, 0 as i32) == (1 as i32) {
+            if b == (10 as u8) { break }
+        }
+        return s
+    }
+}
+
 fn nodelay(s u64) {
     unsafe {
         let one = zalloc(4)

@@ -16,14 +16,14 @@ use engine
 use conn
 use help
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64 }
 
 struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; fields *vec.V64 }
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(112) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0)
+        let d = sys.alloc(144) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0)
         return d
     }
 }
@@ -1425,6 +1425,53 @@ fn cmd_compact(db *DB, out *buf.Buf) {
     }
 }
 
+// ---------- auth ----------
+
+// เทียบแบบใช้เวลาคงที่ (ไม่รั่วข้อมูลผ่านเวลา)
+fn same_secret(a *u8, an i64, b *u8, bn i64) bool {
+    unsafe {
+        if an != bn or an == 0 { return false }
+        let diff = 0
+        for i in 0..an { diff = diff | ((a[i] as i64) ^ (b[i] as i64)) }
+        return diff == 0
+    }
+}
+
+fn auth_enabled(db *DB) bool { unsafe { return (*db).tokn > 0 or (*db).rtokn > 0 } }
+
+// ระดับสิทธิ์ของ token: 2 = เต็ม, 1 = อ่านอย่างเดียว, 0 = ไม่ถูกต้อง
+fn token_level(db *DB, p *u8, n i64) i64 {
+    unsafe {
+        if same_secret(p, n, (*db).tok, (*db).tokn) { return 2 }
+        if same_secret(p, n, (*db).rtok, (*db).rtokn) { return 1 }
+        return 0
+    }
+}
+
+// สิทธิ์ขั้นต่ำของคำสั่ง
+fn required(k i64) i64 {
+    if k == query.AUTH() or k == query.PING() or k == query.HELP() { return 0 }
+    if k == query.INSERT() or k == query.UPSERT() or k == query.UPDATE() or k == query.DELETE() { return 2 }
+    if k == query.PUT() or k == query.DROP() or k == query.COMPACT() { return 2 }
+    return 1
+}
+
+fn cmd_auth(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        if not auth_enabled(db) {
+            buf.text(out, "{\"ok\":true,\"access\":\"full\",\"note\":\"authentication is not enabled on this server\"")
+            return
+        }
+        let level = token_level(db, (*cmd).setp, (*cmd).setn)
+        if cn != null { (*cn).auth = level }
+        if level == 0 {
+            fail(out, "invalid token")
+            return
+        }
+        if level == 2 { buf.text(out, "{\"ok\":true,\"access\":\"full\"") } else { buf.text(out, "{\"ok\":true,\"access\":\"read\"") }
+    }
+}
+
 // ---------- dispatcher ----------
 
 // รันคำสั่งหนึ่งคำสั่ง เขียนผลเป็น JSON หนึ่งบรรทัด (ไม่มี newline) ลง out คืน true ถ้า ok
@@ -1448,8 +1495,20 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             hint_begin(out)
             buf.text(out, "send 'help' for the full syntax; example: find users where age > 30 order by age desc limit 10")
             hint_end(out)
+        } else if auth_enabled(db) and cn != null and (*cn).auth < required((*cmd).kind) {
+            if (*cn).auth == 1 {
+                fail(out, "this token is read-only")
+                hint_begin(out)
+                buf.text(out, "writes need the full-access token")
+            } else {
+                fail(out, "authentication required")
+                hint_begin(out)
+                buf.text(out, "send 'auth <token>' first (HTTP: header Authorization: Bearer <token>)")
+            }
+            hint_end(out)
         } else {
             let k = (*cmd).kind
+            if k == query.AUTH() { cmd_auth(db, cn, cmd, out) }
             if k == query.FIND() { cmd_find(db, cmd, out) }
             if k == query.GET() { cmd_get(db, cmd, out) }
             if k == query.COUNT() { cmd_count(db, cmd, out) }

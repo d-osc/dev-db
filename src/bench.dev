@@ -314,9 +314,9 @@ fn run_readers(dbp i64, left i64, seed i64) i64 {
 
 // ---------- network load test ----------
 
-fn load_client(ip i64, port i64, ms i64, q i64, qn i64) i64 {
+fn load_client(ip i64, port i64, ms i64, q i64, qn i64, tok i64, tokn i64) i64 {
     unsafe {
-        let s = sys.tcp_connect(ip, port)
+        let s = sys.tcp_connect_auth(ip, port, tok as *u8, tokn)
         if s == sys.INVALID() { return -1 }
         let depth = 16
         let msg = buf.make(qn * depth + depth)
@@ -348,18 +348,18 @@ fn load_client(ip i64, port i64, ms i64, q i64, qn i64) i64 {
     }
 }
 
-fn run_clients(ip i64, port i64, left i64, ms i64, q i64, qn i64) i64 {
+fn run_clients(ip i64, port i64, left i64, ms i64, q i64, qn i64, tok i64, tokn i64) i64 {
     unsafe {
         if left <= 0 { return 0 }
-        let t = spawn(fn() i64 { return load_client(ip, port, ms, q, qn) })
-        let rest = run_clients(ip, port, left - 1, ms, q, qn)
+        let t = spawn(fn() i64 { return load_client(ip, port, ms, q, qn, tok, tokn) })
+        let rest = run_clients(ip, port, left - 1, ms, q, qn, tok, tokn)
         let mine = await(t)
         if mine < 0 { return rest }
         return mine + rest
     }
 }
 
-fn load(ip i64, port i64, clients i64, seconds i64, q *u8, qn i64) i64 {
+fn load(ip i64, port i64, clients i64, seconds i64, q *u8, qn i64, tok *u8, tokn i64) i64 {
     unsafe {
         sys.net_init()
         let out = buf.make(256)
@@ -373,7 +373,7 @@ fn load(ip i64, port i64, clients i64, seconds i64, q *u8, qn i64) i64 {
         sys.stdout_write(buf.ptr(out), buf.len(out))
         buf.clear(out)
         // ตัวอย่างคำตอบ เพื่อยืนยันว่า query ถูกต้อง
-        let probe = sys.tcp_connect(ip, port)
+        let probe = sys.tcp_connect_auth(ip, port, tok, tokn)
         if probe == sys.INVALID() {
             sys.err("devdb: cannot connect to the server\n")
             return 1
@@ -398,7 +398,7 @@ fn load(ip i64, port i64, clients i64, seconds i64, q *u8, qn i64) i64 {
         sys.stdout_write(buf.ptr(out), buf.len(out))
         buf.clear(out)
         let t0 = sys.now_us()
-        let total = run_clients(ip, port, clients, seconds * 1000, q as i64, qn)
+        let total = run_clients(ip, port, clients, seconds * 1000, q as i64, qn, tok as i64, tokn)
         let dt = sys.now_us() - t0
         buf.text(out, "completed ")
         buf.num(out, total)

@@ -210,6 +210,27 @@ fn url_decode(p *u8, n i64, out *buf.Buf) {
     }
 }
 
+// ค่า parameter ชื่อ name จาก query string ของ path
+fn named_param(path *u8, n i64, name str, out *buf.Buf) bool {
+    unsafe {
+        let k = sys.sptr(name)
+        let kn = sys.slen(name)
+        let q = 0
+        while q < n and path[q] != (63 as u8) { q += 1 }
+        let i = q + 1
+        while i < n {
+            let s = i
+            while i < n and path[i] != (38 as u8) { i += 1 }
+            if i - s > kn and sys.eq_bytes(path + s, kn, k, kn) and path[s + kn] == (61 as u8) {
+                url_decode(path + s + kn + 1, i - s - kn - 1, out)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
 // ค่า parameter q จาก query string ของ path
 fn query_param(path *u8, n i64, out *buf.Buf) bool {
     unsafe {
@@ -333,6 +354,19 @@ fn http_request(w *Worker, c *conn.Conn, p *u8, hlen i64, body *u8, blen i64) {
         let cv = header_value(p, hlen, "connection", &cl)
         let keep = not (cv >= 0 and cl == 5 and (p[cv] == (99 as u8) or p[cv] == (67 as u8)))
         let body_out = buf.make(1024)
+        // สิทธิ์ของ request นี้: Authorization: Bearer <token> หรือ ?token=<token>
+        if exec.auth_enabled((*w).db) {
+            (*c).auth = 0
+            let al: i64 = 0
+            let av = header_value(p, hlen, "authorization", &al)
+            if av >= 0 and al > 7 and starts(p + av, al, "Bearer ") {
+                (*c).auth = exec.token_level((*w).db, p + av + 7, al - 7)
+            } else {
+                let tb = buf.make(64)
+                if named_param(path, pn, "token", tb) { (*c).auth = exec.token_level((*w).db, buf.ptr(tb), buf.len(tb)) }
+                buf.free(tb)
+            }
+        }
         if starts(mp, mn, "OPTIONS") {
             respond(c, "204 No Content", "text/plain", body_out, keep)
         } else if pathlen == 7 and starts(path, pathlen, "/health") {
