@@ -47,6 +47,15 @@ TRANSACTIONS (one connection)
   commit                    applies all queued writes atomically -> {"committed":N,"results":[...]}
   rollback                  discards the queue. Reads inside a transaction see committed data only.
 
+SQL (translated to DQL; the reply includes "dql" so you can see the translation)
+  SELECT * | cols | COUNT(*), SUM/AVG/MIN/MAX(col), COUNT(DISTINCT col) FROM t [alias]
+         [JOIN t2 [alias] ON a.x = b.y]... [WHERE ...] [GROUP BY ...] [HAVING ...]
+         [ORDER BY one column [DESC]] [LIMIT n [OFFSET m] | LIMIT m, n]
+  INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y')       UPDATE t SET a = 1, b = 'x' [WHERE ...]
+  DELETE FROM t [WHERE ...]      CREATE INDEX i ON t (col)      DROP TABLE t
+  WHERE: = <> != < <= > >= AND OR NOT IN, LIKE 'x%' / '%x%', BETWEEN a AND b, IS [NOT] NULL
+  joined rows come back as nested objects named by the alias; WHERE filters the FROM table only
+
 REALTIME (persistent connection: TCP line protocol or HTTP GET /watch?q=...)
   watch users where city = "BKK"   -> {"ok":true,"watch":1}, then pushed events:
      {"event":"insert|update|enter|leave|delete|drop","watch":1,"collection":"users","id":7,"doc":{...}}

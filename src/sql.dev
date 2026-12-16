@@ -1,0 +1,1035 @@
+// sql.dev — แปล SQL เป็น DQL แล้วรันด้วย engine เดิม
+//
+// รองรับ:
+//   SELECT * | cols | aggregates FROM t [alias] [JOIN t2 [alias] ON a.x = b.y]... [WHERE ...]
+//          [GROUP BY ...] [HAVING ...] [ORDER BY col [ASC|DESC]] [LIMIT n [OFFSET m] | LIMIT m, n]
+//   INSERT INTO t (a, b) VALUES (...), (...)
+//   UPDATE t SET a = 1, b = 'x' [WHERE ...]
+//   DELETE FROM t [WHERE ...]
+//   CREATE INDEX name ON t (col)          DROP TABLE t          SHOW TABLES
+// WHERE รองรับ = != <> < <= > >= AND OR NOT ( ) IN, NOT IN, LIKE / NOT LIKE ('%x%', 'x%'),
+// BETWEEN a AND b, IS [NOT] NULL — ผลของ JOIN เป็น object ซ้อนตามชื่อ alias (ไม่ได้แบนเป็นตาราง)
+use "os/sys"
+use buf
+use vec
+use json
+
+fn T_WORD() i64 { return 1 }
+fn T_NUM() i64 { return 2 }
+fn T_STR() i64 { return 3 }
+fn T_SYM() i64 { return 4 }
+fn T_QID() i64 { return 5 }   // "quoted" หรือ `quoted` identifier
+
+struct Sql { p *u8; n i64; kind *vec.V64; start *vec.V64; len *vec.V64; i i64; out *buf.Buf; err *buf.Buf; aliases *vec.V64; main_a i64; aggs *buf.Buf; nagg i64 }
+// aliases: คู่ (offset,len) ใน p ของชื่อที่หมายถึง table หลัก (ชื่อ table และ alias)
+// aggs: รายการ aggregate ที่ใช้ใน SELECT/HAVING/ORDER BY ในรูป DQL "f(x) as name, ..."
+
+fn is_alpha(c i64) bool { return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c >= 128 }
+fn is_digit(c i64) bool { return c >= 48 and c <= 57 }
+
+fn lower(c i64) i64 {
+    unsafe {
+        if c >= 65 and c <= 90 { return c + 32 }
+        return c
+    }
+}
+
+// ---------- lexer ----------
+
+fn lex(q *Sql) bool {
+    unsafe {
+        let p = (*q).p
+        let n = (*q).n
+        let i = 0
+        while i < n {
+            let c = p[i] as i64
+            if c == 32 or c == 9 or c == 10 or c == 13 {
+                i += 1
+                continue
+            }
+            let s = i
+            let k = 0
+            if is_alpha(c) {
+                while i < n and (is_alpha(p[i] as i64) or is_digit(p[i] as i64)) { i += 1 }
+                k = T_WORD()
+            } else if is_digit(c) or (c == 45 and i + 1 < n and is_digit(p[i + 1] as i64) and prev_allows_sign(q)) {
+                i += 1
+                while i < n and (is_digit(p[i] as i64) or p[i] == (46 as u8) or p[i] == (101 as u8) or p[i] == (69 as u8)) { i += 1 }
+                k = T_NUM()
+            } else if c == 39 {
+                // 'string' ('' = quote)
+                i += 1
+                while i < n {
+                    if p[i] == (39 as u8) {
+                        if i + 1 < n and p[i + 1] == (39 as u8) {
+                            i += 2
+                        } else {
+                            break
+                        }
+                    } else if p[i] == (92 as u8) and i + 1 < n {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                if i >= n { return fail(q, "unterminated string") }
+                i += 1
+                k = T_STR()
+            } else if c == 34 or c == 96 {
+                i += 1
+                while i < n and (p[i] as i64) != c { i += 1 }
+                if i >= n { return fail(q, "unterminated quoted name") }
+                i += 1
+                k = T_QID()
+            } else {
+                i += 1
+                if i < n {
+                    let d = p[i] as i64
+                    if (c == 60 and (d == 61 or d == 62)) or (c == 62 and d == 61) or (c == 33 and d == 61) or (c == 61 and d == 61) { i += 1 }
+                }
+                k = T_SYM()
+            }
+            vec.push64((*q).kind, k)
+            vec.push64((*q).start, s)
+            vec.push64((*q).len, i - s)
+        }
+        return true
+    }
+}
+
+fn prev_allows_sign(q *Sql) bool {
+    unsafe {
+        let m = vec.len64((*q).kind)
+        if m == 0 { return true }
+        let k = vec.get64((*q).kind, m - 1)
+        return k == T_SYM() or (k == T_WORD() and not word_is_value(q, m - 1))
+    }
+}
+
+fn word_is_value(q *Sql, t i64) bool {
+    unsafe {
+        return is_kw_at(q, t, "true") or is_kw_at(q, t, "false") or is_kw_at(q, t, "null")
+    }
+}
+
+fn fail(q *Sql, msg str) bool {
+    unsafe {
+        if buf.len((*q).err) == 0 { buf.text((*q).err, msg) }
+        return false
+    }
+}
+
+fn ntok(q *Sql) i64 { unsafe { return vec.len64((*q).kind) } }
+fn tk(q *Sql, t i64) i64 { unsafe { return vec.get64((*q).kind, t) } }
+fn ts(q *Sql, t i64) *u8 { unsafe { return (*q).p + vec.get64((*q).start, t) } }
+fn tl(q *Sql, t i64) i64 { unsafe { return vec.get64((*q).len, t) } }
+
+fn is_kw_at(q *Sql, t i64, s str) bool {
+    unsafe {
+        if t >= ntok(q) or tk(q, t) != T_WORD() { return false }
+        let k = sys.sptr(s)
+        let n = sys.slen(s)
+        if tl(q, t) != n { return false }
+        let p = ts(q, t)
+        for j in 0..n {
+            if lower(p[j] as i64) != (k[j] as i64) { return false }
+        }
+        return true
+    }
+}
+
+fn is_kw(q *Sql, s str) bool { unsafe { return is_kw_at(q, (*q).i, s) } }
+
+fn eat_kw(q *Sql, s str) bool {
+    unsafe {
+        if is_kw(q, s) {
+            (*q).i += 1
+            return true
+        }
+        return false
+    }
+}
+
+fn is_sym(q *Sql, s str) bool {
+    unsafe {
+        let t = (*q).i
+        if t >= ntok(q) or tk(q, t) != T_SYM() { return false }
+        let n = sys.slen(s)
+        return tl(q, t) == n and sys.eq_bytes(ts(q, t), n, sys.sptr(s), n)
+    }
+}
+
+fn is_sym_at(q *Sql, t i64, s str) bool {
+    unsafe {
+        if t >= ntok(q) or tk(q, t) != T_SYM() { return false }
+        let n = sys.slen(s)
+        return tl(q, t) == n and sys.eq_bytes(ts(q, t), n, sys.sptr(s), n)
+    }
+}
+
+fn eat_sym(q *Sql, s str) bool {
+    unsafe {
+        if is_sym(q, s) {
+            (*q).i += 1
+            return true
+        }
+        return false
+    }
+}
+
+fn at_end(q *Sql) bool {
+    unsafe {
+        if (*q).i < ntok(q) and is_sym(q, ";") { (*q).i += 1 }
+        return (*q).i >= ntok(q)
+    }
+}
+
+// ---------- output helpers ----------
+
+fn emit(q *Sql, s str) { unsafe { buf.text((*q).out, s) } }
+fn emit_tok(q *Sql, t i64) { unsafe { buf.bytes((*q).out, ts(q, t), tl(q, t)) } }
+
+// ชื่อ (identifier) ของ token t ลงใน out — ใส่ backtick ถ้ามีอักขระพิเศษ
+fn name_of(q *Sql, t i64, out *buf.Buf) {
+    unsafe {
+        let p = ts(q, t)
+        let n = tl(q, t)
+        if tk(q, t) == T_QID() {
+            buf.byte(out, 96)
+            buf.bytes(out, p + 1, n - 2)
+            buf.byte(out, 96)
+        } else {
+            buf.bytes(out, p, n)
+        }
+    }
+}
+
+fn is_name(q *Sql, t i64) bool { return t < ntok(q) and (tk(q, t) == T_WORD() or tk(q, t) == T_QID()) }
+
+// ค่าใน string token ของ SQL ('' → ') ลง out
+fn str_value(q *Sql, t i64, out *buf.Buf) {
+    unsafe {
+        let p = ts(q, t)
+        let n = tl(q, t)
+        let i = 1
+        while i < n - 1 {
+            let c = p[i] as i64
+            if c == 39 and i + 1 < n - 1 and p[i + 1] == (39 as u8) {
+                buf.byte(out, 39)
+                i += 2
+            } else if c == 92 and i + 1 < n - 1 {
+                buf.byte(out, p[i + 1] as i64)
+                i += 2
+            } else {
+                buf.byte(out, c)
+                i += 1
+            }
+        }
+    }
+}
+
+// literal (number / 'string' / true / false / null) เป็น JSON
+fn literal(q *Sql, out *buf.Buf) bool {
+    unsafe {
+        let t = (*q).i
+        if t >= ntok(q) { return fail(q, "expected a value") }
+        let k = tk(q, t)
+        if k == T_NUM() {
+            buf.bytes(out, ts(q, t), tl(q, t))
+        } else if k == T_STR() {
+            let v = buf.make(32)
+            str_value(q, t, v)
+            buf.jstr(out, buf.ptr(v), buf.len(v))
+            buf.free(v)
+        } else if is_kw_at(q, t, "true") {
+            buf.text(out, "true")
+        } else if is_kw_at(q, t, "false") {
+            buf.text(out, "false")
+        } else if is_kw_at(q, t, "null") {
+            buf.text(out, "null")
+        } else {
+            return fail(q, "expected a value: number, 'string', true, false or null")
+        }
+        (*q).i += 1
+        return true
+    }
+}
+
+// ---------- column references ----------
+
+fn is_main_alias(q *Sql, t i64) bool {
+    unsafe {
+        let a = (*q).aliases
+        let k = 0
+        while k < vec.len64(a) {
+            let off = vec.get64(a, k)
+            let len = vec.get64(a, k + 1)
+            if tl(q, t) == len and sys.eq_bytes(ts(q, t), len, (*q).p + off, len) { return true }
+            k += 2
+        }
+        return false
+    }
+}
+
+// อ่าน column reference: col | alias.col | alias.col.sub — ของ table หลักตัด alias ออก
+fn column(q *Sql, out *buf.Buf) bool {
+    unsafe {
+        let t = (*q).i
+        if not is_name(q, t) { return fail(q, "expected a column name") }
+        if t + 2 < ntok(q) and tk(q, t + 1) == T_SYM() and tl(q, t + 1) == 1 and ts(q, t + 1)[0] == (46 as u8) and is_name(q, t + 2) {
+            if is_main_alias(q, t) {
+                (*q).i += 2
+                return rest_of_path(q, out)
+            }
+            // alias ของ join: เก็บ alias.col (DQL ใช้ได้ใน join chain)
+            if (*q).main_a == 1 { return fail(q, "WHERE can only use columns of the FROM table; joined tables come back as nested objects") }
+            name_of(q, t, out)
+            buf.byte(out, 46)
+            (*q).i += 2
+            return rest_of_path(q, out)
+        }
+        return rest_of_path(q, out)
+    }
+}
+
+fn rest_of_path(q *Sql, out *buf.Buf) bool {
+    unsafe {
+        name_of(q, (*q).i, out)
+        (*q).i += 1
+        while (*q).i + 1 < ntok(q) and is_sym(q, ".") and is_name(q, (*q).i + 1) {
+            buf.byte(out, 46)
+            (*q).i += 1
+            name_of(q, (*q).i, out)
+            (*q).i += 1
+        }
+        return true
+    }
+}
+
+// ---------- aggregates ----------
+
+fn agg_name(q *Sql) i64 {
+    unsafe {
+        let t = (*q).i
+        if t + 1 >= ntok(q) or tk(q, t + 1) != T_SYM() or ts(q, t + 1)[0] != (40 as u8) { return 0 }
+        if is_kw_at(q, t, "count") { return 1 }
+        if is_kw_at(q, t, "sum") { return 2 }
+        if is_kw_at(q, t, "avg") { return 3 }
+        if is_kw_at(q, t, "min") { return 4 }
+        if is_kw_at(q, t, "max") { return 5 }
+        return 0
+    }
+}
+
+// อ่าน f(x) / count(*) / count(distinct x) แล้วคืนชื่อผลลัพธ์ (เพิ่มลงรายการ aggs ถ้ายังไม่มี)
+// alias: ชื่อที่ต้องการ (len 0 = ตั้งให้อัตโนมัติ)
+fn aggregate(q *Sql, name *buf.Buf, ap *u8, an i64) bool {
+    unsafe {
+        let f = agg_name(q)
+        (*q).i += 2
+        let spec = buf.make(32)
+        let distinct = false
+        if f == 1 and eat_kw(q, "distinct") { distinct = true }
+        if f == 1 and eat_sym(q, "*") {
+            buf.text(spec, "count()")
+        } else {
+            let col = buf.make(32)
+            if not column(q, col) {
+                buf.free(col)
+                buf.free(spec)
+                return false
+            }
+            if distinct { buf.text(spec, "count_distinct(") }
+            if f == 1 and not distinct { buf.text(spec, "count(") }
+            if f == 2 { buf.text(spec, "sum(") }
+            if f == 3 { buf.text(spec, "avg(") }
+            if f == 4 { buf.text(spec, "min(") }
+            if f == 5 { buf.text(spec, "max(") }
+            buf.bytes(spec, buf.ptr(col), buf.len(col))
+            buf.byte(spec, 41)
+            buf.free(col)
+        }
+        if not eat_sym(q, ")") {
+            buf.free(spec)
+            return fail(q, "expected ')' after the aggregate argument")
+        }
+        // ชื่อผลลัพธ์
+        buf.clear(name)
+        if an > 0 {
+            buf.bytes(name, ap, an)
+        } else {
+            // หา aggregate เดิมที่ spec เหมือนกัน
+            let found = find_agg(q, spec, name)
+            if not found {
+                buf.text(name, "expr")
+                buf.num(name, (*q).nagg + 1)
+            }
+        }
+        let probe = buf.make(8)
+        let exists = find_agg(q, spec, probe)
+        buf.free(probe)
+        if not exists or an > 0 {
+            if (*q).nagg > 0 { buf.text((*q).aggs, ", ") }
+            buf.bytes((*q).aggs, buf.ptr(spec), buf.len(spec))
+            buf.text((*q).aggs, " as ")
+            buf.bytes((*q).aggs, buf.ptr(name), buf.len(name))
+            (*q).nagg += 1
+        }
+        buf.free(spec)
+        return true
+    }
+}
+
+// มี "spec as name" อยู่แล้วหรือไม่ (ถ้ามี เขียน name ลง out)
+fn find_agg(q *Sql, spec *buf.Buf, out *buf.Buf) bool {
+    unsafe {
+        let a = buf.ptr((*q).aggs)
+        let n = buf.len((*q).aggs)
+        let sp = buf.ptr(spec)
+        let sn = buf.len(spec)
+        let i = 0
+        while i + sn + 4 <= n {
+            let start_ok = i == 0 or (i >= 2 and a[i - 2] == (44 as u8))
+            if start_ok and sys.eq_bytes(a + i, sn, sp, sn) and sys.eq_bytes(a + i + sn, 4, sys.sptr(" as "), 4) {
+                let s = i + sn + 4
+                let e = s
+                while e < n and a[e] != (44 as u8) { e += 1 }
+                buf.clear(out)
+                buf.bytes(out, a + s, e - s)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+// ---------- expressions (WHERE / HAVING) ----------
+
+fn clause_end(q *Sql) bool {
+    unsafe {
+        return at_end(q) or is_kw(q, "group") or is_kw(q, "having") or is_kw(q, "order") or is_kw(q, "limit") or is_kw(q, "offset") or is_kw(q, "join") or is_kw(q, "inner") or is_kw(q, "left") or is_kw(q, "on")
+    }
+}
+
+fn expr(q *Sql, aggs_ok bool) bool {
+    unsafe {
+        let depth = 0
+        while not (depth == 0 and clause_end(q)) {
+            if (*q).i >= ntok(q) { break }
+            let t = (*q).i
+            let k = tk(q, t)
+            if k == T_SYM() and is_sym(q, "(") {
+                depth += 1
+                emit(q, "(")
+                (*q).i += 1
+            } else if k == T_SYM() and is_sym(q, ")") {
+                if depth == 0 { break }
+                depth -= 1
+                emit(q, ")")
+                (*q).i += 1
+            } else if k == T_SYM() {
+                emit(q, " ")
+                emit_tok(q, t)
+                emit(q, " ")
+                (*q).i += 1
+            } else if k == T_NUM() {
+                emit_tok(q, t)
+                (*q).i += 1
+            } else if k == T_STR() {
+                literal(q, (*q).out)
+            } else if is_kw_at(q, t, "and") or is_kw_at(q, t, "or") or is_kw_at(q, t, "not") or is_kw_at(q, t, "in") or is_kw_at(q, t, "is") or is_kw_at(q, t, "null") or is_kw_at(q, t, "true") or is_kw_at(q, t, "false") {
+                emit(q, " ")
+                let lw = buf.make(8)
+                for j in 0..tl(q, t) { buf.byte(lw, lower(ts(q, t)[j] as i64)) }
+                buf.bytes((*q).out, buf.ptr(lw), buf.len(lw))
+                buf.free(lw)
+                emit(q, " ")
+                (*q).i += 1
+            } else if agg_name(q) > 0 {
+                if not aggs_ok { return fail(q, "aggregate functions are only allowed in SELECT, HAVING and ORDER BY") }
+                let nm = buf.make(16)
+                if not aggregate(q, nm, null as *u8, 0) {
+                    buf.free(nm)
+                    return false
+                }
+                buf.bytes((*q).out, buf.ptr(nm), buf.len(nm))
+                buf.free(nm)
+            } else if is_name(q, t) {
+                if not predicate(q) { return false }
+            } else {
+                return fail(q, "unexpected token in the condition")
+            }
+        }
+        return true
+    }
+}
+
+// column [NOT] LIKE 'p' | column [NOT] BETWEEN a AND b | column ... (ตัวที่เหลือส่งผ่าน)
+fn predicate(q *Sql) bool {
+    unsafe {
+        let col = buf.make(32)
+        if not column(q, col) {
+            buf.free(col)
+            return false
+        }
+        let neg = false
+        let save = (*q).i
+        if eat_kw(q, "not") { neg = true }
+        if eat_kw(q, "like") or eat_kw(q, "ilike") {
+            if (*q).i >= ntok(q) or tk(q, (*q).i) != T_STR() {
+                buf.free(col)
+                return fail(q, "LIKE needs a 'pattern'")
+            }
+            let pat = buf.make(32)
+            str_value(q, (*q).i, pat)
+            (*q).i += 1
+            let pp = buf.ptr(pat)
+            let pn = buf.len(pat)
+            let lead = pn > 0 and pp[0] == (37 as u8)
+            let trail = pn > 0 and pp[pn - 1] == (37 as u8)
+            let s = 0
+            let e = pn
+            if lead { s = 1 }
+            if trail and e > s { e -= 1 }
+            if neg { emit(q, "not ") }
+            emit(q, "(")
+            buf.bytes((*q).out, buf.ptr(col), buf.len(col))
+            if lead {
+                emit(q, " contains ")
+            } else if trail {
+                emit(q, " prefix ")
+            } else {
+                emit(q, " = ")
+            }
+            buf.jstr((*q).out, pp + s, e - s)
+            emit(q, ")")
+            buf.free(pat)
+            buf.free(col)
+            return true
+        }
+        if eat_kw(q, "between") {
+            let lo = buf.make(16)
+            let hi = buf.make(16)
+            let ok = literal(q, lo) and eat_kw(q, "and") and literal(q, hi)
+            if ok {
+                if neg { emit(q, "not ") }
+                emit(q, "(")
+                buf.bytes((*q).out, buf.ptr(col), buf.len(col))
+                emit(q, " >= ")
+                buf.bytes((*q).out, buf.ptr(lo), buf.len(lo))
+                emit(q, " and ")
+                buf.bytes((*q).out, buf.ptr(col), buf.len(col))
+                emit(q, " <= ")
+                buf.bytes((*q).out, buf.ptr(hi), buf.len(hi))
+                emit(q, ")")
+            }
+            buf.free(lo)
+            buf.free(hi)
+            buf.free(col)
+            if not ok { return fail(q, "expected BETWEEN <value> AND <value>") }
+            return true
+        }
+        (*q).i = save
+        emit(q, " ")
+        buf.bytes((*q).out, buf.ptr(col), buf.len(col))
+        emit(q, " ")
+        buf.free(col)
+        return true
+    }
+}
+
+// ---------- statements ----------
+
+fn table(q *Sql, out *buf.Buf) bool {
+    unsafe {
+        if not is_name(q, (*q).i) { return fail(q, "expected a table name") }
+        name_of(q, (*q).i, out)
+        (*q).i += 1
+        return true
+    }
+}
+
+// alias ที่ตามหลังชื่อ table ([AS] name) — คืน token index หรือ -1
+fn table_alias(q *Sql) i64 {
+    unsafe {
+        eat_kw(q, "as")
+        let t = (*q).i
+        if is_name(q, t) and not (is_kw_at(q, t, "where") or is_kw_at(q, t, "join") or is_kw_at(q, t, "inner") or is_kw_at(q, t, "left") or is_kw_at(q, t, "group") or is_kw_at(q, t, "order") or is_kw_at(q, t, "limit") or is_kw_at(q, t, "on") or is_kw_at(q, t, "having") or is_kw_at(q, t, "offset") or is_kw_at(q, t, "set") or is_kw_at(q, t, "values")) {
+            (*q).i += 1
+            return t
+        }
+        return -1
+    }
+}
+
+fn add_alias(q *Sql, t i64) {
+    unsafe {
+        vec.push64((*q).aliases, vec.get64((*q).start, t))
+        vec.push64((*q).aliases, vec.get64((*q).len, t))
+    }
+}
+
+fn select(q *Sql) bool {
+    unsafe {
+        // SELECT list: เก็บช่วง token ไว้ก่อน เพราะต้องรู้ alias ของ FROM/JOIN
+        let distinct = eat_kw(q, "distinct")
+        let list_start = (*q).i
+        let depth = 0
+        while (*q).i < ntok(q) and not (depth == 0 and is_kw(q, "from")) {
+            if is_sym(q, "(") { depth += 1 }
+            if is_sym(q, ")") { depth -= 1 }
+            (*q).i += 1
+        }
+        let list_end = (*q).i
+        if not eat_kw(q, "from") { return fail(q, "expected FROM") }
+        let tbl = buf.make(32)
+        if not table(q, tbl) { return false }
+        add_alias(q, (*q).i - 1)
+        let at = table_alias(q)
+        if at >= 0 { add_alias(q, at) }
+        // JOIN ... ON a.x = b.y
+        let joins = buf.make(64)
+        while is_kw(q, "join") or is_kw(q, "inner") or is_kw(q, "left") {
+            eat_kw(q, "inner")
+            eat_kw(q, "left")
+            eat_kw(q, "outer")
+            if not eat_kw(q, "join") { return fail(q, "expected JOIN") }
+            let jt = (*q).i
+            let jname = buf.make(32)
+            if not table(q, jname) { return false }
+            let ja = table_alias(q)
+            if ja < 0 { ja = jt }
+            if not eat_kw(q, "on") { return fail(q, "expected ON a.x = b.y after JOIN") }
+            // สองฝั่งของ ON: ฝั่งที่ขึ้นต้นด้วย alias ของ join นี้คือ remote
+            let l1 = (*q).i
+            let left = buf.make(32)
+            if not column(q, left) { return false }
+            if not eat_sym(q, "=") { return fail(q, "JOIN ... ON supports one equality: a.x = b.y") }
+            let l2 = (*q).i
+            let right = buf.make(32)
+            if not column(q, right) { return false }
+            let local = left
+            let remote = right
+            if tl(q, l1) == tl(q, ja) and sys.eq_bytes(ts(q, l1), tl(q, l1), ts(q, ja), tl(q, ja)) {
+                local = right
+                remote = left
+            }
+            // remote ต้องเป็น alias.field ของ join นี้ → ตัด alias ออก
+            let rp = buf.ptr(remote)
+            let rn = buf.len(remote)
+            let dot = 0
+            while dot < rn and rp[dot] != (46 as u8) { dot += 1 }
+            buf.text(joins, " join ")
+            buf.bytes(joins, buf.ptr(jname), buf.len(jname))
+            buf.text(joins, " on ")
+            buf.bytes(joins, buf.ptr(local), buf.len(local))
+            buf.text(joins, " = ")
+            if dot < rn { buf.bytes(joins, rp + dot + 1, rn - dot - 1) } else { buf.bytes(joins, rp, rn) }
+            buf.text(joins, " as ")
+            name_of(q, ja, joins)
+            if l2 < 0 { return false }
+        }
+        // WHERE
+        let where = buf.make(64)
+        if eat_kw(q, "where") {
+            let main = (*q).out
+            (*q).out = where
+            (*q).main_a = 1
+            let ok = expr(q, false)
+            (*q).main_a = -1
+            (*q).out = main
+            if not ok { return false }
+            if buf.len(where) == 0 { return fail(q, "expected a condition after WHERE") }
+        }
+        // GROUP BY
+        let groups = buf.make(32)
+        if eat_kw(q, "group") {
+            if not eat_kw(q, "by") { return fail(q, "expected BY after GROUP") }
+            while true {
+                if not column(q, groups) { return false }
+                if not eat_sym(q, ",") { break }
+                buf.text(groups, ", ")
+            }
+        }
+        // SELECT list → fields หรือ aggregates
+        let save = (*q).i
+        (*q).i = list_start
+        let fields = buf.make(32)
+        let star = false
+        let nplain = 0
+        while (*q).i < list_end {
+            if eat_sym(q, "*") {
+                star = true
+            } else if agg_name(q) > 0 {
+                let nm = buf.make(16)
+                // alias หลัง aggregate
+                let st = (*q).i
+                let d = 0
+                while (*q).i < list_end and not (d == 0 and is_sym(q, ",")) {
+                    if is_sym(q, "(") { d += 1 }
+                    if is_sym(q, ")") { d -= 1 }
+                    (*q).i += 1
+                }
+                let en = (*q).i
+                let ap = null as *u8
+                let an = 0
+                if en - st >= 2 and is_kw_at(q, en - 2, "as") and is_name(q, en - 1) {
+                    ap = ts(q, en - 1)
+                    an = tl(q, en - 1)
+                } else if en - st >= 2 and is_name(q, en - 1) and tk(q, en - 2) == T_SYM() and ts(q, en - 2)[0] == (41 as u8) {
+                    ap = ts(q, en - 1)
+                    an = tl(q, en - 1)
+                }
+                (*q).i = st
+                if not aggregate(q, nm, ap, an) { return false }
+                (*q).i = en
+                buf.free(nm)
+            } else if is_name(q, (*q).i) and (*q).i + 2 < list_end and is_sym_at(q, (*q).i + 1, ".") and not is_main_alias(q, (*q).i) {
+                // คอลัมน์ของตารางที่ join: ผลของ join คืนเป็น object ซ้อนทั้งก้อนอยู่แล้ว
+                (*q).i += 3
+                while (*q).i + 1 < list_end and is_sym(q, ".") { (*q).i += 2 }
+                if eat_kw(q, "as") { (*q).i += 1 } else if (*q).i < list_end and is_name(q, (*q).i) { (*q).i += 1 }
+            } else {
+                if nplain > 0 { buf.byte(fields, 44) }
+                if not column(q, fields) { return false }
+                nplain += 1
+                // ข้าม AS alias ของคอลัมน์ธรรมดา (DQL ใช้ชื่อเดิม)
+                if eat_kw(q, "as") { (*q).i += 1 } else if (*q).i < list_end and is_name(q, (*q).i) { (*q).i += 1 }
+            }
+            if (*q).i < list_end and not eat_sym(q, ",") { return fail(q, "expected ',' between selected columns") }
+        }
+        (*q).i = save
+        let aggregate_mode = (*q).nagg > 0 or buf.len(groups) > 0 or distinct
+        if distinct and buf.len(groups) == 0 { buf.bytes(groups, buf.ptr(fields), buf.len(fields)) }
+        // HAVING
+        let having = buf.make(32)
+        if eat_kw(q, "having") {
+            if not aggregate_mode { return fail(q, "HAVING needs GROUP BY or an aggregate") }
+            let main = (*q).out
+            (*q).out = having
+            let ok = expr(q, true)
+            (*q).out = main
+            if not ok { return false }
+        }
+        // ORDER BY (หนึ่งคอลัมน์)
+        let order = buf.make(32)
+        if eat_kw(q, "order") {
+            if not eat_kw(q, "by") { return fail(q, "expected BY after ORDER") }
+            if agg_name(q) > 0 {
+                if not aggregate(q, order, null as *u8, 0) { return false }
+            } else if not column(q, order) {
+                return false
+            }
+            if eat_kw(q, "desc") { buf.text(order, " desc") } else { eat_kw(q, "asc") }
+            if is_sym(q, ",") { return fail(q, "ORDER BY supports one column") }
+        }
+        // LIMIT / OFFSET
+        let limit = buf.make(16)
+        let offset = buf.make(16)
+        if eat_kw(q, "limit") {
+            if (*q).i >= ntok(q) or tk(q, (*q).i) != T_NUM() { return fail(q, "expected a number after LIMIT") }
+            emit_into(q, limit)
+            if eat_sym(q, ",") {
+                // LIMIT offset, count
+                buf.bytes(offset, buf.ptr(limit), buf.len(limit))
+                buf.clear(limit)
+                if (*q).i >= ntok(q) or tk(q, (*q).i) != T_NUM() { return fail(q, "expected a number after LIMIT m,") }
+                emit_into(q, limit)
+            }
+        }
+        if eat_kw(q, "offset") {
+            if (*q).i >= ntok(q) or tk(q, (*q).i) != T_NUM() { return fail(q, "expected a number after OFFSET") }
+            buf.clear(offset)
+            emit_into(q, offset)
+        }
+        if not at_end(q) { return fail(q, "unexpected text at the end of the query") }
+        // ---- DQL ----
+        if aggregate_mode {
+            emit(q, "aggregate ")
+            buf.bytes((*q).out, buf.ptr(tbl), buf.len(tbl))
+            if buf.len(where) > 0 {
+                emit(q, " where ")
+                buf.bytes((*q).out, buf.ptr(where), buf.len(where))
+            }
+            if buf.len(groups) > 0 {
+                emit(q, " group by ")
+                buf.bytes((*q).out, buf.ptr(groups), buf.len(groups))
+            }
+            if (*q).nagg > 0 {
+                emit(q, " compute ")
+                buf.bytes((*q).out, buf.ptr((*q).aggs), buf.len((*q).aggs))
+            }
+            if buf.len(having) > 0 {
+                emit(q, " having ")
+                buf.bytes((*q).out, buf.ptr(having), buf.len(having))
+            }
+        } else {
+            emit(q, "find ")
+            buf.bytes((*q).out, buf.ptr(tbl), buf.len(tbl))
+            if buf.len(where) > 0 {
+                emit(q, " where ")
+                buf.bytes((*q).out, buf.ptr(where), buf.len(where))
+            }
+            buf.bytes((*q).out, buf.ptr(joins), buf.len(joins))
+        }
+        if buf.len(order) > 0 {
+            emit(q, " order by ")
+            buf.bytes((*q).out, buf.ptr(order), buf.len(order))
+        }
+        if buf.len(limit) > 0 {
+            emit(q, " limit ")
+            buf.bytes((*q).out, buf.ptr(limit), buf.len(limit))
+        }
+        if buf.len(offset) > 0 {
+            emit(q, " offset ")
+            buf.bytes((*q).out, buf.ptr(offset), buf.len(offset))
+        }
+        if not aggregate_mode and not star and buf.len(fields) > 0 {
+            emit(q, " fields ")
+            buf.bytes((*q).out, buf.ptr(fields), buf.len(fields))
+        }
+        if aggregate_mode and buf.len(joins) > 0 { return fail(q, "JOIN with GROUP BY or aggregates is not supported yet") }
+        return true
+    }
+}
+
+fn emit_into(q *Sql, out *buf.Buf) {
+    unsafe {
+        buf.bytes(out, ts(q, (*q).i), tl(q, (*q).i))
+        (*q).i += 1
+    }
+}
+
+fn insert(q *Sql) bool {
+    unsafe {
+        if not eat_kw(q, "into") { return fail(q, "expected INTO") }
+        let tbl = buf.make(32)
+        if not table(q, tbl) { return false }
+        if not eat_sym(q, "(") { return fail(q, "INSERT needs a column list: INSERT INTO t (a, b) VALUES (1, 'x')") }
+        let cols = vec.new64(8)
+        while true {
+            if not is_name(q, (*q).i) { return fail(q, "expected a column name") }
+            vec.push64(cols, (*q).i)
+            (*q).i += 1
+            if not eat_sym(q, ",") { break }
+        }
+        if not eat_sym(q, ")") { return fail(q, "expected ')' after the column list") }
+        if not eat_kw(q, "values") { return fail(q, "expected VALUES") }
+        let docs = buf.make(128)
+        let rows = 0
+        while true {
+            if not eat_sym(q, "(") { return fail(q, "expected '(' before the values") }
+            if rows > 0 { buf.byte(docs, 44) }
+            buf.byte(docs, 123)
+            for k in 0..vec.len64(cols) {
+                if k > 0 {
+                    if not eat_sym(q, ",") { return fail(q, "fewer values than columns") }
+                    buf.byte(docs, 44)
+                }
+                let ct = vec.get64(cols, k)
+                let nm = buf.make(16)
+                if tk(q, ct) == T_QID() { buf.bytes(nm, ts(q, ct) + 1, tl(q, ct) - 2) } else { buf.bytes(nm, ts(q, ct), tl(q, ct)) }
+                buf.jstr(docs, buf.ptr(nm), buf.len(nm))
+                buf.free(nm)
+                buf.byte(docs, 58)
+                if not literal(q, docs) { return false }
+            }
+            if not eat_sym(q, ")") { return fail(q, "more values than columns") }
+            buf.byte(docs, 125)
+            rows += 1
+            if not eat_sym(q, ",") { break }
+        }
+        if not at_end(q) { return fail(q, "unexpected text after VALUES") }
+        emit(q, "insert ")
+        buf.bytes((*q).out, buf.ptr(tbl), buf.len(tbl))
+        emit(q, " ")
+        if rows > 1 { emit(q, "[") }
+        buf.bytes((*q).out, buf.ptr(docs), buf.len(docs))
+        if rows > 1 { emit(q, "]") }
+        return true
+    }
+}
+
+fn update(q *Sql) bool {
+    unsafe {
+        let tbl = buf.make(32)
+        if not table(q, tbl) { return false }
+        add_alias(q, (*q).i - 1)
+        let at = table_alias(q)
+        if at >= 0 { add_alias(q, at) }
+        if not eat_kw(q, "set") { return fail(q, "expected SET") }
+        let doc = buf.make(64)
+        buf.byte(doc, 123)
+        let k = 0
+        while true {
+            if k > 0 { buf.byte(doc, 44) }
+            let col = buf.make(16)
+            if not column(q, col) { return false }
+            let cp = buf.ptr(col)
+            let cn = buf.len(col)
+            if cn >= 2 and cp[0] == (96 as u8) { buf.jstr(doc, cp + 1, cn - 2) } else { buf.jstr(doc, cp, cn) }
+            buf.free(col)
+            buf.byte(doc, 58)
+            if not eat_sym(q, "=") { return fail(q, "expected '=' in SET") }
+            let vt = (*q).i
+            let lit_tok = vt < ntok(q) and (tk(q, vt) == T_NUM() or tk(q, vt) == T_STR() or word_is_value(q, vt))
+            let after = vt + 1
+            let ends = after >= ntok(q) or is_sym_at(q, after, ",") or is_kw_at(q, after, "where") or is_sym_at(q, after, ";")
+            if not lit_tok or not ends { return fail(q, "SET supports literal values only (no expressions such as a = a + 1)") }
+            if not literal(q, doc) { return false }
+            k += 1
+            if not eat_sym(q, ",") { break }
+        }
+        buf.byte(doc, 125)
+        let where = buf.make(32)
+        if eat_kw(q, "where") {
+            let main = (*q).out
+            (*q).out = where
+            (*q).main_a = 1
+            let ok = expr(q, false)
+            (*q).main_a = -1
+            (*q).out = main
+            if not ok { return false }
+            if buf.len(where) == 0 { return fail(q, "expected a condition after WHERE") }
+        }
+        if not at_end(q) { return fail(q, "unexpected text at the end of UPDATE") }
+        emit(q, "update ")
+        buf.bytes((*q).out, buf.ptr(tbl), buf.len(tbl))
+        emit(q, " where ")
+        if buf.len(where) > 0 { buf.bytes((*q).out, buf.ptr(where), buf.len(where)) } else { emit(q, "id > 0") }
+        emit(q, " set ")
+        buf.bytes((*q).out, buf.ptr(doc), buf.len(doc))
+        return true
+    }
+}
+
+fn delete(q *Sql) bool {
+    unsafe {
+        if not eat_kw(q, "from") { return fail(q, "expected FROM") }
+        let tbl = buf.make(32)
+        if not table(q, tbl) { return false }
+        add_alias(q, (*q).i - 1)
+        let at = table_alias(q)
+        if at >= 0 { add_alias(q, at) }
+        let where = buf.make(32)
+        if eat_kw(q, "where") {
+            let main = (*q).out
+            (*q).out = where
+            (*q).main_a = 1
+            let ok = expr(q, false)
+            (*q).main_a = -1
+            (*q).out = main
+            if not ok { return false }
+            if buf.len(where) == 0 { return fail(q, "expected a condition after WHERE") }
+        }
+        if not at_end(q) { return fail(q, "unexpected text at the end of DELETE") }
+        emit(q, "delete ")
+        buf.bytes((*q).out, buf.ptr(tbl), buf.len(tbl))
+        emit(q, " where ")
+        if buf.len(where) > 0 { buf.bytes((*q).out, buf.ptr(where), buf.len(where)) } else { emit(q, "id > 0") }
+        return true
+    }
+}
+
+// ---------- entry ----------
+
+// เป็น SQL หรือไม่ (ดูจากโครงสร้าง ไม่ชนกับ DQL ที่ขึ้นต้นด้วยคำเดียวกัน)
+fn looks_like_sql(p *u8, n i64) bool {
+    unsafe {
+        let q = make(p, n)
+        let ok = lex(q)
+        let r = false
+        if ok and ntok(q) >= 2 {
+            if is_kw_at(q, 0, "select") {
+                // ต้องมี FROM ระดับบนสุดหลังรายการอย่างน้อยหนึ่งตัว
+                let depth = 0
+                for t in 1..ntok(q) {
+                    if tk(q, t) == T_SYM() and ts(q, t)[0] == (40 as u8) { depth += 1 }
+                    if tk(q, t) == T_SYM() and ts(q, t)[0] == (41 as u8) { depth -= 1 }
+                    if depth == 0 and t >= 2 and is_kw_at(q, t, "from") { r = true }
+                }
+            }
+            if is_kw_at(q, 0, "insert") and is_kw_at(q, 1, "into") and ntok(q) > 3 and tk(q, 3) == T_SYM() and ts(q, 3)[0] == (40 as u8) { r = true }
+            if is_kw_at(q, 0, "update") and ntok(q) > 4 and is_kw_at(q, 2, "set") and is_name(q, 3) and tk(q, 4) == T_SYM() and ts(q, 4)[0] != (123 as u8) { r = true }
+            if is_kw_at(q, 0, "update") and ntok(q) > 5 and is_kw_at(q, 3, "set") and is_name(q, 4) { r = true }
+            if is_kw_at(q, 0, "delete") and is_kw_at(q, 1, "from") { r = true }
+            if is_kw_at(q, 0, "create") and is_kw_at(q, 1, "index") and ntok(q) > 3 and is_kw_at(q, 3, "on") { r = true }
+            if is_kw_at(q, 0, "create") and is_kw_at(q, 1, "table") { r = true }
+            if is_kw_at(q, 0, "drop") and is_kw_at(q, 1, "table") { r = true }
+        }
+        destroy(q)
+        return r
+    }
+}
+
+fn make(p *u8, n i64) *Sql {
+    unsafe {
+        let q = sys.alloc(96) as *Sql
+        *q = Sql(p, n, vec.new64(32), vec.new64(32), vec.new64(32), 0, buf.make(128), buf.make(64), vec.new64(4), -1, buf.make(32), 0)
+        return q
+    }
+}
+
+fn destroy(q *Sql) {
+    unsafe {
+        vec.free64((*q).kind)
+        vec.free64((*q).start)
+        vec.free64((*q).len)
+        vec.free64((*q).aliases)
+        buf.free((*q).out)
+        buf.free((*q).err)
+        buf.free((*q).aggs)
+        sys.release(q as *u8)
+    }
+}
+
+// แปล SQL ใน p[0..n] เป็น DQL ลง out; ถ้าผิดพลาดเขียนข้อความลง err แล้วคืน false
+fn translate(p *u8, n i64, out *buf.Buf, err *buf.Buf) bool {
+    unsafe {
+        let q = make(p, n)
+        let ok = lex(q)
+        if ok {
+            if eat_kw(q, "select") {
+                ok = select(q)
+            } else if eat_kw(q, "insert") {
+                ok = insert(q)
+            } else if eat_kw(q, "update") {
+                ok = update(q)
+            } else if eat_kw(q, "delete") {
+                ok = delete(q)
+            } else if eat_kw(q, "create") {
+                if eat_kw(q, "table") {
+                    ok = fail(q, "CREATE TABLE is not needed: collections are created by the first INSERT and have no fixed schema")
+                } else {
+                    eat_kw(q, "unique")
+                    eat_kw(q, "index")
+                    if is_name(q, (*q).i) and not is_kw(q, "on") { (*q).i += 1 }
+                    if not eat_kw(q, "on") {
+                        ok = fail(q, "expected CREATE INDEX name ON table (column)")
+                    } else {
+                        let tbl = buf.make(32)
+                        ok = table(q, tbl) and eat_sym(q, "(")
+                        if ok {
+                            emit(q, "index ")
+                            buf.bytes((*q).out, buf.ptr(tbl), buf.len(tbl))
+                            emit(q, " ")
+                            ok = column(q, (*q).out) and eat_sym(q, ")") and at_end(q)
+                            if not ok { fail(q, "expected CREATE INDEX name ON table (column)") }
+                        }
+                    }
+                }
+            } else if eat_kw(q, "drop") and eat_kw(q, "table") {
+                eat_kw(q, "if")
+                eat_kw(q, "exists")
+                emit(q, "drop ")
+                ok = table(q, (*q).out) and at_end(q)
+            } else {
+                ok = fail(q, "unsupported SQL statement")
+            }
+        }
+        if ok { buf.bytes(out, buf.ptr((*q).out), buf.len((*q).out)) } else { buf.bytes(err, buf.ptr((*q).err), buf.len((*q).err)) }
+        destroy(q)
+        return ok
+    }
+}

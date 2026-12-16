@@ -16,6 +16,7 @@ use engine
 use index
 use conn
 use help
+use sql
 
 struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64 }
 
@@ -1271,13 +1272,13 @@ fn cmd_aggregate(db *DB, cmd *query.Cmd, out *buf.Buf) {
         if unknown > 0 { buf.byte(warn, 93) }
         sys.runlock((*c).lock)
         // having / order by / limit บนผลลัพธ์
-        let tb = null as *u64
-        if (*cmd).having != null {
-            engine.bind((*cmd).having, t)
-            tb = engine.select((*cmd).having, t)
-        } else {
-            tb = engine.select(p, t)
-        }
+        // having ใช้ plan ของตัวเอง (plan ของ where ผูกกับคอลัมน์ของ collection หลัก ห้ามใช้กับผลลัพธ์)
+        let hp = (*cmd).having
+        let own = hp == null
+        if own { hp = query.plan_make() }
+        engine.bind(hp, t)
+        let tb = engine.select(hp, t)
+        if own { query.plan_free(hp) }
         let tn = (*t).n
         let total = engine.bits_count(tb, vec.words(tn))
         let limit = (*cmd).limit
@@ -2607,6 +2608,29 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
     unsafe {
         let t0 = sys.now_us()
         let start = buf.len(out)
+        // SQL → DQL (คำสั่งที่ถูกเก็บใน WAL / transaction เป็น DQL ที่แปลแล้ว)
+        let dql = null as *buf.Buf
+        if sql.looks_like_sql(p, n) {
+            dql = buf.make(n + 64)
+            let serr = buf.make(64)
+            if not sql.translate(p, n, dql, serr) {
+                fail(out, "SQL error")
+                buf.text(out, ",\"detail\":")
+                buf.jstr(out, buf.ptr(serr), buf.len(serr))
+                hint_begin(out)
+                buf.text(out, "supported: SELECT ... FROM ... [JOIN ... ON a.x = b.y] [WHERE] [GROUP BY] [HAVING] [ORDER BY one column] [LIMIT/OFFSET], INSERT INTO t (cols) VALUES (...), UPDATE t SET a = literal [WHERE], DELETE FROM t [WHERE], CREATE INDEX i ON t (col); or use DQL (send 'help')")
+                hint_end(out)
+                buf.text(out, ",\"took_us\":")
+                buf.num(out, sys.now_us() - t0)
+                buf.byte(out, 125)
+                buf.free(serr)
+                buf.free(dql)
+                return false
+            }
+            buf.free(serr)
+            p = buf.ptr(dql)
+            n = buf.len(dql)
+        }
         let cmd = query.cmd_make(p, n)
         if not query.parse(cmd) {
             fail(out, "syntax error")
@@ -2655,7 +2679,7 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             if k == query.UPDATE() { cmd_update(db, cmd, out) }
             if k == query.DELETE() { cmd_delete(db, cmd, out) }
             if buf.len(out) > mark + 6 and (buf.ptr(out))[mark + 6] == (116 as u8) {
-                tx_queue(cn, p, n)
+                tx_queue(cn, (*cmd).text, (*cmd).tlen)
                 buf.text(out, ",\"position\":")
                 buf.num(out, (*cn).txn)
             }
@@ -2694,6 +2718,11 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             }
         }
         query.cmd_free(cmd)
+        if dql != null {
+            buf.text(out, ",\"dql\":")
+            buf.jstr(out, buf.ptr(dql), buf.len(dql))
+            buf.free(dql)
+        }
         buf.text(out, ",\"took_us\":")
         buf.num(out, sys.now_us() - t0)
         buf.byte(out, 125)
