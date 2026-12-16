@@ -16,12 +16,14 @@ use ckpt
 use query
 use engine
 use par
+use hash
 use index
 use conn
 use help
 use sql
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64; cklk *u8; ckpause i64; qpool i64 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64; cklk *u8; ckpause i64; qpool i64; repair i64; check i64 }
+// repair = ตัด WAL ที่ checksum ผิดทิ้ง (--repair) · check = devdb check: อ่านอย่างเดียว ไม่แก้ไฟล์
 // qpool = pool ของ thread สำหรับ scan แบบขนาน (engine.pool_start) 0 = ปิด
 // cklk = ให้ checkpoint/compact ทำทีละครั้ง · ckpause = เวลาที่การเขียนต้องรอใน checkpoint ล่าสุด (µs)
 // wbase = lsn ที่ต้นไฟล์ WAL ปัจจุบัน · wbytes = ไบต์ที่เขียนลง WAL หลัง checkpoint ล่าสุด
@@ -34,8 +36,8 @@ struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; 
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(296) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0, sys.lock_new(), 0, 0)
+        let d = sys.alloc(312) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0, sys.lock_new(), 0, 0, 0, 0)
         return d
     }
 }
@@ -234,19 +236,37 @@ fn log_entry(db *DB, p *u8, n i64, flatten bool) {
             sys.wunlock((*db).walk)
             return
         }
-        let line = sys.alloc(n + 1)
+        // แต่ละบรรทัด (ก้อน transaction มีหลายบรรทัด) = "~HHHHHHHH " + ข้อความ + newline
+        let flat = sys.alloc(n + 1)
+        let nl = 1
         for i in 0..n {
             let ch = p[i]
-            if flatten and (ch == (10 as u8) or ch == (13 as u8)) { line[i] = 32 as u8 } else { line[i] = ch }
+            if flatten and (ch == (10 as u8) or ch == (13 as u8)) { flat[i] = 32 as u8 } else { flat[i] = ch }
+            if flat[i] == (10 as u8) { nl += 1 }
         }
-        line[n] = 10 as u8
+        let line = sys.alloc(n + nl * 11 + 1)
+        let o = 0
+        let a = 0
+        while a <= n {
+            let e = a
+            while e < n and flat[e] != (10 as u8) { e += 1 }
+            hash.prefix(line + o, flat + a, e - a)
+            o += 10
+            sys.copy(line + o, flat + a, e - a)
+            o += e - a
+            line[o] = 10 as u8
+            o += 1
+            a = e + 1
+        }
+        sys.release(flat)
+        let total = o
         sys.wlock((*db).walk)
         // replication: ส่งตามลำดับเดียวกับ WAL (ถือ walk lock อยู่)
-        for i in 0..vec.len64((*db).replicas) { conn.push_line(vec.get64((*db).replicas, i) as *conn.Conn, line, n + 1) }
+        for i in 0..vec.len64((*db).replicas) { conn.push_line(vec.get64((*db).replicas, i) as *conn.Conn, line, total) }
         (*db).lsn += 1
         if (*db).wal >= 0 {
-            sys.fwrite_all((*db).wal as i32, line, n + 1)
-            (*db).wbytes += n + 1
+            sys.fwrite_all((*db).wal as i32, line, total)
+            (*db).wbytes += total
             (*db).dirty = 1
             (*db).writes += 1
             if (*db).sync == 2 {
@@ -417,15 +437,17 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
         let main = path(db, "")
         let tmp = path(db, ".tmp")
         let old = path(db, ".old")
-        if not file_exists(main) {
-            if file_exists(tmp) {
-                sys.rename(tmp, main)
-            } else if file_exists(old) {
-                sys.rename(old, main)
+        if (*db).check == 0 {
+            if not file_exists(main) {
+                if file_exists(tmp) {
+                    sys.rename(tmp, main)
+                } else if file_exists(old) {
+                    sys.rename(old, main)
+                }
             }
+            sys.unlink(tmp)
+            sys.unlink(old)
         }
-        sys.unlink(tmp)
-        sys.unlink(old)
         let replayed = 0
         let fd = sys.fopen_read(main)
         if fd >= (0 as i32) {
@@ -443,36 +465,60 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
             let s = 0
             let txstart = -1
             let txlines = vec.new64(16)
+            let stop = false
             for i in 0..got {
-                if data[i] == (10 as u8) {
-                    if i > s {
-                        let len = i - s
-                        if data[s] == (35 as u8) {
+                if not stop and data[i] == (10 as u8) {
+                    let off = 0
+                    if i > s { off = hash.unwrap(data + s, i - s) }
+                    if off < 0 {
+                        // checksum ผิด: บรรทัดสุดท้าย = เขียนค้าง (ตัดทิ้งเหมือนเดิม) · กลางไฟล์ = ไฟล์เสียหาย
+                        let later = false
+                        let x = i + 1
+                        while x < got and not later {
+                            if data[x] == (10 as u8) { later = true }
+                            x += 1
+                        }
+                        if later {
+                            sys.err("devdb: the WAL is damaged (checksum mismatch at byte ")
+                            let mb = buf.make(32)
+                            buf.num(mb, s)
+                            sys.stderr_write(buf.ptr(mb), buf.len(mb))
+                            buf.free(mb)
+                            if (*db).repair == 0 {
+                                sys.die(")\nrestore a backup, or start with --repair to drop the log from that point on")
+                            }
+                            sys.err("); --repair: dropping the log from that point on\n")
+                        }
+                        stop = true
+                    } else if i > s {
+                        let b0 = s + off
+                        let len = i - s - off
+                        if data[b0] == (35 as u8) {
                             // "#epoch E" (leader) / "#repl E L" (replica: ตำแหน่งใน log ของ leader)
                             let a: i64 = 0
                             let b: i64 = 0
-                            if len > 6 and sys.eq_bytes(data + s, 6, sys.sptr("#epoch"), 6) {
+                            if len > 6 and sys.eq_bytes(data + b0, 6, sys.sptr("#epoch"), 6) {
                                 // "#epoch E" หรือ "#epoch E L" (checkpoint อัตโนมัติ: log เริ่มที่ตำแหน่ง L)
-                                mark_nums(data + s, len, 6, &a, &b)
+                                mark_nums(data + b0, len, 6, &a, &b)
                                 (*db).epoch = a
                                 (*db).lsn = b
                                 (*db).wbase = b
                             }
-                            if len > 5 and sys.eq_bytes(data + s, 5, sys.sptr("#repl"), 5) {
-                                mark_nums(data + s, len, 5, &a, &b)
+                            if len > 5 and sys.eq_bytes(data + b0, 5, sys.sptr("#repl"), 5) {
+                                mark_nums(data + b0, len, 5, &a, &b)
                                 (*db).epoch = a
                                 (*db).lsn = b
                             }
                             // "#ckpt": สถานะก่อนบรรทัดนี้อยู่ใน devdb-<epoch>.ckpt
-                            if len >= 5 and sys.eq_bytes(data + s, 5, sys.sptr("#ckpt"), 5) {
-                                mark_nums(data + s, len, 5, &a, &b)
+                            if len >= 5 and sys.eq_bytes(data + b0, 5, sys.sptr("#ckpt"), 5) {
+                                mark_nums(data + b0, len, 5, &a, &b)
                                 if a == 0 { a = (*db).epoch }
                                 ckpt_open(db, a)
                             }
-                        } else if len == 5 and sys.eq_bytes(data + s, 5, sys.sptr("begin"), 5) {
+                        } else if len == 5 and sys.eq_bytes(data + b0, 5, sys.sptr("begin"), 5) {
                             txstart = s
                             vec.clear64(txlines)
-                        } else if len == 6 and txstart >= 0 and sys.eq_bytes(data + s, 6, sys.sptr("commit"), 6) {
+                        } else if len == 6 and txstart >= 0 and sys.eq_bytes(data + b0, 6, sys.sptr("commit"), 6) {
                             let k = 0
                             while k < vec.len64(txlines) {
                                 buf.clear(out)
@@ -483,16 +529,17 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                             (*db).lsn += 1
                             txstart = -1
                         } else if txstart >= 0 {
-                            vec.push64(txlines, s)
+                            vec.push64(txlines, b0)
                             vec.push64(txlines, len)
                         } else {
                             buf.clear(out)
-                            run(db, null as *conn.Conn, data + s, len, out)
+                            run(db, null as *conn.Conn, data + b0, len, out)
                             replayed += 1
                             (*db).lsn += 1
                         }
                     }
-                    s = i + 1
+
+                    if not stop { s = i + 1 }
                 }
             }
             // transaction ที่ไม่มี commit (เครื่องล่มกลางการเขียน) → ตัดทิ้งทั้งก้อน
@@ -503,10 +550,17 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
             (*db).logging = 1
             // บรรทัดสุดท้ายที่ไม่มี newline = เขียนค้างตอนเครื่องล่ม → ตัดทิ้ง ไม่ให้ต่อกับคำสั่งใหม่
             if s < got {
-                sys.truncate(main, s)
+                if (*db).check == 0 { sys.truncate(main, s) }
                 (*db).torn = got - s
             }
             (*db).wbytes = s
+        }
+        if (*db).check != 0 {
+            // devdb check: ไม่เปิด WAL เพื่อเขียน ไม่แก้ไฟล์ใด ๆ
+            sys.release(main)
+            sys.release(tmp)
+            sys.release(old)
+            return replayed
         }
         let fresh = not file_exists(main)
         (*db).wal = sys.fopen_append(main) as i64
@@ -3618,12 +3672,16 @@ fn cmd_replicate(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
                 let i = 0
                 while i < got {
                     if data[i] == (10 as u8) {
-                        let len = i - s0
-                        if rec == want_l and not intx and len > 0 and data[s0] != (35 as u8) and from == got { from = s0 }
-                        if len > 0 and data[s0] != (35 as u8) {
-                            if len == 5 and sys.eq_bytes(data + s0, 5, sys.sptr("begin"), 5) {
+                        let off = 0
+                        if i > s0 { off = hash.unwrap(data + s0, i - s0) }
+                        if off < 0 { off = 0 }
+                        let c0 = s0 + off
+                        let len = i - c0
+                        if rec == want_l and not intx and len > 0 and data[c0] != (35 as u8) and from == got { from = s0 }
+                        if len > 0 and data[c0] != (35 as u8) {
+                            if len == 5 and sys.eq_bytes(data + c0, 5, sys.sptr("begin"), 5) {
                                 intx = true
-                            } else if len == 6 and intx and sys.eq_bytes(data + s0, 6, sys.sptr("commit"), 6) {
+                            } else if len == 6 and intx and sys.eq_bytes(data + c0, 6, sys.sptr("commit"), 6) {
                                 intx = false
                                 rec += 1
                             } else if not intx {

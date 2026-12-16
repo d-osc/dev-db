@@ -1,0 +1,118 @@
+// hash.dev — checksum สำหรับตรวจข้อมูลเสียหายบนดิสก์ (WAL ทีละบรรทัด และ checkpoint ทั้งไฟล์)
+//
+// hash 64 บิตแบบทีละ word (8 ไบต์) จึงเร็วพอสำหรับไฟล์หลาย GB และผลไม่ขึ้นกับว่าเขียน/อ่านเป็นก้อนขนาดเท่าไร
+// (ไม่ใช่ hash เชิงความปลอดภัย ใช้ตรวจบิตเพี้ยน ไฟล์ขาด หรือข้อมูลถูกเขียนทับเท่านั้น)
+use "os/sys"
+
+struct H { h u64; acc u64; an i64; total i64 }
+
+fn K() u64 { return 2685821657736338717 as u64 }
+
+fn make() *H {
+    unsafe {
+        let s = sys.alloc(32) as *H
+        *s = H(1469598103934665603 as u64, 0 as u64, 0, 0)
+        return s
+    }
+}
+
+fn mix(h u64, w u64) u64 {
+    unsafe {
+        let x = (h ^ w) * K()
+        return x ^ (x >> (32 as u64))
+    }
+}
+
+fn update(s *H, p *u8, n i64) {
+    unsafe {
+        let i = 0
+        let h = (*s).h
+        let acc = (*s).acc
+        let an = (*s).an
+        // เติม word ที่ค้างจากรอบก่อนให้ครบก่อน
+        while an > 0 and i < n {
+            acc = acc | ((p[i] as u64) << ((an * 8) as u64))
+            an += 1
+            i += 1
+            if an == 8 {
+                h = mix(h, acc)
+                acc = 0 as u64
+                an = 0
+            }
+        }
+        while i + 8 <= n {
+            let w: u64 = 0
+            sys.copy((&w) as *u8, p + i, 8)
+            h = mix(h, w)
+            i += 8
+        }
+        while i < n {
+            acc = acc | ((p[i] as u64) << ((an * 8) as u64))
+            an += 1
+            i += 1
+        }
+        (*s).h = h
+        (*s).acc = acc
+        (*s).an = an
+        (*s).total += n
+    }
+}
+
+fn final(s *H) i64 {
+    unsafe {
+        let h = (*s).h
+        if (*s).an > 0 { h = mix(h, (*s).acc ^ (((*s).an as u64) << (56 as u64))) }
+        h = mix(h, (*s).total as u64)
+        return h as i64
+    }
+}
+
+// checksum 32 บิตของข้อความหนึ่งก้อน (บรรทัดของ WAL)
+fn of32(p *u8, n i64) i64 {
+    unsafe {
+        let s = H(1469598103934665603 as u64, 0 as u64, 0, 0)
+        update(&s, p, n)
+        let h = final(&s) as u64
+        return ((h ^ (h >> (32 as u64))) & (4294967295 as u64)) as i64
+    }
+}
+
+fn hexval(c i64) i64 {
+    unsafe {
+        if c >= 48 and c <= 57 { return c - 48 }
+        if c >= 97 and c <= 102 { return c - 87 }
+        return -1
+    }
+}
+
+// บรรทัด "~HHHHHHHH <ข้อความ>": คืนตำแหน่งเริ่มของข้อความ (10) ถ้า checksum ถูก, -1 ถ้าผิด
+// บรรทัดที่ไม่มีคำนำหน้า (WAL รุ่นเก่า, snapshot, marker) คืน 0
+fn unwrap(p *u8, n i64) i64 {
+    unsafe {
+        if n < 10 or p[0] != (126 as u8) or p[9] != (32 as u8) { return 0 }
+        let want = 0
+        for i in 1..9 {
+            let v = hexval(p[i] as i64)
+            if v < 0 { return -1 }
+            want = want * 16 + v
+        }
+        if of32(p + 10, n - 10) != want { return -1 }
+        return 10
+    }
+}
+
+// เขียน "~HHHHHHHH " ของข้อความ p[0..n) ลง dst (10 ไบต์)
+fn prefix(dst *u8, p *u8, n i64) {
+    unsafe {
+        let h = of32(p, n)
+        let digits = sys.sptr("0123456789abcdef")
+        dst[0] = 126 as u8
+        let k = 8
+        while k >= 1 {
+            dst[k] = digits[h & 15]
+            h = h >> 4
+            k -= 1
+        }
+        dst[9] = 32 as u8
+    }
+}

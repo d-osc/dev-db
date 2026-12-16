@@ -12,6 +12,7 @@ use strmap
 use conn
 use exec
 use stream
+use hash
 
 fn reset_all(db *exec.DB) {
     unsafe {
@@ -128,7 +129,17 @@ fn follow(db *exec.DB, o *stream.Opts) i64 {
                     if p[i] == (10 as u8) {
                         let lp = p + st
                         let ln = i - st
-                        if ln > 0 {
+                        let off = 0
+                        if ln > 0 { off = hash.unwrap(lp, ln) }
+                        if off < 0 {
+                            sys.err("devdb replica: a log line from the leader failed its checksum; reconnecting\n")
+                            fatal = true
+                            ln = 0
+                        } else {
+                            lp = lp + off
+                            ln = ln - off
+                        }
+                        if ln > 0 and not fatal {
                             buf.clear(out)
                             if lp[0] == (123 as u8) {
                                 // คำตอบควบคุมจาก leader

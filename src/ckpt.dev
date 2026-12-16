@@ -9,13 +9,13 @@
 // ตอนโหลด: ภาพ + fixup = สถานะตอนจบ checkpoint พอดี แล้วสร้างข้อมูลที่คำนวณได้ใหม่ (live, cnt, posting list ของค่า,
 //   full-text ของแถวที่ถูกแตะ, sorted index)
 //
-// รูปแบบไฟล์ (ตัวเลข = i64 little-endian, ข้อความ = ความยาว + ไบต์): "DEVDBCK3" แล้วตามด้วย record
+// รูปแบบไฟล์ (ตัวเลข = i64 little-endian, ข้อความ = ความยาว + ไบต์): "DEVDBCK4" แล้วตามด้วย record
 //   1 IMAGE  name n ncols [name hidden has_index nkids kids[] has_f]* alive[words(n)] tdirty[n]
 //            [tag[n] val[n] (fval[n]) dict]* dict(token) [nrows rows(u32)[]]*   (แทน collection ชื่อเดียวกันที่มีอยู่)
 //   2 FIXUP  name n ncols [name hidden has_index nkids kids[] has_f from to (str)*]* token_from token_to (str)*
 //            m rows[m] alive(u8)[m] [tag(u8)[m] val[m] (fval[m])]*
 //   3 DROP   name
-//   0 END
+//   0 END  ตามด้วย checksum 8 ไบต์ของทุกไบต์ก่อนหน้า (รุ่น DEVDBCK4)
 //   dict = k offs[k] lens[k] hs[k] arena_len arena (ตาราง slot สร้างใหม่จาก hs ตอนโหลด)
 use "os/sys"
 use buf
@@ -23,12 +23,13 @@ use vec
 use strmap
 use store
 use page
+use hash
 
 fn CHUNK() i64 { return 4194304 }
 
 // ---------- เขียน ----------
 
-struct W { fd i32; b *buf.Buf; ok i64 }
+struct W { fd i32; b *buf.Buf; ok i64; hs *hash.H }
 
 fn w_flush(w *W) {
     unsafe {
@@ -41,6 +42,7 @@ fn w_flush(w *W) {
 
 fn w_bytes(w *W, p *u8, n i64) {
     unsafe {
+        hash.update((*w).hs, p, n)
         if n >= 65536 {
             w_flush(w)
             if not sys.fwrite_all((*w).fd, p, n) { (*w).ok = 0 }
@@ -83,11 +85,11 @@ fn begin(path *u8, pathn i64) *Ck {
             sys.release(tmp)
             return null as *Ck
         }
-        let w = sys.alloc(24) as *W
-        *w = W(fd, buf.make(1 << 20), 1)
+        let w = sys.alloc(32) as *W
+        *w = W(fd, buf.make(1 << 20), 1, hash.make())
         let ck = sys.alloc(40) as *Ck
         *ck = Ck(w, tmp, sys.cstr(path, pathn), vec.new64(8), sys.alloc(CHUNK()))
-        w_bytes(w, sys.sptr("DEVDBCK3"), 8)
+        w_bytes(w, sys.sptr("DEVDBCK4"), 8)
         return ck
     }
 }
@@ -101,6 +103,7 @@ fn ck_free(ck *Ck) {
         }
         vec.free64((*ck).ccs)
         buf.free((*(*ck).w).b)
+        sys.release((*(*ck).w).hs as *u8)
         sys.release((*ck).w as *u8)
         sys.release((*ck).cb)
         sys.release((*ck).tmp)
@@ -442,7 +445,10 @@ fn finish(ck *Ck) bool {
     unsafe {
         let w = (*ck).w
         w_num(w, 0)
+        // checksum ของทุกไบต์ก่อนหน้า (ตัวมันเองไม่ถูกนับ)
+        let sum = hash.final((*w).hs)
         w_flush(w)
+        if not sys.fwrite_all((*w).fd, (&sum) as *u8, 8) { (*w).ok = 0 }
         let ok = (*w).ok != 0
         sys.fsync((*w).fd)
         sys.fclose((*w).fd)
@@ -473,9 +479,16 @@ fn write(path *u8, pathn i64, colls *vec.V64, nc i64) bool {
 
 // ---------- อ่าน ----------
 
-struct R { fd i32; b *u8; pos i64; len i64; ok i64 }
+struct R { fd i32; b *u8; pos i64; len i64; ok i64; hs *hash.H }
 
 fn r_bytes(r *R, dst *u8, n i64) {
+    unsafe {
+        r_raw(r, dst, n)
+        hash.update((*r).hs, dst, n)
+    }
+}
+
+fn r_raw(r *R, dst *u8, n i64) {
     unsafe {
         let got = 0
         while got < n and (*r).ok != 0 {
@@ -804,13 +817,23 @@ fn load(path *u8, pg *page.Pager, out *vec.V64, err *buf.Buf) bool {
             buf.text(err, "cannot open the checkpoint file")
             return false
         }
-        let r = sys.alloc(40) as *R
-        *r = R(fd, sys.alloc(1 << 20), 0, 0, 1)
+        let r = sys.alloc(48) as *R
+        *r = R(fd, sys.alloc(1 << 20), 0, 0, 1, hash.make())
         let magic = sys.alloc(8)
         r_bytes(r, magic, 8)
-        let ok = (*r).ok != 0 and sys.eq_bytes(magic, 8, sys.sptr("DEVDBCK3"), 8)
+        // รุ่น 4 มี checksum ท้ายไฟล์ · รุ่น 3 (ก่อนหน้า) ยังอ่านได้แต่ไม่มีการตรวจ
+        let v4 = sys.eq_bytes(magic, 8, sys.sptr("DEVDBCK4"), 8)
+        let ok = (*r).ok != 0 and (v4 or sys.eq_bytes(magic, 8, sys.sptr("DEVDBCK3"), 8))
+        if not ok {
+            if (*r).ok != 0 and sys.eq_bytes(magic, 6, sys.sptr("DEVDBC"), 6) {
+                buf.text(err, "the checkpoint was written by a different DevDB version (")
+                buf.bytes(err, magic, 8)
+                buf.text(err, "); restore a backup made with 'backup' (plain DQL, readable by every version)")
+            } else {
+                buf.text(err, "not a DevDB checkpoint")
+            }
+        }
         sys.release(magic)
-        if not ok { buf.text(err, "not a DevDB checkpoint (or an unknown version)") }
         let sb = buf.make(256)
         let lcs = vec.new64(8)
         let ended = false
@@ -820,6 +843,15 @@ fn load(path *u8, pg *page.Pager, out *vec.V64, err *buf.Buf) bool {
                 ok = false
             } else if tag == 0 {
                 ended = true
+                if v4 {
+                    let want = hash.final((*r).hs)
+                    let got: i64 = 0
+                    r_raw(r, (&got) as *u8, 8)
+                    if (*r).ok == 0 or got != want {
+                        ok = false
+                        buf.text(err, "the checkpoint file is damaged (checksum mismatch)")
+                    }
+                }
             } else if tag == 1 {
                 let lc = r_image(r, pg, sb)
                 if lc == null {
@@ -865,6 +897,7 @@ fn load(path *u8, pg *page.Pager, out *vec.V64, err *buf.Buf) bool {
         vec.free64(lcs)
         buf.free(sb)
         sys.release((*r).b)
+        sys.release((*r).hs as *u8)
         sys.release(r as *u8)
         sys.fclose(fd)
         return ok

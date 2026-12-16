@@ -10,6 +10,7 @@ use "os/sys"
 use buf
 use vec
 use exec
+use store
 use server
 use bench
 use mcp
@@ -119,6 +120,8 @@ fn usage() {
         sys.out("               [--paged DIR]  keep large column arrays in memory-mapped files in DIR so data can exceed RAM\n")
         sys.out("               [--checkpoint-mb 256]  write a checkpoint when the WAL grows by this much (0 = only on compact)\n")
         sys.out("               [--query-threads 4]   extra threads that split one large scan (0 = one thread per query)\n")
+        sys.out("               [--repair]  start even if the WAL is damaged, dropping the log from the damaged line on\n")
+        sys.out("  devdb check  [--data ./data]   verify the checkpoint and every WAL checksum without changing files\n")
         sys.out("               [--sync interval|always|off] [--memory] [--token T] [--read-token R]\n")
         sys.out("               [--replica-of host:port] [--leader-token T]   read-only replica\n")
         sys.out("               [--tls-cert cert.pem --tls-key key.pem]  (Windows: --tls-pfx file.pfx --tls-pass pw)\n")
@@ -255,6 +258,7 @@ fn cmd_serve(o *Opts) i32 {
             sys.mkdir(dz)
             sys.release(dz)
             let t0 = sys.now_us()
+            if flag(o, "--repair") { (*db).repair = 1 }
             let n = exec.wal_open(db, dp, dn)
             buf.text(info, "storage: ")
             buf.bytes(info, dp, dn)
@@ -425,6 +429,48 @@ fn client_opts(o *Opts) *stream.Opts {
     }
 }
 
+// devdb check --data DIR: อ่าน checkpoint + WAL ทั้งหมดและตรวจ checksum ทุกส่วน โดยไม่แก้ไฟล์ใด ๆ
+fn cmd_check(o *Opts) i32 {
+    unsafe {
+        let di = opt(o, "--data")
+        let dp = sys.sptr("data")
+        let dn = 4
+        if di >= 0 {
+            dp = arg_ptr(o, di)
+            dn = arg_len(o, di)
+        }
+        let db = exec.db_make()
+        (*db).check = 1
+        let t0 = sys.now_us()
+        let n = exec.wal_open(db, dp, dn)
+        let out = buf.make(256)
+        let docs = 0
+        let nc = 0
+        for i in 0..vec.len64((*db).colls) {
+            let c = vec.get64((*db).colls, i) as *store.Coll
+            if (*c).dropped == 0 {
+                nc += 1
+                docs += (*c).live
+            }
+        }
+        buf.text(out, "{\"ok\":true,\"collections\":")
+        buf.num(out, nc)
+        buf.text(out, ",\"documents\":")
+        buf.num(out, docs)
+        buf.text(out, ",\"log_entries\":")
+        buf.num(out, n)
+        buf.text(out, ",\"checkpoint\":")
+        buf.num(out, (*db).ckid)
+        buf.text(out, ",\"torn_tail_bytes\":")
+        buf.num(out, (*db).torn)
+        buf.text(out, ",\"ms\":")
+        buf.num(out, (sys.now_us() - t0) / 1000)
+        buf.text(out, "}\n")
+        sys.stdout_write(buf.ptr(out), buf.len(out))
+        return 0 as i32
+    }
+}
+
 fn cmd_shell(o *Opts) i32 {
     unsafe {
         sys.net_init()
@@ -454,6 +500,7 @@ fn main() i32 {
         let o = sys.alloc(24) as *Opts
         *o = Opts(argv, argc, null as *stream.Opts)
         if arg_eq(o, 1, "router") { return cmd_serve(o) }
+        if arg_eq(o, 1, "check") { return cmd_check(o) }
         if argc < 2 or arg_eq(o, 1, "serve") or arg_eq(o, 1, "--port") or arg_eq(o, 1, "--data") { return cmd_serve(o) }
         if arg_eq(o, 1, "shell") or arg_eq(o, 1, "cli") { return cmd_shell(o) }
         if arg_eq(o, 1, "restore") { return cmd_restore(o) }
