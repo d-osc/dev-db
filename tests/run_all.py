@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUITES = ["test_server", "test_recovery", "test_auth", "test_features", "test_sql", "test_ecosystem", "test_replication", "test_tls", "test_paged", "test_integrity", "test_limits", "test_checkpoint", "test_ckpt_live", "test_parallel", "test_router", "test_mcp"]
+SUITES = ["test_server", "test_recovery", "test_auth", "test_features", "test_sql", "test_ecosystem", "test_replication", "test_tls", "test_paged", "test_integrity", "test_limits", "test_monitor", "test_checkpoint", "test_ckpt_live", "test_parallel", "test_router", "test_mcp"]
 
 env = dict(os.environ, PYTHONIOENCODING="utf-8")
 failed = []

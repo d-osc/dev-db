@@ -15,23 +15,29 @@ use "tls/tls"
 use router
 use help
 use ui
+use monitor
 
-struct Worker { id i64; wake u64; port i64; lock *u8; inbox *vec.V64; conns *vec.V64; fds *u8; fdcap i64; db *exec.DB; resp *buf.Buf; sender u64 }
+struct Worker { id i64; wake u64; port i64; lock *u8; inbox *vec.V64; conns *vec.V64; fds *u8; fdcap i64; db *exec.DB; resp *buf.Buf; sender u64; mon *monitor.Monitor }
 
 
 
 // devdb router: คำสั่งไปที่ router (กระจายไปยัง shard) แทน storage ในเครื่อง
-fn dispatch(db *exec.DB, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
+fn dispatch(w *Worker, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
     unsafe {
-        if (*db).rt != 0 { return router.run((*db).rt as *router.Router, db, c, p, n, out) }
-        return exec.run(db, c, p, n, out)
+        let db = (*w).db
+        let start = sys.now_us()
+        let offset = buf.len(out)
+        let ok = false
+        if (*db).rt != 0 { ok = router.run((*db).rt as *router.Router, db, c, p, n, out) } else { ok = exec.run(db, c, p, n, out) }
+        monitor.record((*w).mon, (*w).id, p, n, ok, sys.now_us() - start, buf.len(out) - offset)
+        return ok
     }
 }
-fn worker_make(id i64, db *exec.DB, sender u64) *Worker {
+fn worker_make(id i64, db *exec.DB, sender u64, mon *monitor.Monitor) *Worker {
     unsafe {
-        let w = sys.alloc(88) as *Worker
+        let w = sys.alloc(96) as *Worker
         let wake = sys.udp_wake_socket()
-        *w = Worker(id, wake, sys.udp_port(wake), sys.lock_new(), vec.new64(16), vec.new64(64), sys.zalloc(sys.pfd_size() * 64), 64, db, buf.make(65536), sender)
+        *w = Worker(id, wake, sys.udp_port(wake), sys.lock_new(), vec.new64(16), vec.new64(64), sys.zalloc(sys.pfd_size() * 64), 64, db, buf.make(65536), sender, mon)
         return w
     }
 }
@@ -134,7 +140,7 @@ fn process_lines(w *Worker, c *conn.Conn) {
                 while e > s and is_space(p[e - 1] as i64) { e -= 1 }
                 if e > s {
                     buf.clear(resp)
-                    dispatch((*w).db, c, p + s, e - s, resp)
+                    dispatch(w, c, p + s, e - s, resp)
                     buf.byte(resp, 10)
                     conn.append(c, buf.ptr(resp), buf.len(resp))
                     produced = true
@@ -323,7 +329,7 @@ fn run_body(w *Worker, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
                 while e > s and is_space(p[e - 1] as i64) { e -= 1 }
                 if e > s {
                     if count > 0 { buf.byte(tmp, 44) }
-                    if not dispatch((*w).db, c, p + s, e - s, tmp) { allok = false }
+                    if not dispatch(w, c, p + s, e - s, tmp) { allok = false }
                     count += 1
                 }
                 start = i + 1
@@ -389,6 +395,14 @@ fn http_request(w *Worker, c *conn.Conn, p *u8, hlen i64, body *u8, blen i64) {
         }
         if starts(mp, mn, "OPTIONS") {
             respond(c, "204 No Content", "text/plain", body_out, keep)
+        } else if pathlen == 8 and starts(path, pathlen, "/metrics") {
+            if exec.auth_enabled((*w).db) and (*c).auth == 0 {
+                buf.text(body_out, "{\"ok\":false,\"error\":\"authentication required\"}")
+                respond(c, "401 Unauthorized", "application/json", body_out, keep)
+            } else {
+                monitor.render((*w).mon, (*w).db, body_out)
+                respond(c, "200 OK", "text/plain; version=0.0.4; charset=utf-8", body_out, keep)
+            }
         } else if pathlen == 7 and starts(path, pathlen, "/health") {
             buf.text(body_out, "{\"ok\":true,\"status\":\"up\"}")
             respond(c, "200 OK", "application/json", body_out, keep)
@@ -412,7 +426,7 @@ fn http_request(w *Worker, c *conn.Conn, p *u8, hlen i64, body *u8, blen i64) {
             let cmdb = buf.make(qn + 8)
             if not (starts(qp, qn, "watch") or starts(qp, qn, "subscribe") or starts(qp, qn, "listen")) { buf.text(cmdb, "watch ") }
             buf.bytes(cmdb, qp, qn)
-            if not dispatch((*w).db, c, buf.ptr(cmdb), buf.len(cmdb), body_out) { (*c).closing = 2 }
+            if not dispatch(w, c, buf.ptr(cmdb), buf.len(cmdb), body_out) { (*c).closing = 2 }
             conn.push_event(c, buf.ptr(body_out), buf.len(body_out))
             buf.free(cmdb)
             buf.free(q)
@@ -611,6 +625,7 @@ fn worker_loop(w *Worker) i64 {
                 if done {
                     vec.swap_remove64(conns, i)
                     close_conn((*w).db, c)
+                    monitor.connections((*w).mon, (*w).id, -1)
                 } else {
                     i += 1
                 }
@@ -647,7 +662,7 @@ fn worker_entry(wp i64) i64 { unsafe { return worker_loop(wp as *Worker) } }
 fn flusher_entry(dbp i64) i64 { unsafe { return flusher_loop(dbp as *exec.DB) } }
 
 // เริ่ม server (ไม่ return)
-fn serve(db *exec.DB, ip i64, port i64, nworkers i64) i64 {
+fn serve(db *exec.DB, ip i64, port i64, nworkers i64, log_json bool, slow_ms i64) i64 {
     unsafe {
         let ls = sys.tcp_listen(ip, port)
         if ls == sys.INVALID() {
@@ -655,9 +670,10 @@ fn serve(db *exec.DB, ip i64, port i64, nworkers i64) i64 {
             return 1
         }
         let sender = sys.udp_wake_socket()
+        let mon = monitor.make(nworkers, log_json, slow_ms)
         let workers = vec.new64(nworkers)
         for i in 0..nworkers {
-            let w = worker_make(i, db, sender)
+            let w = worker_make(i, db, sender, mon)
             vec.push64(workers, w as i64)
             let wp = w as i64
             let t = spawn(fn() i64 { return worker_entry(wp) })
@@ -681,6 +697,7 @@ fn serve(db *exec.DB, ip i64, port i64, nworkers i64) i64 {
                     (*c).tls = tls.session((*db).tls as *tls.Ctx, null as *u8, 0) as i64
                     (*c).rawout = buf.make(4096)
                 }
+                monitor.connections(mon, (*w).id, 1)
                 add_conn(w, c)
                 next += 1
             }

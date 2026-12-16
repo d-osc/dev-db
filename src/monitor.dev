@@ -1,0 +1,139 @@
+// สถิติต่อ worker แยก lock เพื่อให้คำสั่งคนละ worker ทำงานขนานกัน
+use "os/sys"
+use buf
+use vec
+use exec
+
+struct Stats { lock *u8; queries i64; errors i64; slow i64; us i64; bytes i64; active i64 }
+struct Monitor { workers *vec.V64; start i64; log_json bool; slow_ms i64; log_lock *u8 }
+
+fn make(n i64, log_json bool, slow_ms i64) *Monitor {
+    unsafe {
+        let m = sys.alloc(40) as *Monitor
+        *m = Monitor(vec.new64(n), sys.now_us(), log_json, slow_ms, sys.lock_new())
+        for i in 0..n {
+            let s = sys.alloc(56) as *Stats
+            *s = Stats(sys.lock_new(), 0, 0, 0, 0, 0, 0)
+            vec.push64((*m).workers, s as i64)
+        }
+        return m
+    }
+}
+
+fn at(m *Monitor, i i64) *Stats { unsafe { return vec.get64((*m).workers, i) as *Stats } }
+
+fn connections(m *Monitor, i i64, delta i64) {
+    unsafe {
+        let s = at(m, i)
+        sys.wlock((*s).lock)
+        (*s).active += delta
+        sys.wunlock((*s).lock)
+    }
+}
+
+// ใช้เฉพาะคำสั่งที่รู้จัก ไม่เก็บค่า token, ชื่อ collection, ข้อความ SQL หรือข้อมูลในเอกสาร
+fn verb(p *u8, n i64, b *buf.Buf) {
+    unsafe {
+        let names = " find get count search stats aggregate insert update delete upsert select create drop index unindex watch unwatch begin commit rollback backup compact checkpoint auth ping help collections describe "
+        let k = 0
+        while k < n and k < 16 and p[k] > (32 as u8) { k += 1 }
+        if k > 0 and k < 16 {
+            let tmp = buf.make(18)
+            buf.byte(tmp, 32)
+            for i in 0..k {
+                let c = p[i] as i64
+                if c >= 65 and c <= 90 { c += 32 }
+                buf.byte(tmp, c)
+            }
+            buf.byte(tmp, 32)
+            let end = sys.slen(names) - k - 1
+            for i in 0..end {
+                if sys.eq_bytes(sys.sptr(names) + i, k + 2, buf.ptr(tmp), k + 2) {
+                    buf.bytes(b, buf.ptr(tmp) + 1, k)
+                    buf.free(tmp)
+                    return
+                }
+            }
+            buf.free(tmp)
+        }
+        buf.text(b, "other")
+    }
+}
+
+fn record(m *Monitor, i i64, p *u8, n i64, ok bool, us i64, bytes i64) {
+    unsafe {
+        let slow = us / 1000 >= (*m).slow_ms
+        let s = at(m, i)
+        sys.wlock((*s).lock)
+        (*s).queries += 1
+        if not ok { (*s).errors += 1 }
+        if slow { (*s).slow += 1 }
+        (*s).us += us
+        (*s).bytes += bytes
+        sys.wunlock((*s).lock)
+        if not (*m).log_json or (ok and not slow) { return }
+        let b = buf.make(160)
+        buf.text(b, "{\"ts\":")
+        buf.num(b, sys.unix_time())
+        if slow { buf.text(b, ",\"event\":\"slow_query\"") } else { buf.text(b, ",\"event\":\"query_error\"") }
+        buf.text(b, ",\"command\":\"")
+        verb(p, n, b)
+        if ok { buf.text(b, "\",\"ok\":true") } else { buf.text(b, "\",\"ok\":false") }
+        buf.text(b, ",\"duration_us\":")
+        buf.num(b, us)
+        buf.text(b, ",\"result_bytes\":")
+        buf.num(b, bytes)
+        buf.text(b, "}\n")
+        sys.wlock((*m).log_lock)
+        sys.stderr_write(buf.ptr(b), buf.len(b))
+        sys.wunlock((*m).log_lock)
+        buf.free(b)
+    }
+}
+
+fn metric(b *buf.Buf, key str, kind str, value i64) {
+    unsafe {
+        buf.text(b, "# TYPE devdb_")
+        buf.text(b, key)
+        buf.byte(b, 32)
+        buf.text(b, kind)
+        buf.text(b, "\ndevdb_")
+        buf.text(b, key)
+        buf.byte(b, 32)
+        buf.num(b, value)
+        buf.byte(b, 10)
+    }
+}
+
+fn render(m *Monitor, db *exec.DB, b *buf.Buf) {
+    unsafe {
+        let t = Stats(null, 0, 0, 0, 0, 0, 0)
+        for i in 0..vec.len64((*m).workers) {
+            let s = at(m, i)
+            sys.rlock((*s).lock)
+            t.queries += (*s).queries
+            t.errors += (*s).errors
+            t.slow += (*s).slow
+            t.us += (*s).us
+            t.bytes += (*s).bytes
+            t.active += (*s).active
+            sys.runlock((*s).lock)
+        }
+        metric(b, "uptime_seconds", "gauge", (sys.now_us() - (*m).start) / 1000000)
+        metric(b, "connections", "gauge", t.active)
+        metric(b, "queries_total", "counter", t.queries)
+        metric(b, "query_errors_total", "counter", t.errors)
+        metric(b, "slow_queries_total", "counter", t.slow)
+        metric(b, "query_duration_microseconds_total", "counter", t.us)
+        metric(b, "result_bytes_total", "counter", t.bytes)
+        if (*db).rt != 0 { return }
+        sys.rlock((*db).walk)
+        metric(b, "replicas", "gauge", vec.len64((*db).replicas))
+        metric(b, "replica_connected", "gauge", (*db).rup)
+        metric(b, "lsn", "gauge", (*db).lsn)
+        metric(b, "wal_bytes", "gauge", (*db).wbytes)
+        metric(b, "checkpoints_total", "counter", (*db).cks)
+        metric(b, "checkpoint_pause_microseconds", "gauge", (*db).ckpause)
+        sys.runlock((*db).walk)
+    }
+}

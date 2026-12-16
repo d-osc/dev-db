@@ -122,10 +122,11 @@ fn usage() {
         sys.out("               [--query-threads 4]   extra threads that split one large scan (0 = one thread per query)\n")
         sys.out("               [--repair]  start even if the WAL is damaged, dropping the log from the damaged line on\n")
         sys.out("               [--query-timeout-ms 30000] [--max-rows 100000] [--max-result-mb 256]  limits per read query (0 = none)\n")
-        sys.out("  devdb check  [--data ./data]   verify the checkpoint and every WAL checksum without changing files\n")
+        sys.out("               [--log-json] [--slow-query-ms 1000]   errors and slow queries to stderr; GET /metrics\n")
         sys.out("               [--sync interval|always|off] [--memory] [--token T] [--read-token R]\n")
         sys.out("               [--replica-of host:port] [--leader-token T]   read-only replica\n")
         sys.out("               [--tls-cert cert.pem --tls-key key.pem]  (Windows: --tls-pfx file.pfx --tls-pass pw)\n")
+        sys.out("  devdb check  [--data ./data]   verify the checkpoint and every WAL checksum without changing files\n")
         sys.out("  (shell, mcp and load accept --token T, --tls and --tls-insecure; replicas --leader-tls)\n")
         sys.out("  devdb shell  [--port 7070] [--host 127.0.0.1]     interactive / pipe commands\n")
         sys.out("  devdb router --shards host:port,host:port,... [--port 7070] [--shard-token T] [--shard-tls]\n")
@@ -324,7 +325,7 @@ fn cmd_serve(o *Opts) i32 {
         buf.num(info, workers)
         buf.text(info, "\n")
         sys.stdout_write(buf.ptr(info), buf.len(info))
-        return server.serve(db, ip, port, workers) as i32
+        return server.serve(db, ip, port, workers, flag(o, "--log-json"), opt_int(o, "--slow-query-ms", 1000)) as i32
     }
 }
 
