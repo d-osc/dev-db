@@ -17,7 +17,6 @@ use repl
 use stream
 use page
 use router
-use engine
 use "tls/tls"
 
 fn VERSION() str { return "0.1.0" }
@@ -149,7 +148,7 @@ fn cmd_serve(o *Opts) i32 {
         // checkpoint อัตโนมัติเมื่อ WAL หลัง checkpoint ล่าสุดเกิน N MB (0 = ปิด)
         (*db).ckmb = opt_int(o, "--checkpoint-mb", 256)
         // thread ที่ช่วยรัน scan ขนาดใหญ่ของ query เดียวพร้อมกัน (0 = ปิด)
-        if not arg_eq(o, 1, "router") { (*db).qpool = engine.pool_start(opt_int(o, "--query-threads", 4)) }
+        if not arg_eq(o, 1, "router") { (*db).qpool = exec.pool_start(opt_int(o, "--query-threads", 4)) }
         let si = opt(o, "--sync")
         if si >= 0 {
             if arg_eq(o, si, "always") { (*db).sync = 2 }

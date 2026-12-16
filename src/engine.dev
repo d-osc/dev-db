@@ -370,6 +370,8 @@ fn K_NUM() i64 { return 3 }
 fn K_DICT() i64 { return 4 }
 fn K_DICTBITS() i64 { return 5 }
 fn K_TOPK() i64 { return 6 }
+fn K_SBITS() i64 { return 7 }
+fn K_SSCORE() i64 { return 8 }
 
 // a: 0 tag 1 val 2 n 3 t/mode/t1 4 x/t2 5 out 6 col 7 lit_int 8 xi 9 mask 10 dbits 11 nw · f: 0 xf
 fn run_part(j *par.Job, k i64) {
@@ -385,6 +387,8 @@ fn run_part(j *par.Job, k i64) {
         if kind == K_NUM() { scan_num(a[6] as *store.Col, a[2], a[7] != 0, a[8], (*j).f[0], a[9], out, w0, w1) }
         if kind == K_DICT() { scan_dict(a[0] as *u8, a[1] as *i64, a[2], a[3], a[4], a[10] as *u64, out, w0, w1) }
         if kind == K_DICTBITS() { dict_bits_range(a[0] as *query.Plan, a[1], a[6] as *store.Col, out, w0 * 64, w1 * 64) }
+        if kind == K_SBITS() { search_bits_range(j, w0, w1) }
+        if kind == K_SSCORE() { search_score_range(j, w0, w1) }
         if kind == K_TOPK() {
             // part k: ช่วงแถว [i0, i1) → คีย์ + top-k ของตัวเองลง idx + k*want
             let m = a[2]
@@ -396,32 +400,6 @@ fn run_part(j *par.Job, k i64) {
             let idx = (a[10] as *i64) + k * want
             (a[5] as *i64)[k] = topk(ks, a[1] as *i64, i0, i1, want, idx)
         }
-    }
-}
-
-fn pool_worker(pp i64) i64 {
-    unsafe {
-        let pl = pp as *par.Pool
-        while true {
-            let jp: i64 = 0
-            let k = par.next_any(pl, &jp)
-            run_part(jp as *par.Job, k)
-            par.done(pl, jp as *par.Job)
-        }
-        return 0
-    }
-}
-
-// สร้าง pool ของ thread n ตัว (คืน 0 ถ้า n < 1)
-fn pool_start(n i64) i64 {
-    unsafe {
-        if n < 1 { return 0 }
-        let pl = par.make(n)
-        let pp = pl as i64
-        for i in 0..n {
-            let t = spawn(fn() i64 { return pool_worker(pp) })
-        }
-        return pp
     }
 }
 
@@ -452,6 +430,141 @@ fn par_run(pool i64, j *par.Job, minw i64) {
             par.done(pl, j)
         }
         par.wait(pl, j)
+    }
+}
+
+// จำนวนช่วงของ search
+fn search_parts(pool i64, nw i64, posts i64) i64 {
+    unsafe {
+        let pl = pool as *par.Pool
+        // ทุกช่วงอ่าน posting ซ้ำ งาน CPU รวมจึงโตตามจำนวนช่วง: ใช้เฉพาะ posting ใหญ่ และไม่เกิน 4 ช่วง
+        // และเฉพาะตอนที่เป็น query เดียวที่กำลังรัน (มีผู้ใช้พร้อมกันหลายคน CPU ไม่ว่างอยู่แล้ว)
+        if pl == null or nw < PAR_MIN_WORDS() or posts < 65536 or par.active(pl) > 1 or par.busy(pl) { return 1 }
+        let parts = par.threads(pl) + 1
+        if parts > 16 { parts = 16 }
+        return parts
+    }
+}
+
+// รันงานเป็น parts ช่วงพอดี (1 = ทำเองทั้งก้อน)
+fn par_run_parts(pool i64, j *par.Job, parts i64) {
+    unsafe {
+        let pl = pool as *par.Pool
+        (*j).next = 0
+        if pl == null or parts <= 1 {
+            (*j).parts = 1
+            run_part(j, 0)
+            return
+        }
+        (*j).parts = parts
+        (*j).left = parts
+        par.submit(pl, j)
+        while true {
+            let k = par.take(pl, j)
+            if k < 0 { break }
+            run_part(j, k)
+            par.done(pl, j)
+        }
+        par.wait(pl, j)
+    }
+}
+
+fn search_bits_range(j *par.Job, w0 i64, w1 i64) {
+    unsafe {
+        let a = (*j).a
+        let c = a[0] as *store.Coll
+        let terms = a[1] as *vec.V64
+        let groups = a[2]
+        let result = a[3] as *u64
+        let tmp = a[4] as *u64
+        let filter = a[5] as *u64
+        let r0 = w0 * 64
+        let r1 = w1 * 64
+        let first = true
+        for g in 0..groups {
+            let any = false
+            let k = 0
+            while k < vec.len64(terms) {
+                if vec.get64(terms, k + 2) == g {
+                    if not any {
+                        for w in w0..w1 { tmp[w] = 0 as u64 }
+                        any = true
+                    }
+                    let ps = vec.get64((*c).tposts, vec.get64(terms, k))
+                    let one: u32 = 0
+                    let d = vec.slot_rows(ps, &one)
+                    let m = vec.slot_len(ps)
+                    for x in 0..m {
+                        let r = d[x] as i64
+                        if r >= r0 and r < r1 { tmp[r >> 6] = tmp[r >> 6] | ((1 as u64) << ((r & 63) as u64)) }
+                    }
+                }
+                k += 3
+            }
+            if any {
+                if first {
+                    for w in w0..w1 { result[w] = tmp[w] }
+                    first = false
+                } else {
+                    for w in w0..w1 { result[w] = result[w] & tmp[w] }
+                }
+            }
+        }
+        let alive = (*c).alive
+        for w in w0..w1 { result[w] = result[w] & alive[w] }
+        if filter != null {
+            for w in w0..w1 { result[w] = result[w] & filter[w] }
+        }
+        if a[6] != 0 {
+            let q = a[7] as *u8
+            let qn = a[8]
+            let wide_q = a[9] != 0
+            let dirty = (*c).tdirty
+            for w in w0..w1 {
+                let x = result[w]
+                while x != (0 as u64) {
+                    let jb = vec.ctz(x)
+                    x = x & (x - (1 as u64))
+                    let r = w * 64 + jb
+                    if wide_q or dirty[r] != (0 as u8) {
+                        if not verify_words(c, r, q, qn) { result[w] = result[w] & ~((1 as u64) << (jb as u64)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn search_score_range(j *par.Job, w0 i64, w1 i64) {
+    unsafe {
+        let a = (*j).a
+        let c = a[0] as *store.Coll
+        let terms = a[1] as *vec.V64
+        let result = a[3] as *u64
+        let cum = a[10] as *i64
+        let score = a[12] as *f64
+        let idfs = a[13] as *f64
+        let r0 = w0 * 64
+        let r1 = w1 * 64
+        let nterms = vec.len64(terms) / 3
+        for t in 0..nterms {
+            let ps = vec.get64((*c).tposts, vec.get64(terms, t * 3))
+            let idf = idfs[t]
+            let one: u32 = 0
+            let d = vec.slot_rows(ps, &one)
+            let m = vec.slot_len(ps)
+            for x in 0..m {
+                let r = d[x] as i64
+                if r >= r0 and r < r1 {
+                    let word = result[r >> 6]
+                    let bit = (1 as u64) << ((r & 63) as u64)
+                    if (word & bit) != (0 as u64) {
+                        let idx = cum[r >> 6] + vec.popcount(word & (bit - (1 as u64)))
+                        score[idx] = score[idx] + idf
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1305,15 +1418,19 @@ fn add_terms(c *store.Coll, tp *u8, toks *vec.V64, from i64, to i64, wide bool, 
 // ค้นข้อความ: คืนแถวที่ดีที่สุดเรียงตามคะแนน [skip, skip+take)
 // *total = จำนวนที่ match ทั้งหมด, scores_out = คะแนน (f64 bits) ของแต่ละแถวที่คืน
 fn search(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *f64, estimate *i64) *vec.V64 {
+    unsafe { return search_p(0, c, q, qn, filter, skip, take, total, scores_out, estimate) }
+}
+
+fn search_p(pool i64, c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *f64, estimate *i64) *vec.V64 {
     unsafe {
         // รอบแรกตรวจซ้ำเฉพาะผลลัพธ์อันดับต้น (เร็ว) — ถ้าไม่พอค่อยตรวจทุกแถว
-        let r = search_pass(c, q, qn, filter, skip, take, total, scores_out, estimate, false)
+        let r = search_pass(pool, c, q, qn, filter, skip, take, total, scores_out, estimate, false)
         if r != null { return r }
-        return search_pass(c, q, qn, filter, skip, take, total, scores_out, estimate, true)
+        return search_pass(pool, c, q, qn, filter, skip, take, total, scores_out, estimate, true)
     }
 }
 
-fn search_pass(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *f64, estimate *i64, full bool) *vec.V64 {
+fn search_pass(pool i64, c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *f64, estimate *i64, full bool) *vec.V64 {
     unsafe {
         *estimate = 0
         let n = (*c).n
@@ -1360,55 +1477,31 @@ fn search_pass(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, to
         // ---- AND ระหว่างกลุ่ม (แต่ละกลุ่ม = OR ของ posting) ----
         let result = vec.bits_new(n)
         let tmp = vec.bits_new(n)
-        let first = true
-        for g in 0..groups {
-            let any = false
-            let k = 0
-            while k < vec.len64(terms) {
-                if vec.get64(terms, k + 2) == g {
-                    if not any {
-                        sys.zero(tmp as *u8, nw * 8)
-                        any = true
-                    }
-                    let ps = vec.get64((*c).tposts, vec.get64(terms, k))
-                    let one: u32 = 0
-                    let d = vec.slot_rows(ps, &one)
-                    let m = vec.slot_len(ps)
-                    for x in 0..m {
-                        let r = d[x] as i64
-                        tmp[r >> 6] = tmp[r >> 6] | ((1 as u64) << ((r & 63) as u64))
-                    }
-                }
-                k += 3
-            }
-            if any {
-                if first {
-                    for w in 0..nw { result[w] = tmp[w] }
-                    first = false
-                } else {
-                    engine_and(result, tmp, nw)
-                }
-            }
-        }
-        sys.release(tmp as *u8)
-        engine_and(result, (*c).alive, nw)
-        if filter != null { engine_and(result, filter, nw) }
-        // ---- ตรวจซ้ำด้วย substring: แถวที่ข้อความถูกแก้ หรือมีคำค้นแบบ bigram ----
         let wide_q = text.has_wide(q, qn)
         let dirty = (*c).tdirty
-        if full {
-          for w in 0..nw {
-            let x = result[w]
-            while x != (0 as u64) {
-                let j = vec.ctz(x)
-                x = x & (x - (1 as u64))
-                let r = w * 64 + j
-                if wide_q or dirty[r] != (0 as u8) {
-                    if not verify_words(c, r, q, qn) { result[w] = result[w] & ~((1 as u64) << (j as u64)) }
-                }
-            }
-          }
+        // บิตของผลลัพธ์ + ตรวจข้อความ: แบ่งตามช่วงแถว (แต่ละช่วงอ่าน posting ทั้งหมดแต่เขียนเฉพาะ word ของตัวเอง)
+        let posts_total = 0
+        let k0 = 0
+        while k0 < vec.len64(terms) {
+            posts_total += vec.slot_len(vec.get64((*c).tposts, vec.get64(terms, k0)))
+            k0 += 3
         }
+        let sj = par.job_make(K_SBITS(), 1)
+        let sa = (*sj).a
+        sa[0] = c as i64
+        sa[1] = terms as i64
+        sa[2] = groups
+        sa[3] = result as i64
+        sa[4] = tmp as i64
+        sa[5] = filter as i64
+        if full { sa[6] = 1 }
+        sa[7] = q as i64
+        sa[8] = qn
+        if wide_q { sa[9] = 1 }
+        sa[11] = nw
+        let sparts = search_parts(pool, nw, posts_total)
+        par_run_parts(pool, sj, sparts)
+        sys.release(tmp as *u8)
         // ---- คะแนนแบบ dense: index ของแถว = จำนวนบิตก่อนหน้า ----
         let cum = sys.alloc(nw * 8 + 8) as *i64
         let cnt = 0
@@ -1419,27 +1512,23 @@ fn search_pass(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, to
         *total = cnt
         let score = sys.zalloc(cnt * 8 + 8) as *f64
         let live = ((*c).live + 1) as f64
-        let k = 0
-        while k < vec.len64(terms) {
-            let ps = vec.get64((*c).tposts, vec.get64(terms, k))
+        let nterms = vec.len64(terms) / 3
+        let idfs = sys.alloc(nterms * 8 + 8) as *f64
+        for t in 0..nterms {
+            let ps = vec.get64((*c).tposts, vec.get64(terms, t * 3))
             let df = vec.slot_len(ps) as f64
             let idf = log(1.0 + (live - df + 0.5) / (df + 0.5))
             if idf < 0.01 { idf = 0.01 }
-            idf = idf * (vec.get64(terms, k + 1) as f64) / 1000.0
-            let one: u32 = 0
-            let d = vec.slot_rows(ps, &one)
-            let m = vec.slot_len(ps)
-            for x in 0..m {
-                let r = d[x] as i64
-                let word = result[r >> 6]
-                let bit = (1 as u64) << ((r & 63) as u64)
-                if (word & bit) != (0 as u64) {
-                    let idx = cum[r >> 6] + vec.popcount(word & (bit - (1 as u64)))
-                    score[idx] = score[idx] + idf
-                }
-            }
-            k += 3
+            idfs[t] = idf * (vec.get64(terms, t * 3 + 1) as f64) / 1000.0
         }
+        // คะแนน: แบ่งตามช่วงแถวเหมือนกัน แต่ละแถวบวก idf ตามลำดับ term เดิม ผลจึงเท่ากับทำทีละ thread ทุกบิต
+        (*sj).kind = K_SSCORE()
+        sa[10] = cum as i64
+        sa[12] = score as i64
+        sa[13] = idfs as i64
+        par_run_parts(pool, sj, sparts)
+        par.job_free(sj)
+        sys.release(idfs as *u8)
         // ---- top-k ตามคะแนน (เสมอกันเรียงตาม id) ----
         let need = skip + take
         let want = need

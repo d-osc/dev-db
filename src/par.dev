@@ -6,20 +6,46 @@
 use "os/sys"
 use vec
 
-struct Pool { n i64; lock *u8; sem *u8; jobs *vec.V64 }
+// active = query ที่กำลังรันอยู่ (ใช้ตัดสินว่าเครื่องว่างพอจะแบ่งงานที่ทำให้ CPU รวมเพิ่มหรือไม่)
+struct Pool { n i64; lock *u8; sem *u8; jobs *vec.V64; active i64 }
 
 // a/f = อาร์กิวเมนต์ของงาน (ความหมายขึ้นกับ kind) · next = part ถัดไปที่ยังไม่มีใครหยิบ · left = part ที่ยังไม่เสร็จ
 struct Job { kind i64; parts i64; next i64; left i64; a *i64; f *f64 }
 
 fn make(n i64) *Pool {
     unsafe {
-        let pl = sys.alloc(32) as *Pool
-        *pl = Pool(n, sys.lock_new(), sys.sem_make(), vec.new64(16))
+        let pl = sys.alloc(40) as *Pool
+        *pl = Pool(n, sys.lock_new(), sys.sem_make(), vec.new64(16), 0)
         return pl
     }
 }
 
 fn threads(pl *Pool) i64 { unsafe { return (*pl).n } }
+
+fn enter(pl *Pool) {
+    unsafe {
+        sys.wlock((*pl).lock)
+        (*pl).active += 1
+        sys.wunlock((*pl).lock)
+    }
+}
+
+fn leave(pl *Pool) {
+    unsafe {
+        sys.wlock((*pl).lock)
+        (*pl).active -= 1
+        sys.wunlock((*pl).lock)
+    }
+}
+
+fn active(pl *Pool) i64 {
+    unsafe {
+        sys.rlock((*pl).lock)
+        let a = (*pl).active
+        sys.runlock((*pl).lock)
+        return a
+    }
+}
 
 // มีงานรออยู่ในคิวแล้ว (pool ไม่ว่าง): query ใหม่ทำเองทั้งหมดดีกว่าแย่ง thread กัน
 fn busy(pl *Pool) bool {

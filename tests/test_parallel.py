@@ -63,7 +63,28 @@ QUERIES = [
     "count docs by city",
     "aggregate docs where age > 50 group by city compute count() as c, avg(score) as s order by city",
     'search docs "alpha" where age > 60 limit 5 fields n',
+    'search docs "alpha gamma" limit 20 fields n',
+    'search docs "beta" limit 10 offset 30 fields n',
+    'search docs "ทะเล" limit 10 fields n',
+    'search docs "ฐานข้อมูล ทะเล" where city = "Rome" limit 10 fields n',
+    "aggregate docs group by city, active compute count() as c, sum(age) as s, min(score) as lo, max(score) as hi, avg(ratio) as r order by city",
+    "aggregate docs group by age compute count(note) as notes, count_distinct(city) as cities, avg(score) as s having notes > 1000 order by age desc limit 7",
+    "aggregate docs compute count() as c, sum(score) as s, min(age) as a, max(ratio) as r",
+    "aggregate docs where age > 1000 group by city compute count() as c",
+    "aggregate docs group by name compute count() as c order by c desc limit 3",
+    "aggregate docs group by addr.zip compute avg(age) as a, count() as c order by addr.zip limit 5",
 ]
+
+
+def same(x, y):
+    """เท่ากันทุกค่า ยกเว้นทศนิยมที่ต่างได้ในหลักท้าย ๆ (ผลรวมของ float ที่บวกต่างลำดับ)"""
+    if isinstance(x, float) and isinstance(y, float):
+        return abs(x - y) <= 1e-9 * max(1.0, abs(x), abs(y))
+    if isinstance(x, dict) and isinstance(y, dict):
+        return x.keys() == y.keys() and all(same(x[k], y[k]) for k in x)
+    if isinstance(x, list) and isinstance(y, list):
+        return len(x) == len(y) and all(same(a, b) for a, b in zip(x, y))
+    return x == y
 
 
 def answers(c):
@@ -85,10 +106,11 @@ def main():
         for k in range(0, ROWS, 5000):
             batch = []
             for i in range(k, k + 5000):
-                d = {"n": i, "age": rnd.randint(18, 80), "city": rnd.choice(cities), "score": round(rnd.random() * 100, 2),
+                d = {"n": i, "age": rnd.randint(18, 80), "city": rnd.choice(cities), "score": rnd.random() * 100,
                      "active": rnd.random() < 0.5, "name": "".join(rnd.choice(letters) for _ in range(6)),
                      "email": "u%d@x.io" % i, "tags": rnd.sample(["red", "green", "blue"], 2),
-                     "addr": {"zip": 10000 + i % 50}, "text": rnd.choice(["alpha beta", "gamma", "alpha"])}
+                     "addr": {"zip": 10000 + i % 50},
+                     "text": rnd.choice(["alpha beta", "gamma", "alpha", "ฐานข้อมูล ทะเล", "beta ทะเล"])}
                 if i % 3 == 0:
                     d["ratio"] = rnd.random()
                 if i % 4 == 0:
@@ -101,7 +123,7 @@ def main():
             c8.q(body)
         a0, a8 = answers(c0), answers(c8)
         for q, x, y in zip(QUERIES, a0, a8):
-            check("same answer with 8 query threads: " + q[:55], x == y, (x, y))
+            check("same answer with 8 query threads: " + q[:55], same(x, y), (x, y))
 
         print("many clients at once")
         errs = []
@@ -113,7 +135,7 @@ def main():
                 i = rr.randrange(len(QUERIES))
                 r = c.q(QUERIES[i])
                 r.pop("took_us", None)
-                if r != a0[i]:
+                if not same(r, a0[i]):
                     errs.append((QUERIES[i], r))
             c.close()
         ths = [threading.Thread(target=worker, args=(s,)) for s in range(12)]

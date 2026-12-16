@@ -6,7 +6,6 @@ use exec
 use conn
 use stream
 use page
-use engine
 
 fn rnd(state *i64) i64 {
     unsafe {
@@ -226,7 +225,7 @@ fn engine(rows i64, threads i64, pg *page.Pager, qthreads i64) i64 {
     unsafe {
         let db = exec.db_make()
         (*db).pg = pg
-        (*db).qpool = engine.pool_start(qthreads)
+        (*db).qpool = exec.pool_start(qthreads)
         let out = buf.make(4096)
         let st: i64 = 88172645463325252
         buf.text(out, "DevDB engine benchmark — ")

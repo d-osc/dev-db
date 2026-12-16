@@ -175,6 +175,12 @@ float ล้วน อ่าน `tag` + `fval`, ส่วนคอลัมน�
   ให้แต่ละช่วงหา top-k ของตัวเองแล้วผู้เรียกรวม แต่ละช่วงเขียนเฉพาะ word/ช่องของตัวเองจึงไม่ต้อง lock ผู้เรียกหยิบช่วงมาทำเองด้วย
   และรอเฉพาะช่วงที่ thread อื่นกำลังทำ ถ้าคิวของ pool ยังมีงานค้าง (ผู้ใช้พร้อมกันมาก) query ใหม่ทำเองทั้งหมด ไม่แย่ง thread
   plan ถือ pool (`Plan.pool`) ที่ exec.run ใส่ให้ plan อื่น (having, collection ชั่วคราว) จึงทำทีละ thread เสมอ
+  **aggregate**: แต่ละช่วง word ของ bitmap จัดกลุ่มด้วยตาราง (หรือแผนที่ dictionary id) ของตัวเอง แล้วรวมตามลำดับช่วง
+  ลำดับของกลุ่มจึงเท่ากับทำทีละ thread จากนั้นแต่ละช่วงสะสม count/sum/min/max ของตัวเองแล้วรวม (count_distinct ทำทีละ thread
+  และถ้ากลุ่ม × ฟังก์ชัน × ช่วง เกิน 4 ล้านช่องจะสะสมทีละ thread) thread ของ pool อยู่ใน exec เพราะต้องรันได้ทั้งงานของ engine
+  และของ exec **search**: สร้าง bitmap ผลลัพธ์ ตรวจข้อความ และให้คะแนนทีละช่วงแถว ทุกช่วงอ่าน posting ทั้งหมดแต่เขียน
+  เฉพาะแถวของตัวเอง แต่ละแถวจึงได้คะแนนจากการบวกลำดับเดิม เพราะงานรวมเพิ่มตามจำนวนช่วง search จะแบ่งเฉพาะตอนเป็น query
+  เดียวที่รันอยู่ (`par.active`)
 
 ## ความสามารถด้านข้อมูล
 
@@ -258,6 +264,6 @@ thread ของ router ถาม `ping` ทุก shard ทุก 2 วิน�
 | macOS / musl | เพิ่ม `src/platform/<os>/sys.dev` (kqueue หรือ poll, layout ของ rwlock ต่างจาก glibc) |
 | epoll | Linux ใช้ `poll` ตอนนี้ ซึ่งเป็น O(จำนวน connection) ต่อรอบ เปลี่ยนเป็น epoll เมื่อมีหลักหมื่น connection |
 | rebalance shard | ย้ายเอกสารเก่าไป shard ใหม่ (ต้องแยก id ออกจากตำแหน่งแถวก่อน เพราะ id ใน shard = ลำดับแถว) |
-| aggregate / search แบบขนาน | scan, dictionary และ top-k ขนานแล้ว ส่วน group by ของ aggregate และการให้คะแนน search ยังใช้ thread เดียว |
+| stats แบบขนาน | `stats` และ `count by` ยังรวมค่าทีละ thread (หลัง scan ที่ขนานแล้ว) |
 | IOCP | WSAPoll เป็น O(จำนวน connection) ต่อรอบ เมื่อมีหลักหมื่น connection ต่อ worker ควรเปลี่ยนเป็น IOCP |
 | group commit | รวบหลาย entry ต่อหนึ่งครั้งที่เขียน WAL เพื่อเพิ่ม throughput ของการเขียนแบบ durable |
