@@ -564,42 +564,50 @@ fn parse_clauses(c *Cmd, l *json.Lex) bool {
                     kw(l, "asc")
                 }
             } else if kw(l, "join") or kw(l, "include") {
-                // join <coll> on <local> [= <remote>] [as <name>]   (remote ค่าเริ่มต้น = id)
-                if (*c).jcn > 0 { return error(c, l, "only one join per query") }
+                // join <coll> on <local> [= <remote>] [as <name>]  — ใช้ได้หลายครั้ง
+                // local อ้างผลของ join ก่อนหน้าได้: join companies on users.company_id
+                if (*c).joins == null { (*c).joins = vec.new64(16) }
+                if vec.len64((*c).joins) >= 8 * 16 { return error(c, l, "at most 16 joins per query") }
                 let cs: i64 = 0
                 let cl = ident(l, &cs)
                 if cl == 0 { return error(c, l, "expected a collection after 'join'") }
-                (*c).jcp = (*l).p + cs
-                (*c).jcn = cl
                 if not kw(l, "on") { return error(c, l, "expected 'on <field>' — e.g. join users on user_id") }
                 let fs: i64 = 0
                 let fl = ident(l, &fs)
                 if fl == 0 { return error(c, l, "expected a field after 'on'") }
-                (*c).jloff = buf.len((*p).arena)
-                (*c).jln = fl
+                let loff = buf.len((*p).arena)
                 buf.bytes((*p).arena, (*l).p + fs, fl)
-                (*c).jroff = buf.len((*p).arena)
+                let roff = buf.len((*p).arena)
+                let rn = 2
                 if sym(l, "==") or sym(l, "=") {
                     let rs: i64 = 0
                     let rl = ident(l, &rs)
                     if rl == 0 { return error(c, l, "expected the other collection's field after '='") }
-                    (*c).jrn = rl
+                    rn = rl
                     buf.bytes((*p).arena, (*l).p + rs, rl)
                 } else {
-                    (*c).jrn = 2
                     buf.text((*p).arena, "id")
                 }
-                (*c).jaoff = buf.len((*p).arena)
+                let aoff = buf.len((*p).arena)
+                let an = cl
                 if kw(l, "as") {
                     let as_: i64 = 0
                     let al = ident(l, &as_)
                     if al == 0 { return error(c, l, "expected a name after 'as'") }
-                    (*c).jan = al
+                    an = al
                     buf.bytes((*p).arena, (*l).p + as_, al)
                 } else {
-                    (*c).jan = cl
                     buf.bytes((*p).arena, (*l).p + cs, cl)
                 }
+                vec.push64((*c).joins, ((*l).p + cs) as i64)
+                vec.push64((*c).joins, cl)
+                vec.push64((*c).joins, loff)
+                vec.push64((*c).joins, fl)
+                vec.push64((*c).joins, roff)
+                vec.push64((*c).joins, rn)
+                vec.push64((*c).joins, aoff)
+                vec.push64((*c).joins, an)
+                (*c).jcn = vec.len64((*c).joins) / 8
             } else if kw(l, "limit") {
                 let v: i64 = 0
                 if not integer(l, &v) or v < 0 { return error(c, l, "expected a number after 'limit'") }
@@ -816,8 +824,7 @@ fn parse_inner(c *Cmd, l *json.Lex) bool {
             (*c).kind = GET()
             if not coll_name(c, l) { return false }
             if not id_list(c, l) { return false }
-            if kw(l, "fields") { return parse_fields(c, l) }
-            return true
+            return parse_clauses(c, l)
         }
         if kw(l, "find") or kw(l, "select") or kw(l, "list") {
             (*c).kind = FIND()

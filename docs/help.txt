@@ -38,6 +38,9 @@ JOIN (after find ... where ...)
   find orders where total > 30 join users on user_id            -> each order gets "users": {doc} or null
   find orders join users on user_id as buyer                    -> rename the embedded field
   find users join orders on id = user_id as orders              -> other field: "orders": [docs] (max 100)
+  find orders join users on user_id as user join companies on user.company_id as company
+                                     -> several joins; "alias.field" reads from an earlier join
+  joins also work with get and search
 
 TRANSACTIONS (one connection)
   begin                     then insert/upsert/update/delete are checked and queued ("queued":true)

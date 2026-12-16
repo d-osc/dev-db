@@ -246,6 +246,27 @@ def main():
         check("join on another field -> array", r["docs"][0]["buyer"][0]["name"] == "Bob" and r["docs"][0]["total"] == 90, r)
         r = c.q("find users where name = 'Ann' join orders on id = user_id as orders")
         check("one-to-many", [o["total"] for o in r["docs"][0]["orders"]] == [90], r)
+        c.q('insert companies [{"name":"Acme"},{"name":"Globex"}]')
+        c.q('update users 1 {"company_id":2}')
+        c.q('update users 2 {"company_id":1}')
+        c.q('insert products [{"sku":"A1","title":"Kettle"},{"sku":"B2","title":"Mug"}]')
+        c.q('update orders 1 {"sku":"B2"}')
+        c.q('update orders 2 {"sku":"A1"}')
+        r = c.q("find orders where total > 30 join users on user_id as user join products on sku = sku as product "
+                "order by total desc")
+        check("two joins in one query",
+              [(d["user"]["name"], d["product"][0]["title"]) for d in r["docs"]] == [("Ann", "Mug"), ("Bob", "Kettle")], r)
+        r = c.q("find orders where total > 30 join users on user_id as user join companies on user.company_id as company "
+                "order by total desc fields total")
+        check("chained join through a previous join",
+              [(d["total"], d["company"]["name"]) for d in r["docs"]] == [(90, "Globex"), (40, "Acme")], r)
+        r = c.q("find orders where total < 10 join users on user_id as user join companies on user.company_id as company")
+        check("chain after a missing match -> null", r["docs"][0]["user"] is None and r["docs"][0]["company"] is None, r)
+        r = c.q("get orders [1,2] join users on user_id as user")
+        check("join in get", [d["user"]["name"] for d in r["docs"]] == ["Ann", "Bob"], r)
+        c.q('update users 1 {"bio":"loves kettles"}')
+        r = c.q('search users "kettles" join orders on id = user_id as orders')
+        check("join in search", r["docs"][0]["name"] == "Ann" and r["docs"][0]["orders"][0]["total"] == 90 and "_score" in r["docs"][0], r)
         c.close()
     finally:
         ts.stop(srv)

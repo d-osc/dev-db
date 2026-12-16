@@ -540,19 +540,9 @@ fn cmd_find(db *DB, cmd *query.Cmd, out *buf.Buf) {
             return
         }
         let p = (*cmd).plan
-        // join: ถือ read lock ทั้งสอง collection ตามลำดับใน catalog (กัน deadlock กับ transaction)
-        let jc = null as *store.Coll
-        if (*cmd).jcn > 0 { jc = find_coll(db, (*cmd).jcp, (*cmd).jcn) }
-        if jc == c { jc = null as *store.Coll }
-        let jfirst = false
-        if jc != null {
-            sys.rlock((*db).lock)
-            jfirst = coll_index(db, jc) < coll_index(db, c)
-            sys.runlock((*db).lock)
-            if jfirst { sys.rlock((*jc).lock) }
-        }
-        sys.rlock((*c).lock)
-        if jc != null and not jfirst { sys.rlock((*jc).lock) }
+        let jn = joins_make(db, cmd)
+        let held = lock_reads(db, c, jn)
+        joins_bind(cmd, c, jn)
         engine.bind(p, c)
         let bits = engine.select(p, c)
         let n = (*c).n
@@ -572,16 +562,10 @@ fn cmd_find(db *DB, cmd *query.Cmd, out *buf.Buf) {
         buf.text(out, ",\"count\":")
         buf.num(out, vec.len64(rows))
         if (*cmd).offset + vec.len64(rows) < total { buf.text(out, ",\"more\":true") }
-        if (*cmd).jcn > 0 {
-            let target = jc
-            if target == null and find_coll(db, (*cmd).jcp, (*cmd).jcn) == c { target = c }
-            joined_docs(out, cmd, c, rows, fields, target)
-        } else {
-            docs(out, c, rows, fields)
-        }
+        if (*jn).n > 0 { joined_docs(out, cmd, c, rows, fields, jn) } else { docs(out, c, rows, fields) }
         warn_fields(out, p, c)
-        if jc != null { sys.runlock((*jc).lock) }
-        sys.runlock((*c).lock)
+        unlock_reads(held)
+        joins_free(jn)
         if fields != null { vec.free64(fields) }
         vec.free64(rows)
         sys.release(bits as *u8)
@@ -633,45 +617,174 @@ fn join_matches(c *store.Coll, lci i64, row i64, jc *store.Coll, rci i64, max i6
 }
 
 // เอกสารพร้อมผลของ join: remote = id → object หรือ null, ฟิลด์อื่น → array ของเอกสารที่ตรง
-fn joined_docs(out *buf.Buf, cmd *query.Cmd, c *store.Coll, rows *vec.V64, fields *vec.V64, jc *store.Coll) {
+// join หลายตัว: แต่ละ join มีปลายทาง (jc), ต้นทาง (main หรือ join ก่อนหน้า), ฟิลด์ทั้งสองฝั่ง
+struct Joins { n i64; colls *i64; src *i64; lci *i64; rci *i64; single *i64; mrow *i64 }
+
+fn jget(cmd *query.Cmd, k i64, slot i64) i64 { unsafe { return vec.get64((*cmd).joins, k * 8 + slot) } }
+
+// หา collection ปลายทางของทุก join (ยังไม่ถือ lock)
+fn joins_make(db *DB, cmd *query.Cmd) *Joins {
     unsafe {
-        let ar = query.arena((*cmd).plan)
-        let lci = field_index(cmd, c, (*cmd).jloff, (*cmd).jln)
-        let rci = -1
-        if jc != null {
-            if (*cmd).jrn == 2 and ar[(*cmd).jroff] == (105 as u8) and ar[(*cmd).jroff + 1] == (100 as u8) {
-                rci = -2
-            } else {
-                rci = store.col_find(jc, ar + (*cmd).jroff, (*cmd).jrn)
+        let n = 0
+        if (*cmd).joins != null { n = vec.len64((*cmd).joins) / 8 }
+        let j = sys.alloc(56) as *Joins
+        *j = Joins(n, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64)
+        for k in 0..n {
+            (*j).colls[k] = find_coll(db, jget(cmd, k, 0) as *u8, jget(cmd, k, 1)) as i64
+        }
+        return j
+    }
+}
+
+fn joins_free(j *Joins) {
+    unsafe {
+        sys.release((*j).colls as *u8)
+        sys.release((*j).src as *u8)
+        sys.release((*j).lci as *u8)
+        sys.release((*j).rci as *u8)
+        sys.release((*j).single as *u8)
+        sys.release((*j).mrow as *u8)
+        sys.release(j as *u8)
+    }
+}
+
+// read lock ของ c และทุก collection ปลายทาง ตามลำดับใน catalog (กัน deadlock) — คืนรายการที่ lock ไว้
+fn lock_reads(db *DB, c *store.Coll, j *Joins) *vec.V64 {
+    unsafe {
+        let set = vec.new64(4)
+        vec.push64(set, c as i64)
+        for k in 0..(*j).n {
+            let jc = (*j).colls[k]
+            if jc != 0 {
+                let seen = false
+                for q in 0..vec.len64(set) {
+                    if vec.get64(set, q) == jc { seen = true }
+                }
+                if not seen { vec.push64(set, jc) }
             }
         }
-        let single = (*cmd).jrn == 2 and ar[(*cmd).jroff] == (105 as u8) and ar[(*cmd).jroff + 1] == (100 as u8)
-        buf.text(out, ",\"docs\":[")
-        for i in 0..vec.len64(rows) {
-            if i > 0 { buf.byte(out, 44) }
-            let r = vec.get64(rows, i)
-            store.render(c, r, out, fields)
-            (*out).len -= 1
-            if buf.len(out) > 0 and (buf.ptr(out))[buf.len(out) - 1] != (123 as u8) { buf.byte(out, 44) }
-            buf.jstr(out, ar + (*cmd).jaoff, (*cmd).jan)
+        let m = vec.len64(set)
+        if m > 1 {
+            let ord = vec.new64(m)
+            sys.rlock((*db).lock)
+            for q in 0..m { vec.push64(ord, coll_index(db, vec.get64(set, q) as *store.Coll)) }
+            sys.runlock((*db).lock)
+            let sd = vec.data64(set)
+            let od = vec.data64(ord)
+            for a in 1..m {
+                let x = sd[a]
+                let xo = od[a]
+                let b = a - 1
+                while b >= 0 and od[b] > xo {
+                    sd[b + 1] = sd[b]
+                    od[b + 1] = od[b]
+                    b -= 1
+                }
+                sd[b + 1] = x
+                od[b + 1] = xo
+            }
+            vec.free64(ord)
+        }
+        for q in 0..m { sys.rlock((*(vec.get64(set, q) as *store.Coll)).lock) }
+        return set
+    }
+}
+
+fn unlock_reads(set *vec.V64) {
+    unsafe {
+        let q = vec.len64(set) - 1
+        while q >= 0 {
+            sys.runlock((*(vec.get64(set, q) as *store.Coll)).lock)
+            q -= 1
+        }
+        vec.free64(set)
+    }
+}
+
+// ผูกชื่อฟิลด์ของ join (เรียกขณะถือ lock แล้ว)
+fn joins_bind(cmd *query.Cmd, c *store.Coll, j *Joins) {
+    unsafe {
+        let ar = query.arena((*cmd).plan)
+        for k in 0..(*j).n {
+            let loff = jget(cmd, k, 2)
+            let ln = jget(cmd, k, 3)
+            let roff = jget(cmd, k, 4)
+            let rn = jget(cmd, k, 5)
+            let single = rn == 2 and ar[roff] == (105 as u8) and ar[roff + 1] == (100 as u8)
+            if single { (*j).single[k] = 1 } else { (*j).single[k] = 0 }
+            // ต้นทาง: ฟิลด์ของ main หรือ <alias>.<field> ของ join ก่อนหน้า
+            (*j).src[k] = -1
+            (*j).lci[k] = field_index(cmd, c, loff, ln)
+            if (*j).lci[k] == -1 {
+                for q in 0..k {
+                    let aoff = jget(cmd, q, 6)
+                    let an = jget(cmd, q, 7)
+                    if (*j).single[q] != 0 and (*j).colls[q] != 0 and ln > an + 1 and ar[loff + an] == (46 as u8) and sys.eq_bytes(ar + loff, an, ar + aoff, an) {
+                        let qc = (*j).colls[q] as *store.Coll
+                        let fo = loff + an + 1
+                        let fl = ln - an - 1
+                        (*j).src[k] = q
+                        if fl == 2 and ar[fo] == (105 as u8) and ar[fo + 1] == (100 as u8) { (*j).lci[k] = -2 } else { (*j).lci[k] = store.col_find(qc, ar + fo, fl) }
+                    }
+                }
+            }
+            (*j).rci[k] = -1
+            let jc = (*j).colls[k]
+            if jc != 0 {
+                if single { (*j).rci[k] = -2 } else { (*j).rci[k] = store.col_find(jc as *store.Coll, ar + roff, rn) }
+            }
+        }
+    }
+}
+
+// เอกสารหนึ่งตัวพร้อมผลของทุก join (render ของ main แล้วต่อท้ายด้วยฟิลด์ของ join)
+fn render_joined(out *buf.Buf, cmd *query.Cmd, c *store.Coll, r i64, fields *vec.V64, j *Joins) {
+    unsafe {
+        let ar = query.arena((*cmd).plan)
+        store.render(c, r, out, fields)
+        (*out).len -= 1
+        for k in 0..(*j).n {
+            if (buf.ptr(out))[buf.len(out) - 1] != (123 as u8) { buf.byte(out, 44) }
+            buf.jstr(out, ar + jget(cmd, k, 6), jget(cmd, k, 7))
             buf.byte(out, 58)
+            let jc = (*j).colls[k] as *store.Coll
+            let sc = c
+            let sr = r
+            if (*j).src[k] >= 0 {
+                sc = (*j).colls[(*j).src[k]] as *store.Coll
+                sr = (*j).mrow[(*j).src[k]]
+            }
             let m = null as *vec.V64
-            if jc != null { m = join_matches(c, lci, r, jc, rci, 100) } else { m = vec.new64(1) }
-            if single {
-                if vec.len64(m) > 0 { store.render(jc, vec.get64(m, 0), out, null as *vec.V64) } else { buf.text(out, "null") }
+            if jc != null and sc != null and sr >= 0 { m = join_matches(sc, (*j).lci[k], sr, jc, (*j).rci[k], 100) } else { m = vec.new64(1) }
+            (*j).mrow[k] = -1
+            if (*j).single[k] != 0 {
+                if vec.len64(m) > 0 {
+                    (*j).mrow[k] = vec.get64(m, 0)
+                    store.render(jc, vec.get64(m, 0), out, null as *vec.V64)
+                } else {
+                    buf.text(out, "null")
+                }
             } else {
                 buf.byte(out, 91)
-                for k in 0..vec.len64(m) {
-                    if k > 0 { buf.byte(out, 44) }
-                    store.render(jc, vec.get64(m, k), out, null as *vec.V64)
+                for q in 0..vec.len64(m) {
+                    if q > 0 { buf.byte(out, 44) }
+                    store.render(jc, vec.get64(m, q), out, null as *vec.V64)
                 }
                 buf.byte(out, 93)
             }
             vec.free64(m)
-            buf.byte(out, 125)
         }
-        buf.byte(out, 93)
+        buf.byte(out, 125)
     }
+}
+
+fn joined_docs(out *buf.Buf, cmd *query.Cmd, c *store.Coll, rows *vec.V64, fields *vec.V64, j *Joins) {
+    buf.text(out, ",\"docs\":[")
+    for i in 0..vec.len64(rows) {
+        if i > 0 { buf.byte(out, 44) }
+        render_joined(out, cmd, c, vec.get64(rows, i), fields, j)
+    }
+    buf.byte(out, 93)
 }
 
 fn cmd_get(db *DB, cmd *query.Cmd, out *buf.Buf) {
@@ -681,7 +794,9 @@ fn cmd_get(db *DB, cmd *query.Cmd, out *buf.Buf) {
             empty_result(out, db, cmd, true)
             return
         }
-        sys.rlock((*c).lock)
+        let jn = joins_make(db, cmd)
+        let held = lock_reads(db, c, jn)
+        joins_bind(cmd, c, jn)
         let fields = resolve_fields(cmd, c)
         let ids = (*cmd).ids
         let found = vec.new64(vec.len64(ids))
@@ -692,7 +807,7 @@ fn cmd_get(db *DB, cmd *query.Cmd, out *buf.Buf) {
         }
         buf.text(out, "{\"ok\":true,\"count\":")
         buf.num(out, vec.len64(found))
-        docs(out, c, found, fields)
+        if (*jn).n > 0 { joined_docs(out, cmd, c, found, fields, jn) } else { docs(out, c, found, fields) }
         if vec.len64(miss) > 0 {
             buf.text(out, ",\"missing\":[")
             for i in 0..vec.len64(miss) {
@@ -701,7 +816,8 @@ fn cmd_get(db *DB, cmd *query.Cmd, out *buf.Buf) {
             }
             buf.byte(out, 93)
         }
-        sys.runlock((*c).lock)
+        unlock_reads(held)
+        joins_free(jn)
         if fields != null { vec.free64(fields) }
         vec.free64(found)
         vec.free64(miss)
@@ -1374,7 +1490,9 @@ fn cmd_search(db *DB, cmd *query.Cmd, out *buf.Buf) {
             return
         }
         let p = (*cmd).plan
-        sys.rlock((*c).lock)
+        let jn = joins_make(db, cmd)
+        let held = lock_reads(db, c, jn)
+        joins_bind(cmd, c, jn)
         engine.bind(p, c)
         let n = (*c).n
         let filter = null as *u64
@@ -1397,7 +1515,7 @@ fn cmd_search(db *DB, cmd *query.Cmd, out *buf.Buf) {
         for i in 0..vec.len64(rows) {
             if i > 0 { buf.byte(out, 44) }
             let r = vec.get64(rows, i)
-            store.render(c, r, out, fields)
+            render_joined(out, cmd, c, r, fields, jn)
             (*out).len -= 1
             buf.text(out, ",\"_score\":")
             buf.real(out, sys.llround(scores[i] * 1000.0) as f64 / 1000.0)
@@ -1405,7 +1523,8 @@ fn cmd_search(db *DB, cmd *query.Cmd, out *buf.Buf) {
         }
         buf.byte(out, 93)
         warn_fields(out, p, c)
-        sys.runlock((*c).lock)
+        unlock_reads(held)
+        joins_free(jn)
         if fields != null { vec.free64(fields) }
         vec.free64(rows)
         sys.release(scores as *u8)
