@@ -37,6 +37,7 @@ fn INDEX() i64 { return 25 }
 fn UNINDEX() i64 { return 26 }
 fn AGGREGATE() i64 { return 27 }
 fn CHECKPOINT() i64 { return 28 }
+fn REBALANCE() i64 { return 29 }
 
 // ฟังก์ชันของ aggregate
 fn A_COUNT() i64 { return 1 }
@@ -1010,6 +1011,10 @@ fn parse_inner(c *Cmd, l *json.Lex) bool {
         }
         if kw(l, "checkpoint") {
             (*c).kind = CHECKPOINT()
+            return true
+        }
+        if kw(l, "rebalance") {
+            (*c).kind = REBALANCE()
             return true
         }
         if kw(l, "_replicate") {

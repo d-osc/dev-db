@@ -23,7 +23,8 @@ use exec
 
 // opts/names/pools: array ขนาด n (pointer เก็บเป็น i64) · pools = connection ที่ว่างของแต่ละ shard
 // docs = จำนวนเอกสารล่าสุดของแต่ละ shard (จาก ping ทุก 2 วินาที + insert ที่ส่งไประหว่างนั้น)
-struct Router { n i64; opts *i64; names *i64; pools *i64; lock *u8; rr i64; wseq i64; subs *vec.V64; docs *i64 }
+// mv = การเขียนถือฝั่งอ่าน, rebalance ถือฝั่งเขียนระหว่างย้ายแต่ละก้อน (การเขียนผ่าน router ไม่หายระหว่างย้าย)
+struct Router { n i64; opts *i64; names *i64; pools *i64; lock *u8; rr i64; wseq i64; subs *vec.V64; docs *i64; mv *u8 }
 
 // watch หนึ่งรายการของ client: stream เฉพาะต่อ shard + thread อ่าน event
 struct RSub { id i64; cn *conn.Conn; sts *i64; live i64; stop i64; rt *Router }
@@ -33,8 +34,8 @@ fn SLOTS() i64 { return 1024 }
 
 fn make(n i64) *Router {
     unsafe {
-        let rt = sys.alloc(72) as *Router
-        *rt = Router(n, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.lock_new(), 0, 0, vec.new64(4), sys.zalloc(n * 8 + 8) as *i64)
+        let rt = sys.alloc(80) as *Router
+        *rt = Router(n, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.lock_new(), 0, 0, vec.new64(4), sys.zalloc(n * 8 + 8) as *i64, sys.lock_new())
         for s in 0..n { (*rt).pools[s] = vec.new64(8) as i64 }
         return rt
     }
@@ -401,14 +402,16 @@ fn first_error(rt *Router, reps *i64, out *buf.Buf) bool {
 // คืน id สากล (หรือ -1 ถ้าไม่มี)
 fn put_doc(rt *Router, out *buf.Buf, p *u8, n i64, s i64, drop_id bool, skp *u8, skn i64) i64 {
     unsafe {
+        let moved = gid_of_moved(p, n)
         let it = it_make(p, n)
         let gid = -1
+        if moved >= 0 { gid = moved }
         let first = true
         buf.byte(out, 123)
         while next_member(it) {
             let is_id = key_is(it, "id") and vkind(it) == json.INT()
-            if is_id { gid = vint(it) * SLOTS() + s }
-            let skip = (is_id and drop_id) or (skn > 0 and key_eq(it, skp, skn))
+            if is_id and moved < 0 { gid = vint(it) * SLOTS() + s }
+            let skip = (is_id and drop_id) or (skn > 0 and key_eq(it, skp, skn)) or key_is(it, "_gid")
             if not skip {
                 if not first { buf.byte(out, 44) }
                 first = false
@@ -420,6 +423,19 @@ fn put_doc(rt *Router, out *buf.Buf, p *u8, n i64, s i64, drop_id bool, skp *u8,
         buf.byte(out, 125)
         it_free(it)
         return gid
+    }
+}
+
+// id สากลเดิมของเอกสารที่ถูกย้ายโดย rebalance (ฟิลด์ _gid) หรือ -1
+fn gid_of_moved(p *u8, n i64) i64 {
+    unsafe {
+        let it = it_make(p, n)
+        let g = -1
+        while next_member(it) {
+            if key_is(it, "_gid") and vkind(it) == json.INT() { g = vint(it) }
+        }
+        it_free(it)
+        return g
     }
 }
 
@@ -957,6 +973,7 @@ fn do_ids(rt *Router, cmd *query.Cmd, p *u8, n i64, out *buf.Buf) bool {
                 if kind == query.GET() {
                     add_clauses(b, p, cl, CL_FIELDS())
                     if drop_id { buf.text(b, " fields id") }
+                    if (*cmd).fields != null { buf.text(b, " fields _gid") }
                 }
                 if kind == query.UPDATE() {
                     buf.byte(b, 32)
@@ -980,6 +997,42 @@ fn do_ids(rt *Router, cmd *query.Cmd, p *u8, n i64, out *buf.Buf) bool {
             for s in 0..N {
                 if cmds[s] != 0 { docs_add(rt, d, rep_ptr(reps, s), rep_len(reps, s), s, false) }
             }
+            // id ที่ shard เดิมไม่มี: อาจถูกย้ายโดย rebalance → หาจาก _gid ในทุก shard
+            let miss = buf.make(64)
+            let nm = 0
+            let ids0 = (*cmd).ids
+            for jx in 0..vec.len64(ids0) {
+                let g = vec.get64(ids0, jx)
+                let hit = false
+                for ix in 0..docs_n(d) {
+                    if vec.get64((*d).gids, ix) == g { hit = true }
+                }
+                if not hit and g >= 0 {
+                    if nm > 0 { buf.byte(miss, 44) }
+                    buf.num(miss, g)
+                    nm += 1
+                }
+            }
+            if nm > 0 {
+                let fb = buf.make(128)
+                buf.text(fb, "find ")
+                coll_text(fb, cmd)
+                buf.text(fb, " where _gid in [")
+                buf.bytes(fb, buf.ptr(miss), buf.len(miss))
+                buf.text(fb, "] limit ")
+                buf.num(fb, nm)
+                let cl2 = clauses(p, n)
+                add_clauses(fb, p, cl2, CL_FIELDS())
+                vec.free64(cl2)
+                if (*cmd).fields != null { buf.text(fb, " fields _gid") }
+                let reps2 = broadcast(rt, buf.ptr(fb), buf.len(fb), true, out)
+                if reps2 != null {
+                    for s in 0..N { docs_add(rt, d, rep_ptr(reps2, s), rep_len(reps2, s), s, false) }
+                    bufs_free(rt, reps2)
+                }
+                buf.free(fb)
+            }
+            buf.free(miss)
             // เรียงตามลำดับ id ที่ขอ
             let ids = (*cmd).ids
             let cnt = 0
@@ -1010,6 +1063,37 @@ fn do_ids(rt *Router, cmd *query.Cmd, p *u8, n i64, out *buf.Buf) bool {
             for s in 0..N {
                 if cmds[s] != 0 { total += int_key(rep_ptr(reps, s), rep_len(reps, s), key) }
             }
+            // shard เดิมแก้ได้ไม่ครบ: เอกสารที่เหลืออาจถูกย้ายโดย rebalance → ใช้ _gid ในทุก shard
+            let want = 0
+            let lst = buf.make(64)
+            let ids1 = (*cmd).ids
+            for jx in 0..vec.len64(ids1) {
+                let g = vec.get64(ids1, jx)
+                if g >= SLOTS() and g % SLOTS() < N {
+                    if want > 0 { buf.byte(lst, 44) }
+                    buf.num(lst, g)
+                    want += 1
+                }
+            }
+            if total < want {
+                let fb = buf.make(128)
+                if kind == query.UPDATE() { buf.text(fb, "update ") } else { buf.text(fb, "delete ") }
+                coll_text(fb, cmd)
+                buf.text(fb, " where _gid in [")
+                buf.bytes(fb, buf.ptr(lst), buf.len(lst))
+                buf.byte(fb, 93)
+                if kind == query.UPDATE() {
+                    buf.text(fb, " set ")
+                    buf.bytes(fb, (*cmd).jp, (*cmd).jn)
+                }
+                let reps2 = broadcast(rt, buf.ptr(fb), buf.len(fb), false, out)
+                if reps2 != null {
+                    for s in 0..N { total += int_key(rep_ptr(reps2, s), rep_len(reps2, s), key) }
+                    bufs_free(rt, reps2)
+                }
+                buf.free(fb)
+            }
+            buf.free(lst)
             buf.text(out, "{\"ok\":true,\"")
             buf.text(out, key)
             buf.text(out, "\":")
@@ -1072,7 +1156,52 @@ fn do_upsert(rt *Router, cmd *query.Cmd, p *u8, n i64, out *buf.Buf) bool {
         } else if first_error(rt, reps, out) {
             ok = false
         } else {
-            put_doc(rt, out, rep_ptr(reps, target), rep_len(reps, target), target, false, null as *u8, 0)
+            let rp = rep_ptr(reps, target)
+            let rn = rep_len(reps, target)
+            let moved = -1
+            let lid = int_key(rp, rn, "id")
+            let cs: i64 = 0
+            let cn2: i64 = 0
+            if find_key(rp, rn, sys.sptr("created"), 7, &cs, &cn2) and rp[cs] == (102 as u8) {
+                // แก้เอกสารที่มีอยู่แล้ว: ถ้าเคยถูกย้าย id จริงอยู่ใน _gid
+                let gb = buf.make(64)
+                buf.text(gb, "get ")
+                coll_text(gb, cmd)
+                buf.byte(gb, 32)
+                buf.num(gb, lid)
+                buf.text(gb, " fields _gid\n")
+                let c2 = bufs(rt)
+                c2[target] = gb as i64
+                let r2 = reply_bufs(rt)
+                if ask(rt, c2, r2, true) < 0 {
+                    let vs: i64 = 0
+                    let vn: i64 = 0
+                    let gp = rep_ptr(r2, target)
+                    if find_key(gp, rep_len(r2, target), sys.sptr("docs"), 4, &vs, &vn) {
+                        let it2 = it_make(gp + vs, vn)
+                        if next_elem(it2) { moved = gid_of_moved(gp + vs + (*it2).vs, (*it2).vn) }
+                        it_free(it2)
+                    }
+                }
+                bufs_free(rt, c2)
+                bufs_free(rt, r2)
+            }
+            if moved >= 0 {
+                let it = it_make(rp, rn)
+                let first = true
+                buf.byte(out, 123)
+                while next_member(it) {
+                    if not first { buf.byte(out, 44) }
+                    first = false
+                    buf.jstr(out, buf.ptr((*it).key), buf.len((*it).key))
+                    buf.byte(out, 58)
+                    if key_is(it, "id") { buf.num(out, moved) } else { buf.bytes(out, rp + (*it).vs, (*it).vn) }
+                }
+                buf.byte(out, 125)
+                it_free(it)
+            } else {
+                put_doc(rt, out, rp, rn, target, false, null as *u8, 0)
+            }
         }
         bufs_free(rt, cmds)
         bufs_free(rt, reps)
@@ -1104,6 +1233,7 @@ fn do_find(rt *Router, cmd *query.Cmd, p *u8, n i64, out *buf.Buf) bool {
         if ofn > 0 { add_clauses(t, p, cl, CL_ORDER()) }
         add_clauses(t, p, cl, CL_FIELDS())
         if drop_id { buf.text(t, " fields id") }
+        if has_fields { buf.text(t, " fields _gid") }
         if add_of {
             buf.text(t, " fields ")
             buf.bytes(t, op, ofn)
@@ -1653,7 +1783,30 @@ fn do_describe(rt *Router, p *u8, n i64, out *buf.Buf) bool {
                 first = false
                 buf.jstr(out, buf.ptr((*it).key), buf.len((*it).key))
                 buf.byte(out, 58)
-                if key_is(it, "count") { buf.num(out, total) } else { buf.bytes(out, rp + (*it).vs, (*it).vn) }
+                if key_is(it, "count") {
+                    buf.num(out, total)
+                } else if key_is(it, "fields") {
+                    // ไม่แสดงฟิลด์ _gid (id เดิมของเอกสารที่ถูกย้าย)
+                    let fp = rp + (*it).vs
+                    let fi = it_make(fp, (*it).vn)
+                    let ff = true
+                    buf.byte(out, 91)
+                    while next_elem(fi) {
+                        let ns: i64 = 0
+                        let nn: i64 = 0
+                        let ep = fp + (*fi).vs
+                        let hide = find_key(ep, (*fi).vn, sys.sptr("name"), 4, &ns, &nn) and nn == 6 and sys.eq_bytes(ep + ns, 6, sys.sptr("\"_gid\""), 6)
+                        if not hide {
+                            if not ff { buf.byte(out, 44) }
+                            ff = false
+                            buf.bytes(out, ep, (*fi).vn)
+                        }
+                    }
+                    buf.byte(out, 93)
+                    it_free(fi)
+                } else {
+                    buf.bytes(out, rp + (*it).vs, (*it).vn)
+                }
             }
         }
         buf.text(out, ",\"shards\":")
@@ -1705,6 +1858,10 @@ fn do_ping(rt *Router, out *buf.Buf) bool {
 
 fn rewrite_event(rt *Router, sub *RSub, s i64, p *u8, n i64, out *buf.Buf) {
     unsafe {
+        let moved = -1
+        let ds: i64 = 0
+        let dn: i64 = 0
+        if find_key(p, n, sys.sptr("doc"), 3, &ds, &dn) and dn > 0 and p[ds] == (123 as u8) { moved = gid_of_moved(p + ds, dn) }
         let it = it_make(p, n)
         let first = true
         buf.byte(out, 123)
@@ -1716,7 +1873,7 @@ fn rewrite_event(rt *Router, sub *RSub, s i64, p *u8, n i64, out *buf.Buf) {
             if key_is(it, "watch") {
                 buf.num(out, (*sub).id)
             } else if key_is(it, "id") and vkind(it) == json.INT() {
-                buf.num(out, vint(it) * SLOTS() + s)
+                if moved >= 0 { buf.num(out, moved) } else { buf.num(out, vint(it) * SLOTS() + s) }
             } else if key_is(it, "doc") and p[(*it).vs] == (123 as u8) {
                 put_doc(rt, out, p + (*it).vs, (*it).vn, s, false, null as *u8, 0)
             } else {
@@ -1896,6 +2053,226 @@ fn do_unwatch(rt *Router, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) bool {
     }
 }
 
+// ---------- rebalance ----------
+//
+// ย้ายเอกสารจาก shard ที่มีมากไปยัง shard ที่มีน้อยทีละก้อน (ไม่เกิน 1,000) ต่อ collection จนต่างกันไม่เกินราว 0.1%
+// เอกสารที่ย้ายเก็บ id สากลเดิมในฟิลด์ _gid ที่ปลายทาง router แสดง _gid เป็น id และหาเอกสารที่ไม่อยู่ที่ shard เดิมด้วย _gid
+// ลำดับต่อก้อน: อ่านจากต้นทาง → insert ที่ปลายทาง → delete ที่ต้นทาง ระหว่างนั้นการเขียนผ่าน router รอ (ถือ mv ฝั่งเขียน)
+
+// ย้ายเอกสารสูงสุด k ตัวของ coll จาก shard src ไป dst คืนจำนวนที่ย้าย (-1 = ผิดพลาด ข้อความอยู่ใน out)
+fn move_batch(rt *Router, coll *u8, cn i64, src i64, dst i64, k i64, out *buf.Buf) i64 {
+    unsafe {
+        let N = (*rt).n
+        sys.wlock((*rt).mv)
+        let q1 = bufs(rt)
+        let b1 = buf.make(64)
+        buf.text(b1, "find ")
+        buf.bytes(b1, coll, cn)
+        buf.text(b1, " limit ")
+        buf.num(b1, k)
+        buf.byte(b1, 10)
+        q1[src] = b1 as i64
+        let r1 = reply_bufs(rt)
+        let moved = -1
+        let bad = ask(rt, q1, r1, true)
+        if bad >= 0 {
+            shard_down(rt, bad, out)
+        } else if first_error(rt, r1, out) {
+            // ข้อความอยู่ใน out แล้ว
+        } else {
+            let rp = rep_ptr(r1, src)
+            let vs: i64 = 0
+            let vn: i64 = 0
+            let ins = buf.make(4096)
+            let del = buf.make(256)
+            let m = 0
+            if find_key(rp, rep_len(r1, src), sys.sptr("docs"), 4, &vs, &vn) {
+                buf.text(ins, "insert ")
+                buf.bytes(ins, coll, cn)
+                buf.text(ins, " [")
+                buf.text(del, "delete ")
+                buf.bytes(del, coll, cn)
+                buf.text(del, " [")
+                let it = it_make(rp + vs, vn)
+                while next_elem(it) {
+                    let dp = rp + vs + (*it).vs
+                    let dl = (*it).vn
+                    let lid = int_key(dp, dl, "id")
+                    let g = gid_of_moved(dp, dl)
+                    if g < 0 { g = lid * SLOTS() + src }
+                    if m > 0 {
+                        buf.byte(ins, 44)
+                        buf.byte(del, 44)
+                    }
+                    buf.num(del, lid)
+                    // เอกสารเดิมโดยไม่มี id และ _gid แล้วเติม _gid
+                    let d2 = it_make(dp, dl)
+                    buf.byte(ins, 123)
+                    while next_member(d2) {
+                        if not key_is(d2, "id") and not key_is(d2, "_gid") {
+                            buf.jstr(ins, buf.ptr((*d2).key), buf.len((*d2).key))
+                            buf.byte(ins, 58)
+                            buf.bytes(ins, dp + (*d2).vs, (*d2).vn)
+                            buf.byte(ins, 44)
+                        }
+                    }
+                    it_free(d2)
+                    buf.text(ins, "\"_gid\":")
+                    buf.num(ins, g)
+                    buf.byte(ins, 125)
+                    m += 1
+                }
+                it_free(it)
+                buf.text(ins, "]\n")
+                buf.text(del, "]\n")
+            }
+            moved = 0
+            if m > 0 {
+                let q2 = bufs(rt)
+                q2[dst] = ins as i64
+                let r2 = reply_bufs(rt)
+                let bad2 = ask(rt, q2, r2, false)
+                q2[dst] = 0
+                if bad2 >= 0 {
+                    shard_down(rt, bad2, out)
+                    moved = -1
+                } else if first_error(rt, r2, out) {
+                    moved = -1
+                } else {
+                    let q3 = bufs(rt)
+                    q3[src] = del as i64
+                    let r3 = reply_bufs(rt)
+                    let bad3 = ask(rt, q3, r3, false)
+                    q3[src] = 0
+                    if bad3 >= 0 {
+                        shard_down(rt, bad3, out)
+                        moved = -1
+                    } else if first_error(rt, r3, out) {
+                        moved = -1
+                    } else {
+                        moved = m
+                    }
+                    bufs_free(rt, q3)
+                    bufs_free(rt, r3)
+                }
+                bufs_free(rt, q2)
+                bufs_free(rt, r2)
+            }
+            buf.free(ins)
+            buf.free(del)
+        }
+        bufs_free(rt, q1)
+        bufs_free(rt, r1)
+        sys.wunlock((*rt).mv)
+        return moved
+    }
+}
+
+fn do_rebalance(rt *Router, out *buf.Buf) bool {
+    unsafe {
+        let N = (*rt).n
+        let reps = broadcast(rt, sys.sptr("collections"), 11, true, out)
+        if reps == null { return false }
+        // ชื่อ collection (ไม่มี quote) และจำนวนต่อ shard
+        let names = strmap.make()
+        let counts = vec.new64(16)
+        let sb = buf.make(64)
+        for s in 0..N {
+            let rp = rep_ptr(reps, s)
+            let vs: i64 = 0
+            let vn: i64 = 0
+            if find_key(rp, rep_len(reps, s), sys.sptr("collections"), 11, &vs, &vn) {
+                let it = it_make(rp + vs, vn)
+                while next_elem(it) {
+                    let cp = rp + vs + (*it).vs
+                    let m = it_make(cp, (*it).vn)
+                    let cnt = 0
+                    buf.clear(sb)
+                    while next_member(m) {
+                        if key_is(m, "name") {
+                            let l = json.lex(cp + (*m).vs, (*m).vn)
+                            json.string(l, sb)
+                            sys.release(l as *u8)
+                        }
+                        if key_is(m, "count") { cnt = vint(m) }
+                    }
+                    it_free(m)
+                    let id = strmap.intern(names, buf.ptr(sb), buf.len(sb))
+                    while vec.len64(counts) < (id + 1) * N { vec.push64(counts, 0) }
+                    vec.set64(counts, id * N + s, cnt)
+                }
+                it_free(it)
+            }
+        }
+        bufs_free(rt, reps)
+        let total = 0
+        let ok = true
+        let report = buf.make(256)
+        let nc = strmap.count(names)
+        for ci in 0..nc {
+            if ok {
+                let cp = strmap.at(names, ci)
+                let cl = strmap.size(names, ci)
+                let all = 0
+                for s in 0..N { all += vec.get64(counts, ci * N + s) }
+                let slack = 1 + all / 1000
+                let moved = 0
+                let going = true
+                while going and ok {
+                    let hi = 0
+                    let lo = 0
+                    for s in 1..N {
+                        if vec.get64(counts, ci * N + s) > vec.get64(counts, ci * N + hi) { hi = s }
+                        if vec.get64(counts, ci * N + s) < vec.get64(counts, ci * N + lo) { lo = s }
+                    }
+                    let gap = vec.get64(counts, ci * N + hi) - vec.get64(counts, ci * N + lo)
+                    if gap <= slack {
+                        going = false
+                    } else {
+                        let k = gap / 2
+                        if k > 1000 { k = 1000 }
+                        let mv = move_batch(rt, cp, cl, hi, lo, k, out)
+                        if mv < 0 {
+                            ok = false
+                        } else if mv == 0 {
+                            going = false
+                        } else {
+                            vec.set64(counts, ci * N + hi, vec.get64(counts, ci * N + hi) - mv)
+                            vec.set64(counts, ci * N + lo, vec.get64(counts, ci * N + lo) + mv)
+                            moved += mv
+                        }
+                    }
+                }
+                if ci > 0 { buf.byte(report, 44) }
+                buf.text(report, "{\"name\":")
+                buf.jstr(report, cp, cl)
+                buf.text(report, ",\"moved\":")
+                buf.num(report, moved)
+                buf.text(report, ",\"per_shard\":[")
+                for s in 0..N {
+                    if s > 0 { buf.byte(report, 44) }
+                    buf.num(report, vec.get64(counts, ci * N + s))
+                }
+                buf.text(report, "]}")
+                total += moved
+            }
+        }
+        if ok {
+            buf.text(out, "{\"ok\":true,\"moved\":")
+            buf.num(out, total)
+            buf.text(out, ",\"collections\":[")
+            buf.bytes(out, buf.ptr(report), buf.len(report))
+            buf.text(out, "]}")
+        }
+        refresh(rt)
+        buf.free(report)
+        buf.free(sb)
+        strmap.free(names)
+        vec.free64(counts)
+        return ok
+    }
+}
+
 // ---------- ทางเข้า ----------
 
 fn run(rt *Router, db *exec.DB, cn *conn.Conn, p0 *u8, n0 i64, out *buf.Buf) bool {
@@ -1949,18 +2326,30 @@ fn run(rt *Router, db *exec.DB, cn *conn.Conn, p0 *u8, n0 i64, out *buf.Buf) boo
         } else if plan_uses_id((*cmd).plan) {
             fail(out, "conditions on id are not supported through the router", "use get/update/delete <collection> [ids]; ids are global (id_on_shard * 1024 + shard)")
             ok = false
+        } else if kind == query.REBALANCE() {
+            ok = do_rebalance(rt, out)
         } else if kind == query.INSERT() {
+            sys.rlock((*rt).mv)
             ok = do_insert(rt, cmd, out)
+            sys.runlock((*rt).mv)
         } else if kind == query.UPSERT() {
+            sys.rlock((*rt).mv)
             ok = do_upsert(rt, cmd, p, n, out)
+            sys.runlock((*rt).mv)
         } else if kind == query.GET() {
             ok = do_ids(rt, cmd, p, n, out)
         } else if (kind == query.UPDATE() or kind == query.DELETE()) and (*cmd).ids != null and vec.len64((*cmd).ids) > 0 {
+            sys.rlock((*rt).mv)
             ok = do_ids(rt, cmd, p, n, out)
+            sys.runlock((*rt).mv)
         } else if kind == query.UPDATE() {
+            sys.rlock((*rt).mv)
             ok = do_sum(rt, p, n, "updated", out)
+            sys.runlock((*rt).mv)
         } else if kind == query.DELETE() {
+            sys.rlock((*rt).mv)
             ok = do_sum(rt, p, n, "deleted", out)
+            sys.runlock((*rt).mv)
         } else if kind == query.FIND() or kind == query.SEARCH() {
             ok = do_find(rt, cmd, p, n, out)
         } else if kind == query.COUNT() {

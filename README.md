@@ -132,7 +132,11 @@ client ต่อ router เหมือนต่อ server ปกติ (TCP, HT
 - `insert` ลง shard ที่มีเอกสารน้อยที่สุด (router ถาม `ping` ทุก 2 วินาที) ส่วน bulk insert แบ่งเป็นก้อนละ shard
 - id ที่ client เห็นเป็น id สากล = id ใน shard × 1024 + ลำดับของ shard ใน `--shards` (รองรับได้ถึง 1024 shard)
 - **เพิ่ม shard ได้ภายหลัง**: เติม shard ใหม่ต่อท้าย `--shards` แล้วเริ่ม router ใหม่ id เดิมไม่เปลี่ยน
-  และ shard ใหม่ (ว่าง) จะรับเอกสารใหม่ก่อนจนจำนวนใกล้เคียงตัวอื่น (ข้อมูลเก่าไม่ถูกย้าย)
+  และ shard ใหม่ (ว่าง) จะรับเอกสารใหม่ก่อนจนจำนวนใกล้เคียงตัวอื่น
+- **`rebalance`** (ส่งให้ router): ย้ายเอกสารเก่าจาก shard ที่มีมากไป shard ที่มีน้อยทีละก้อน 1,000 เอกสารจนแต่ละ collection
+  ต่างกันไม่เกินราว 0.1% **id ของเอกสารไม่เปลี่ยน** (เอกสารที่ย้ายจำ id เดิมไว้ในฟิลด์ภายใน `_gid` ซึ่ง router ไม่แสดง)
+  ระหว่างย้ายแต่ละก้อน การเขียนผ่าน router รอสั้น ๆ จึงไม่มีการเขียนที่หาย การอ่านทำงานต่อได้ตลอด
+  (วัดได้: ย้าย 66,875 เอกสารจาก 2 shard ไป shard ที่ 3 ใน 0.19 วินาทีบนเครื่องเดียว)
 - `get` / `update` / `delete` ด้วย id ไปเฉพาะ shard เจ้าของ
 - `find`, `count`, `search`, `stats`, `aggregate`, `update/delete where` และ `watch` ส่งทุก shard พร้อมกันแล้วรวมผล
   (ลำดับ `order by` และผล `aggregate` ตรงกับเครื่องเดียว)
@@ -296,7 +300,7 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 python tests\run_all.py     # รันทุกชุด
 ```
 
-ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 432 เคส) และผ่านครบทั้งบน Windows และ Linux:
+ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 447 เคส) และผ่านครบทั้งบน Windows และ Linux:
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
@@ -312,7 +316,7 @@ python tests\run_all.py     # รันทุกชุด
 | `test_checkpoint.py` | 53 | compact → restart ได้คำตอบเหมือนเดิม (RAM และ `--paged`), checkpoint หาย, checkpoint อัตโนมัติ, replica ต่อข้าม checkpoint ของ leader |
 | `test_ckpt_live.py` | 36 | checkpoint และ compact ขณะ 4 client เขียนต่อเนื่อง: การเขียนไม่หยุดรอนาน, index ถูกต้องเท่ากับ compact ตอนเงียบ, restart ได้สถานะเดิมทุกอย่าง |
 | `test_parallel.py` | 46 | `--query-threads 8` ได้คำตอบเท่ากับ thread เดียวทุกคำสั่ง (filter, order by, aggregate, stats, count by, search; 400,000 เอกสาร) รวม 12 client ใช้ pool พร้อมกัน |
-| `test_router.py` | 54 | router 3 shard เทียบกับเครื่องเดียว: find/count/search/stats/aggregate/SQL, id, upsert, watch, auth, shard ล่ม, เพิ่ม shard |
+| `test_router.py` | 69 | router 3 shard เทียบกับเครื่องเดียว: find/count/search/stats/aggregate/SQL, id, upsert, watch, auth, shard ล่ม, เพิ่ม shard, rebalance (รวมระหว่างมีการเขียน) |
 | `test_mcp.py` | 10 | MCP protocol แบบเดียวกับที่ agent ใช้ |
 
 ## โครงสร้างโค้ด
@@ -350,6 +354,8 @@ python tests\run_all.py     # รันทุกชุด
 - `--paged` ทำให้ข้อมูลใหญ่กว่า RAM ได้ แต่ query ที่ต้อง scan ข้อมูลที่ไม่อยู่ใน RAM จะช้าตามความเร็วดิสก์
 - transaction ไม่มี isolation ระดับ snapshot: อ่านเห็นข้อมูลที่ commit แล้วรวมกับคิวของตัวเอง แต่ไม่ได้กันการเขียนของ client อื่นระหว่างทาง
 - join ทำงานในเครื่องเดียว (ผ่าน router ใช้ไม่ได้) และฝั่ง "หลายเอกสาร" คืนได้สูงสุด 100 เอกสารต่อแถว
-- router ไม่ย้ายข้อมูลเก่าระหว่าง shard (เพิ่ม shard แล้วเอกสารเดิมอยู่ที่เดิม shard ใหม่รับเอกสารใหม่ก่อน) และต้องไม่สลับลำดับใน `--shards`
+- ต้องไม่สลับลำดับใน `--shards` และระหว่าง `rebalance` ควรเขียนผ่าน router เท่านั้น (การเขียนตรงไปที่ shard ไม่ถูกพักระหว่างย้าย)
+- `get` / `update` / `delete` ด้วย id ของเอกสารที่ถูกย้ายต้องถามทุก shard เพิ่มอีกรอบ (เฉพาะเอกสารที่ย้ายแล้ว)
+  และ event `delete` ของ watch ที่มาจากการย้ายซ้ำครั้งที่สองขึ้นไปจะแสดง id ตามตำแหน่งชั่วคราว
 - `search` ภาษาที่ไม่เว้นวรรค (ไทย จีน ญี่ปุ่น) อาจคืน `total` เป็นค่าประมาณ (`"total_is_estimate":true`) ส่วนเอกสารที่คืนมาตรวจแล้วว่าตรงจริง
 - WAL เขียนครั้งละหนึ่ง entry ยังไม่ได้รวบหลาย entry เป็น group commit

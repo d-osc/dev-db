@@ -250,6 +250,7 @@ thread ของ router ถาม `ping` ทุก shard ทุก 2 วิน�
 | aggregate | shard คำนวณผลบางส่วน (count, sum, min, max และ `sum` + `_nums` สำหรับ avg) แบบไม่มี having/order/limit router รวมตามค่ากลุ่ม แล้วทำ having / order by / limit บน collection ชั่วคราวด้วยโค้ดเดียวกับเครื่องเดียว |
 | upsert | หา key บนทุก shard ก่อน ไม่พบ → shard ตาม hash ของค่า key (upsert key ใหม่เดียวกันพร้อมกันจึงไม่ซ้ำ) |
 | watch | หนึ่ง subscription ต่อ shard บน connection เฉพาะ thread อ่าน event แปลง id แล้วส่งต่อ ถ้า shard หลุดส่ง event `shard_down` |
+| rebalance | ต่อ collection: ย้ายจาก shard ที่มากที่สุดไปน้อยที่สุดทีละ ≤ 1,000 เอกสาร (อ่าน → insert ปลายทางพร้อม `_gid` = id สากลเดิม → delete ต้นทาง) ระหว่างก้อน router ถือ `mv` ฝั่งเขียน การเขียนทุกแบบถือฝั่งอ่าน จึงไม่มีการเขียนที่หายหรือแก้สำเนาเก่า router แสดง `_gid` เป็น id ซ่อนฟิลด์นี้ในเอกสาร/projection/describe และเมื่อ shard เจ้าของ (ตาม id) ไม่มีเอกสาร จะค้นด้วย `_gid in [...]` ในทุก shard (get, update, delete, upsert) |
 | drop / index / compact / backup | ส่งทุก shard |
 
 การแยก clause (`where`, `order by`, `limit`, `fields`, `group by`, ...) ทำจากข้อความคำสั่งที่ระดับนอกสุด (ข้าม string
@@ -265,6 +266,6 @@ thread ของ router ถาม `ping` ทุก shard ทุก 2 วิน�
 | --- | --- |
 | macOS / musl | เพิ่ม `src/platform/<os>/sys.dev` (kqueue หรือ poll, layout ของ rwlock ต่างจาก glibc) |
 | epoll | Linux ใช้ `poll` ตอนนี้ ซึ่งเป็น O(จำนวน connection) ต่อรอบ เปลี่ยนเป็น epoll เมื่อมีหลักหมื่น connection |
-| rebalance shard | ย้ายเอกสารเก่าไป shard ใหม่ (ต้องแยก id ออกจากตำแหน่งแถวก่อน เพราะ id ใน shard = ลำดับแถว) |
+| แผนที่ id ถาวร | เอกสารที่ถูกย้ายหาเจอด้วย `_gid` (ถามทุก shard) ถ้ามีการย้ายมาก ควรมีตาราง id → shard ที่ router จำไว้ |
 | IOCP | WSAPoll เป็น O(จำนวน connection) ต่อรอบ เมื่อมีหลักหมื่น connection ต่อ worker ควรเปลี่ยนเป็น IOCP |
 | group commit | รวบหลาย entry ต่อหนึ่งครั้งที่เขียน WAL เพื่อเพิ่ม throughput ของการเขียนแบบ durable |

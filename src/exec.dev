@@ -3768,7 +3768,7 @@ fn required(k i64) i64 {
     unsafe {
         if k == query.AUTH() or k == query.PING() or k == query.HELP() { return 0 }
         if k == query.INSERT() or k == query.UPSERT() or k == query.UPDATE() or k == query.DELETE() { return 2 }
-        if k == query.PUT() or k == query.DROP() or k == query.COMPACT() or k == query.CHECKPOINT() { return 2 }
+        if k == query.PUT() or k == query.DROP() or k == query.COMPACT() or k == query.CHECKPOINT() or k == query.REBALANCE() { return 2 }
         if k == query.BEGIN() or k == query.COMMIT() or k == query.ROLLBACK() { return 2 }
         if k == query.BACKUP() or k == query.REPLICATE() { return 2 }
         if k == query.INDEX() or k == query.UNINDEX() { return 2 }
@@ -3912,6 +3912,12 @@ fn run_cmd(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             if k == query.DESCRIBE() { cmd_describe(db, cmd, out) }
             if k == query.COMPACT() { cmd_compact(db, out) }
             if k == query.CHECKPOINT() { cmd_checkpoint(db, out) }
+            if k == query.REBALANCE() {
+                fail(out, "rebalance runs on the router")
+                hint_begin(out)
+                buf.text(out, "send it to devdb router; it moves documents between the shards listed in --shards")
+                hint_end(out)
+            }
             if k == query.BACKUP() { cmd_backup(db, cmd, out) }
             if k == query.INDEX() { cmd_index(db, cmd, out, true) }
             if k == query.AGGREGATE() { cmd_aggregate(db, cmd, out) }

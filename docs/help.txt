@@ -90,6 +90,8 @@ SHARDING (devdb router --shards host:port,host:port,...)
   (id_on_shard * 1024 + shard position in --shards; add new shards at the end, ids never change).
   New inserts go to the emptiest shards. find/count/search/stats/aggregate/update where/watch fan out
   and merge. Not through the router: join, transactions, conditions on id, count_distinct.
+  rebalance                        (router only) move documents from full shards to emptier ones in
+                                   batches of 1000; ids stay the same; writes through the router pause per batch
 
 LARGER THAN RAM
   devdb serve --paged DIR      large column arrays live in memory-mapped scratch files in DIR;

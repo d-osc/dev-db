@@ -8,6 +8,7 @@ import random
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -250,6 +251,8 @@ def main():
             p.kill()
             p.wait()
 
+    rebalance_tests()
+
     print("router auth")
     procs = []
     try:
@@ -271,6 +274,127 @@ def main():
             p.wait()
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)
+
+
+def has_gid(x):
+    if isinstance(x, dict):
+        return "_gid" in x or any(has_gid(v) for v in x.values())
+    if isinstance(x, list):
+        return any(has_gid(v) for v in x)
+    return False
+
+
+def rebalance_tests():
+    print("rebalance")
+    procs = []
+    try:
+        ports = [BASE + 1, BASE + 2]
+        shard_clients = []
+        for port in ports:
+            p, c = spawn(["serve", "--memory"], port)
+            procs.append(p)
+            shard_clients.append(c)
+        rp, r = spawn(["router", "--shards", ",".join(f"127.0.0.1:{x}" for x in ports)], BASE)
+        ids = {}
+        for k in range(0, 6000, 500):
+            body = ",".join(json.dumps({"n": i, "tag": "t%d" % (i % 7), "meta": {"k": i % 5}}) for i in range(k, k + 500))
+            res = r.q("insert t [" + body + "]")
+            for i, g in zip(range(k, k + 500), res["ids"]):
+                ids[g] = i
+        r.close()
+        rp.kill()
+        rp.wait()
+        p, c = spawn(["serve", "--memory"], BASE + 3)
+        procs.append(p)
+        shard_clients.append(c)
+        ports.append(BASE + 3)
+        rp, r = spawn(["router", "--shards", ",".join(f"127.0.0.1:{x}" for x in ports)], BASE)
+        procs.append(rp)
+        res = r.q("rebalance")
+        per = [sc.q("count t")["count"] for sc in shard_clients]
+        check("rebalance moves documents to the new shard", res.get("ok") and res["moved"] > 1500 and min(per) >= 1990 and sum(per) == 6000, (res, per))
+        allids = sorted(ids)
+        got = {}
+        for k in range(0, len(allids), 500):
+            a = r.q("get t " + json.dumps(allids[k:k + 500]))
+            for d in a["docs"]:
+                got[d["id"]] = d["n"]
+        check("every old id still returns its document", got == ids, (len(got), len(ids)))
+        a = r.q("find t where n < 20 order by n limit 20")
+        check("find shows original ids and no _gid", [d["id"] for d in a["docs"]] == sorted(ids, key=lambda g: ids[g])[:20] and not has_gid(a), a)
+        a = r.q("find t where meta.k = 3 limit 3000 fields n")
+        check("projections hide _gid", a["total"] == 1200 and not has_gid(a) and all(list(d) == ["n"] for d in a["docs"]), str(a)[:200])
+        check("describe hides _gid", not any(f["name"] == "_gid" for f in r.q("describe t")["fields"]))
+        moved_local = shard_clients[2].q("find t limit 3")["docs"]
+        mids = [d["_gid"] for d in moved_local]
+        a = r.q("update t %d {\"v\": 1}" % mids[0])
+        check("update by a moved id", a.get("updated") == 1 and r.q("get t %d" % mids[0])["docs"][0].get("v") == 1, a)
+        a = r.q("update t %s {\"v\": 2}" % json.dumps(mids[1:] + [allids[0]]))
+        check("update a mix of moved and unmoved ids", a.get("updated") == 3, a)
+        a = r.q("delete t [%d]" % mids[2])
+        check("delete by a moved id", a.get("deleted") == 1 and r.q("count t")["count"] == 5999, a)
+        n1 = ids[mids[1]]
+        a = r.q('upsert t on n {"n": %d, "w": true}' % n1)
+        check("upsert of a moved document keeps its id", a.get("created") is False and a["id"] == mids[1], a)
+        check("a second rebalance moves nothing", r.q("rebalance")["moved"] == 0)
+
+        print("rebalance while writing")
+        p, c = spawn(["serve", "--memory"], BASE + 4)
+        procs.append(p)
+        shard_clients.append(c)
+        ports.append(BASE + 4)
+        r.close()
+        rp.kill()
+        rp.wait()
+        rp, r = spawn(["router", "--shards", ",".join(f"127.0.0.1:{x}" for x in ports)], BASE)
+        procs.append(rp)
+        stop = threading.Event()
+        live_ids = [g for g in allids[3:] if g != mids[2]]
+        last = {}
+        new_ids = []
+        errs = []
+
+        def writer():
+            w = ts.Client(BASE)
+            rnd = random.Random(9)
+            k = 0
+            while not stop.is_set():
+                g = rnd.choice(live_ids)
+                a = w.q("update t %d {\"v\": %d}" % (g, k))
+                if a.get("updated") != 1:
+                    errs.append((g, a))
+                last[g] = k
+                if k % 10 == 0:
+                    new_ids.append(w.q('insert t {"n": %d}' % (100000 + k))["id"])
+                k += 1
+            w.close()
+        th = threading.Thread(target=writer)
+        th.start()
+        time.sleep(0.3)
+        res = r.q("rebalance")
+        time.sleep(0.3)
+        stop.set()
+        th.join()
+        per = [sc.q("count t")["count"] for sc in shard_clients]
+        check("rebalance under writes", res.get("ok") and res["moved"] > 0 and max(per) - min(per) <= 60, (res, per))
+        check("no update missed its document", not errs, errs[:3])
+        wrong = []
+        keys = list(last)
+        for k in range(0, len(keys), 500):
+            for d in r.q("get t " + json.dumps(keys[k:k + 500]) + " fields id, v")["docs"]:
+                if d.get("v") != last[d["id"]]:
+                    wrong.append(d)
+        check("every update made during rebalance survived (%d ids)" % len(last), not wrong and len(last) > 50, wrong[:3])
+        a = r.q("get t " + json.dumps(new_ids))
+        check("inserts made during rebalance are all there", a["count"] == len(new_ids), (a["count"], len(new_ids)))
+        check("total count is exact", r.q("count t")["count"] == 5999 + len(new_ids))
+        r.close()
+        for sc in shard_clients:
+            sc.close()
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()
 
 
 if __name__ == "__main__":
