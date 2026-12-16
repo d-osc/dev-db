@@ -12,12 +12,21 @@ use vec
 use conn
 use exec
 use "tls/tls"
+use router
 use help
 use ui
 
 struct Worker { id i64; wake u64; port i64; lock *u8; inbox *vec.V64; conns *vec.V64; fds *u8; fdcap i64; db *exec.DB; resp *buf.Buf; sender u64 }
 
 
+
+// devdb router: คำสั่งไปที่ router (กระจายไปยัง shard) แทน storage ในเครื่อง
+fn dispatch(db *exec.DB, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
+    unsafe {
+        if (*db).rt != 0 { return router.run((*db).rt as *router.Router, db, c, p, n, out) }
+        return exec.run(db, c, p, n, out)
+    }
+}
 fn worker_make(id i64, db *exec.DB, sender u64) *Worker {
     unsafe {
         let w = sys.alloc(88) as *Worker
@@ -125,7 +134,7 @@ fn process_lines(w *Worker, c *conn.Conn) {
                 while e > s and is_space(p[e - 1] as i64) { e -= 1 }
                 if e > s {
                     buf.clear(resp)
-                    exec.run((*w).db, c, p + s, e - s, resp)
+                    dispatch((*w).db, c, p + s, e - s, resp)
                     buf.byte(resp, 10)
                     conn.append(c, buf.ptr(resp), buf.len(resp))
                     produced = true
@@ -314,7 +323,7 @@ fn run_body(w *Worker, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
                 while e > s and is_space(p[e - 1] as i64) { e -= 1 }
                 if e > s {
                     if count > 0 { buf.byte(tmp, 44) }
-                    if not exec.run((*w).db, c, p + s, e - s, tmp) { allok = false }
+                    if not dispatch((*w).db, c, p + s, e - s, tmp) { allok = false }
                     count += 1
                 }
                 start = i + 1
@@ -403,7 +412,7 @@ fn http_request(w *Worker, c *conn.Conn, p *u8, hlen i64, body *u8, blen i64) {
             let cmdb = buf.make(qn + 8)
             if not (starts(qp, qn, "watch") or starts(qp, qn, "subscribe") or starts(qp, qn, "listen")) { buf.text(cmdb, "watch ") }
             buf.bytes(cmdb, qp, qn)
-            if not exec.run((*w).db, c, buf.ptr(cmdb), buf.len(cmdb), body_out) { (*c).closing = 2 }
+            if not dispatch((*w).db, c, buf.ptr(cmdb), buf.len(cmdb), body_out) { (*c).closing = 2 }
             conn.push_event(c, buf.ptr(body_out), buf.len(body_out))
             buf.free(cmdb)
             buf.free(q)
@@ -548,6 +557,7 @@ fn read_conn(c *conn.Conn) {
 fn close_conn(db *exec.DB, c *conn.Conn) {
     unsafe {
         exec.drop_conn_subs(c)
+        if (*db).rt != 0 { router.drop_conn((*db).rt as *router.Router, c) }
         exec.drop_replica(db, c)
         if (*c).tls != 0 { tls.session_free((*c).tls as *tls.Sess) }
         unsafe { sys.sock_close((*c).sock) }

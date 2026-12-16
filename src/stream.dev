@@ -71,6 +71,9 @@ fn send(st *Stream, p *u8, n i64) bool {
 
 fn shutdown_send(st *Stream) { unsafe { sys.sock_shutdown_send((*st).sock) } }
 
+// ให้ recv ที่ค้างอยู่ใน thread อื่นจบ (ยังต้อง close ภายหลัง)
+fn abort(st *Stream) { unsafe { sys.sock_abort((*st).sock) } }
+
 // อ่าน plaintext อย่างน้อย 1 ไบต์ (blocking) คืนจำนวนไบต์ หรือ <= 0 เมื่อปิด/ผิดพลาด
 fn recv(st *Stream, out *u8, cap i64) i64 {
     unsafe {

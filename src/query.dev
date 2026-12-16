@@ -44,6 +44,8 @@ fn A_AVG() i64 { return 3 }
 fn A_MIN() i64 { return 4 }
 fn A_MAX() i64 { return 5 }
 fn A_DISTINCT() i64 { return 6 }
+// จำนวนค่าตัวเลข (ใช้ภายใน: router รวม avg จากหลาย shard)
+fn A_NUMS() i64 { return 7 }
 
 // ---- node ของ predicate (แต่ละ node มี 12 ช่อง i64) ----
 fn NS() i64 { return 12 }
@@ -697,6 +699,7 @@ fn parse_aggs(c *Cmd, l *json.Lex) bool {
             if f == 0 and (kw(l, "avg") or kw(l, "mean")) { f = A_AVG() }
             if f == 0 and kw(l, "min") { f = A_MIN() }
             if f == 0 and kw(l, "max") { f = A_MAX() }
+            if f == 0 and kw(l, "_nums") { f = A_NUMS() }
             if f == 0 { return error(c, l, "expected count(), sum(f), avg(f), min(f), max(f) or count_distinct(f)") }
             if not sym(l, "(") { return error(c, l, "expected '(' after the function name") }
             let foff = 0
@@ -725,6 +728,7 @@ fn parse_aggs(c *Cmd, l *json.Lex) bool {
                 if f == A_MIN() { buf.text((*p).arena, "min") }
                 if f == A_MAX() { buf.text((*p).arena, "max") }
                 if f == A_DISTINCT() { buf.text((*p).arena, "distinct") }
+                if f == A_NUMS() { buf.text((*p).arena, "nums") }
                 if fl > 0 {
                     buf.byte((*p).arena, 95)
                     let ar = buf.ptr((*p).arena)

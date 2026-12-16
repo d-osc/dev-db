@@ -382,6 +382,8 @@ fn sock_recv(s u64, p *u8, n i64) i64 { unsafe { return recv(fd(s), p, n as usiz
 fn sock_send(s u64, p *u8, n i64) i64 { unsafe { return send(fd(s), p, n as usize, MSG_NOSIGNAL()) } }
 fn sock_close(s u64) { unsafe { close(fd(s)) } }
 fn sock_shutdown_send(s u64) { unsafe { shutdown(fd(s), 1 as i32) } }
+// ปิดทั้งสองทิศ: recv ที่ค้างใน thread อื่นคืนค่าทันที
+fn sock_abort(s u64) { unsafe { shutdown(fd(s), 2 as i32) } }
 
 // EAGAIN / EWOULDBLOCK (11) หรือถูก signal ขัด (EINTR 4)
 fn would_block() bool {

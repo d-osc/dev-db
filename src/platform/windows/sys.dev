@@ -265,6 +265,8 @@ fn copy_file(src *u8, dst *u8) i64 {
 
 fn mkdir(path *u8) { unsafe { sys_mkdir(path) } }
 fn sock_shutdown_send(s u64) { unsafe { shutdown(s, 1 as i32) } }
+// ปิดทั้งสองทิศ: recv ที่ค้างใน thread อื่นคืนค่าทันที
+fn sock_abort(s u64) { unsafe { shutdown(s, 2 as i32) } }
 fn unlink(path *u8) { unsafe { sys_unlink(path as usize as str) } }
 fn rename(a *u8, b *u8) bool { unsafe { return sys_rename(a as usize as str, b as usize as str) == (0 as i32) } }
 

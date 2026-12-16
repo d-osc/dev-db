@@ -19,7 +19,8 @@ use conn
 use help
 use sql
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64 }
+// rt = router (devdb router) — server ส่งคำสั่งไปที่ router.run แทน exec.run
 // epoch: เลขประจำไฟล์ WAL (เปลี่ยนเมื่อ compact) · lsn: จำนวน record ใน WAL ของ epoch นี้
 // บน replica ทั้งสองค่าคือตำแหน่งใน log ของ leader ที่ใช้แล้ว
 
@@ -27,8 +28,8 @@ struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; 
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(224) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null)
+        let d = sys.alloc(232) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0)
         return d
     }
 }
@@ -1333,7 +1334,7 @@ fn cmd_aggregate(db *DB, cmd *query.Cmd, out *buf.Buf) {
                 buf.byte(doc, 58)
                 let cnt = ai[base]
                 let allint = ai[base + 4] == 0
-                if f == query.A_COUNT() or f == query.A_DISTINCT() {
+                if f == query.A_COUNT() or f == query.A_DISTINCT() or f == query.A_NUMS() {
                     buf.num(doc, cnt)
                 } else if cnt == 0 {
                     buf.text(doc, "null")

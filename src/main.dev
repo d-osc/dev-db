@@ -16,6 +16,7 @@ use mcp
 use repl
 use stream
 use page
+use router
 use "tls/tls"
 
 fn VERSION() str { return "0.1.0" }
@@ -121,6 +122,8 @@ fn usage() {
         sys.out("               [--tls-cert cert.pem --tls-key key.pem]  (Windows: --tls-pfx file.pfx --tls-pass pw)\n")
         sys.out("  (shell, mcp and load accept --token T, --tls and --tls-insecure; replicas --leader-tls)\n")
         sys.out("  devdb shell  [--port 7070] [--host 127.0.0.1]     interactive / pipe commands\n")
+        sys.out("  devdb router --shards host:port,host:port,... [--port 7070] [--shard-token T] [--shard-tls]\n")
+        sys.out("               one endpoint over several servers: inserts are spread, reads fan out and merge\n")
         sys.out("  devdb bench  [--rows 1000000] [--threads 8] [--paged DIR]   in-process engine benchmark\n")
         sys.out("  devdb load   [--port 7070] [--clients 64] [--seconds 5] [--query \"find ...\"]\n")
         sys.out("  devdb mcp    [--port 7070] [--host 127.0.0.1]     MCP stdio server for AI agents\n")
@@ -158,6 +161,51 @@ fn cmd_serve(o *Opts) i32 {
         }
         sys.net_init()
         let info = buf.make(256)
+        // devdb router --shards a:7071,b:7072 — ไม่มีข้อมูลของตัวเอง กระจายคำสั่งไปยัง shard
+        let router_mode = arg_eq(o, 1, "router")
+        if router_mode {
+            let shi = opt(o, "--shards")
+            if shi < 0 { sys.die("devdb: router needs --shards host:port,host:port,...") }
+            let sp = arg_ptr(o, shi)
+            let sn = arg_len(o, shi)
+            let k = 1
+            for i in 0..sn {
+                if sp[i] == (44 as u8) { k += 1 }
+            }
+            let rt = router.make(k)
+            let sti = opt(o, "--shard-token")
+            let stp = null as *u8
+            let stn = 0
+            if sti >= 0 {
+                stp = arg_ptr(o, sti)
+                stn = arg_len(o, sti)
+            }
+            let sctx = client_tls(o, "--shard-tls")
+            let a = 0
+            let idx = 0
+            while a < sn {
+                let e = a
+                while e < sn and sp[e] != (44 as u8) { e += 1 }
+                let colon = e - 1
+                while colon > a and sp[colon] != (58 as u8) { colon -= 1 }
+                let sip = -1
+                if colon > a { sip = parse_ip(sp + a, colon - a) }
+                let sport = to_int(sp + colon + 1, e - colon - 1, -1)
+                if sip < 0 or sport <= 0 { sys.die("devdb: --shards needs host:port,host:port,... e.g. 127.0.0.1:7071,127.0.0.1:7072") }
+                router.set_shard(rt, idx, stream.opts(sip, sport, stp, stn, sctx, sp + a, colon - a), sp + a, e - a)
+                idx += 1
+                a = e + 1
+            }
+            if idx != k { sys.die("devdb: --shards has an empty entry") }
+            (*db).rt = rt as i64
+            buf.text(info, "role: router over ")
+            buf.num(info, k)
+            buf.text(info, " shards (")
+            buf.bytes(info, sp, sn)
+            buf.text(info, "); global id = id_on_shard * ")
+            buf.num(info, k)
+            buf.text(info, " + shard\n")
+        }
         let rpi = opt(o, "--replica-of")
         if rpi >= 0 {
             // host:port ของ leader
@@ -185,7 +233,9 @@ fn cmd_serve(o *Opts) i32 {
             buf.text(info, " (reconnects continue from the last applied log position)\n")
             (*o).follow = stream.opts(lip, lport, ltp, ltn, client_tls(o, "--leader-tls"), lp, colon)
         }
-        if flag(o, "--memory") or (rpi >= 0 and opt(o, "--data") < 0) {
+        if router_mode {
+            buf.text(info, "storage: none (data lives on the shards)\n")
+        } else if flag(o, "--memory") or (rpi >= 0 and opt(o, "--data") < 0) {
             buf.text(info, "storage: memory only (no WAL)\n")
         } else {
             let di = opt(o, "--data")
@@ -397,6 +447,7 @@ fn main() i32 {
         let argc = sys.args(argv, 64)
         let o = sys.alloc(24) as *Opts
         *o = Opts(argv, argc, null as *stream.Opts)
+        if arg_eq(o, 1, "router") { return cmd_serve(o) }
         if argc < 2 or arg_eq(o, 1, "serve") or arg_eq(o, 1, "--port") or arg_eq(o, 1, "--data") { return cmd_serve(o) }
         if arg_eq(o, 1, "shell") or arg_eq(o, 1, "cli") { return cmd_shell(o) }
         if arg_eq(o, 1, "restore") { return cmd_restore(o) }
