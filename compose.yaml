@@ -1,0 +1,30 @@
+services:
+  devdb:
+    # Pulls the published image; "docker compose up -d --build" compiles from source instead.
+    image: ${DEVDB_IMAGE:-ghcr.io/d-osc/dev-db:0.1.0}
+    build:
+      context: .
+      args:
+        DEVDB_VERSION: "0.1.0"
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 64
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${DEVDB_PORT:-7070}:7070"
+    volumes:
+      - devdb-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  devdb-data:

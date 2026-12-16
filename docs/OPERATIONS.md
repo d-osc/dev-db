@@ -114,6 +114,8 @@ if ($LASTEXITCODE -ne 0) { throw "Promotion failed" }
 - ก่อนรับงานเขียน ระบบเผื่ออย่างน้อย 512 KiB หรือหนึ่งในแปดของเกณฑ์รวมที่เล็กกว่า แล้วจองงบตามขนาดข้อความ
   รวมการขยายอาร์เรย์คอลัมน์ที่ประเมินได้สำหรับ insert และ upsert การจองนี้คืนเมื่อคำสั่งสิ้นสุด
   ถ้าพื้นที่ไม่พอ ระบบปฏิเสธก่อนเสนอรายการเข้า Raft หรือก่อนเริ่มเขียนบน standalone
+  คำสั่งที่คืนพื้นที่อย่าง `drop`, `delete` และ `compact` ผ่านเกณฑ์เดียวกัน จึงถูกปฏิเสธด้วยเมื่อเหลือพื้นที่น้อยกว่าระยะเผื่อ
+  ให้ restart เพื่อคืนพื้นที่สำรองที่ไม่ได้ใช้ หรือเพิ่มเกณฑ์แล้วค่อยลบข้อมูล
 - **เกณฑ์รวมเป็น soft limit** เมื่อเริ่มเปลี่ยนข้อมูลแล้ว จะไม่ยกเลิกคำสั่งกลางทางเพราะชนเกณฑ์นี้
   การเพิ่มฟิลด์หรือ index, transaction, replay, การตามข้อมูลของ follower, TLS และการทำงานพร้อมกันอาจใช้เกินค่าตั้งชั่วคราวหรือถาวร
   หาก RAM จริงหมด การจัดสรรล้มเหลวหรือ OS หยุด process ได้ ต้องเผื่อพื้นที่สำหรับการ restart และตรวจข้อจำกัดของ container แยกด้วย
@@ -124,6 +126,21 @@ if ($LASTEXITCODE -ne 0) { throw "Promotion failed" }
   ติดตาม `devdb_memory_rejections_total` กับ `devdb_heap_overruns_total` ซึ่งนับครั้งที่ heap ข้ามเกณฑ์จากด้านล่าง
   ใช้ `python tests/test_memory.py` ตรวจการปฏิเสธคำสั่ง การคืนงบ และการเปิดใหม่จากดิสก์
 - ดู [วิธีทดสอบต่อเนื่อง 72 ชั่วโมง](SOAK.md) เพื่อเก็บตัวอย่าง RAM ระหว่างใช้งานจริงใน staging
+
+## Docker
+
+`compose.yaml` จำกัด container ไว้ที่ 1 CPU กับ 1 GiB และใช้ image `ghcr.io/d-osc/dev-db:0.1.0` ซึ่งสั่ง `serve` ด้วย
+`--sync always` งบต่อคำสั่งอ่าน 64 MiB เกณฑ์ heap 704 MiB และเกณฑ์ RSS 832 MiB พอร์ตเปิดเฉพาะ `127.0.0.1`
+ข้อมูลอยู่ใน volume `devdb-data` root filesystem เป็นแบบอ่านอย่างเดียว และ process รันเป็น uid 10001
+
+- ดู log ด้วย `docker compose logs -f` และตรวจสถานะด้วย `docker compose ps` กับ `GET /metrics`
+- backup: ส่ง `backup nightly.wal` แล้วคัดลอกออกด้วย `docker compose cp devdb:/data/backups/nightly.wal .`
+- อัปเกรด: `docker compose pull` แล้ว `docker compose up -d` ข้อมูลใน volume อยู่ที่เดิม
+- เพิ่มทรัพยากร: ปรับ `cpus` กับ `mem_limit` ใน `compose.yaml` พร้อม `--max-memory-mb`, `--max-rss-mb` และ `--workers` ใน `command`
+  ต้องเผื่อระยะห่างระหว่างเกณฑ์รับงานกับ `mem_limit` ไว้ เมื่อปิดเกณฑ์หรือเคยใส่ข้อมูลเกิน 1 GiB แล้ว
+  การเปิดใหม่ด้วยค่าเริ่มต้นจะโหลดข้อมูลชุดนั้นไม่ไหว
+- เมื่อถึงเพดาน ให้ `docker compose restart` เพื่อคืนพื้นที่สำรอง หรือเพิ่ม `mem_limit` กับค่าเพดานก่อนลบข้อมูล
+  ดู[จัดงบหน่วยความจำ](#memory)
 
 ## ทดสอบก่อนย้ายข้อมูลจริง
 

@@ -13,7 +13,8 @@ DevDB เป็น document database แบบ realtime แกนหลักเ
 
 ## เริ่มใช้งาน
 
-ต้องมี DevLang (`d`) และ Clang ใน PATH ตามที่ DevLang ต้องการสำหรับ native build
+binary สำเร็จรูปของ Windows x64/ARM64 และ Linux x86-64/ARM64 อยู่ใน [Releases](https://github.com/d-osc/dev-db/releases)
+และใช้ผ่าน Docker ได้โดยไม่ต้อง build (ดู [Docker](#docker)) การ build เองต้องมี DevLang (`d`) และ Clang ใน PATH ตามที่ DevLang ต้องการสำหรับ native build
 
 Windows (x64 / ARM64):
 
@@ -55,6 +56,33 @@ curl.exe -d "find users where age > 30 fields name,age" http://127.0.0.1:7070/qu
 
 **Web dashboard** อยู่ที่ http://127.0.0.1:7070/ui มีรายชื่อ collection, ช่องรัน query (ดูผลเป็นตารางหรือ JSON)
 และแผง Live ที่แสดง event ของ `watch` แบบ realtime
+
+<a id="docker"></a>
+
+### Docker
+
+ไม่ต้องติดตั้ง compiler: image ของ Linux รองรับ x86-64 และ ARM64 ค่าเริ่มต้นจำกัด **1 CPU core กับ RAM 1 GiB**
+เก็บข้อมูลใน volume `devdb-data` และเปิดพอร์ตเฉพาะ `127.0.0.1:7070` ของเครื่องนั้น
+
+```sh
+git clone https://github.com/d-osc/dev-db.git
+cd dev-db
+docker compose up -d
+curl http://127.0.0.1:7070/health      # {"ok":true,"status":"up"}
+```
+
+- ใช้ image อย่างเดียวโดยไม่ต้องมี source:
+  `docker run -d --cpus 1 --memory 1g --memory-swap 1g -p 127.0.0.1:7070:7070 -v devdb-data:/data ghcr.io/d-osc/dev-db:0.1.0`
+- สร้างจาก source เองด้วย `docker compose up -d --build` และตั้งชื่อ image เองด้วย `DEVDB_IMAGE=devdb:local docker compose up -d --build`
+- `docker compose down` หยุดโดยไม่ลบข้อมูล ส่วน `docker compose down -v` ลบข้อมูลด้วย
+- ใช้พอร์ตอื่นด้วย `DEVDB_PORT=7080 docker compose up -d` ก่อนเปิดให้เครื่องอื่นเชื่อม ให้เพิ่ม `--token` กับ TLS ใน `command` ผ่าน `compose.override.yaml`
+- container รันเป็น user ที่ไม่มีสิทธิ์ บน root filesystem แบบอ่านอย่างเดียว ไม่มี capability และเขียนได้เฉพาะ `/data`
+
+image สั่ง `serve` ด้วย `--sync always` และเพดาน `--query-memory-mb 64 --max-memory-mb 704 --max-rss-mb 832`
+เมื่อ heap ใกล้เพดาน server ตอบ `memory limit exceeded` แก่งานเขียนก่อนที่ container จะถูก OOM kill และยังอ่านได้ตามปกติ
+ในการทดสอบบนเครื่อง ARM64 หนึ่งเครื่อง ค่านี้รับได้ประมาณ 460,000 เอกสาร จำนวนจริงขึ้นกับช่อง ความยาวข้อความ และ index
+เมื่อถึงเพดาน `delete`, `drop` และ `compact` ถูกปฏิเสธด้วย ให้ `docker compose restart` เพื่อคืนพื้นที่สำรองก่อน
+หรือเพิ่ม `mem_limit` พร้อมค่าเพดานใน `command` แล้วค่อยลบข้อมูล ดู [จัดงบหน่วยความจำ](docs/OPERATIONS.md#memory)
 
 ### Client library
 
@@ -396,6 +424,8 @@ python tests\run_all.py     # รันทุกชุด
 ## ข้อจำกัด
 
 - Linux ต้องใช้ glibc (ใช้ layout ของ `pthread_rwlock_t` ของ glibc) ยังไม่รองรับ musl (Alpine) และ macOS
+  binary ของ Linux ใน release build บน Ubuntu 24.04 จึงต้องมี glibc 2.39 ขึ้นไปและ `libssl3` สำหรับ TLS
+  ระบบที่เก่ากว่าให้ build ด้วย `build.sh` หรือใช้ image ของ Docker
 - `compact` ระหว่างที่มีการเขียนอาจทิ้งคำจากข้อความระหว่างทางของแถวที่ถูกแก้ซ้ำระหว่าง compact ไว้ใน full-text index เล็กน้อย
   (ผลค้นหายังถูกต้อง เพราะแถวเหล่านั้นถูกตรวจกับข้อความจริงเสมอ) และ compact ครั้งถัดไปจะล้างออก
 - `--paged` ทำให้ข้อมูลใหญ่กว่า RAM ได้ แต่ query ที่ต้อง scan ข้อมูลที่ไม่อยู่ใน RAM จะช้าตามความเร็วดิสก์

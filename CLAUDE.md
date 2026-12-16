@@ -16,7 +16,28 @@ python tests\test_server.py      # 52 end-to-end cases over TCP/HTTP/SSE + WAL r
 .\bin\devdb.exe bench --rows 1000000
 ```
 
+The Windows x64 binary of a release is cross-built on the ARM64 host by adding
+`--cflag --target=x86_64-pc-windows-msvc --ldflag --target=x86_64-pc-windows-msvc` to the `d build` line
+with another `--output` name; run `tests\run_all.py` on that file as well.
+
 After editing `docs/help.txt` or `web/ui.html`, regenerate `src/help.dev` / `src/ui.dev` with `python tools/embed.py`.
+
+## Docker
+
+```sh
+docker compose up -d --build      # build and run with the defaults: 1 CPU, 1 GiB, data in volume devdb-data
+docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/d-osc/dev-db:0.1.0 --push .
+# The runtime image has no python3, so the suites run in a throwaway root shell with the repo mounted:
+docker run --rm --user root --entrypoint bash -v "$PWD:/src:ro" devdb:0.1.0 -c \
+  'apt-get update && apt-get install -y --no-install-recommends python3 openssl; mkdir /w; cp -r /src/tests /src/clients /w/; cd /w/tests && python3 run_all.py /usr/local/bin/devdb'
+```
+
+- The image `CMD` is the documented default (`--workers 1 --query-threads 0 --query-memory-mb 64 --max-memory-mb 704
+  --max-rss-mb 832 --sync always`). Keep it, `compose.yaml`, the Docker section of README.md and docs/OPERATIONS.md in step.
+- The image compiles with clang 18 from Ubuntu 24.04, so run the suites on that binary, not only on the host build.
+- On this ARM64 host the amd64 image runs under emulation (about ten times slower). Start-up waits in tests must be
+  generous enough for it: `ts.start` allows 25 s, `test_paged.start` 30 s, and `wait_for` treats an error reply as not ready.
+- The image downloads DevLang by checksum, so bump the version and both checksums together.
 
 ## DevLang gotchas learned while building this
 
