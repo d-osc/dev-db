@@ -35,6 +35,9 @@ extern fn write(fd i32, buf *u8, n usize) i64
 extern fn close(fd i32) i32
 extern fn sys_fsync(fd i32) i32
 extern fn ftruncate(fd i32, size i64) i32
+extern fn mmap(addr *void, len usize, prot i32, flags i32, fd i32, off i64) *void
+extern fn munmap(addr *void, len usize) i32
+extern fn posix_fallocate(fd i32, off i64, len i64) i32
 extern fn lseek(fd i32, off i64, whence i32) i64
 extern fn sys_unlink(path *u8) i32
 extern fn sys_mkdir(path *u8, mode u32) i32
@@ -484,4 +487,32 @@ fn args(out *i64, max i64) i64 {
         }
         return count
     }
+}
+
+// ---------- file-backed memory (serve --paged) ----------
+
+// map ไฟล์ใหม่ขนาด n ไบต์ (ค่าเริ่มต้นเป็นศูนย์) แบบ MAP_SHARED แล้ว unlink ทันที
+// kernel เขียนหน้าที่ไม่ได้ใช้ลงไฟล์นี้แล้วคืน RAM ได้ (ไม่ต้องมี swap) ข้อมูลจึงใหญ่กว่า RAM ได้
+fn map_new(path *u8, n i64, handle *i64) *u8 {
+    unsafe {
+        // O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600
+        let fd = open(path, (2 | 64 | 128 | 524288) as i32, 384 as u32)
+        if fd < 0 { return null as *u8 }
+        sys_unlink(path)
+        // จองพื้นที่ดิสก์ล่วงหน้า: ดิสก์เต็มจะล้มเหลวตรงนี้ แทนที่จะเป็น SIGBUS ตอนเขียน
+        if posix_fallocate(fd, 0, n) != 0 {
+            close(fd)
+            return null as *u8
+        }
+        // PROT_READ | PROT_WRITE, MAP_SHARED
+        let p = mmap(null as *void, n as usize, 3 as i32, 1 as i32, fd, 0)
+        close(fd)
+        if (p as i64) == -1 { return null as *u8 }
+        *handle = -1
+        return p as *u8
+    }
+}
+
+fn map_free(p *u8, n i64, handle i64) {
+    unsafe { munmap(p as *void, n as usize) }
 }

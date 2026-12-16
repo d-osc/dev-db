@@ -1,21 +1,25 @@
 // buf.dev — growable byte buffer + การเขียน JSON/ตัวเลข
 use "os/sys"
+use page
 
-struct Buf { p *u8; len i64; cap i64 }
+struct Buf { p *u8; len i64; cap i64; pg *page.Pager }
 
-fn make(cap i64) *Buf {
+fn make(cap i64) *Buf { unsafe { return make_p(cap, null as *page.Pager) } }
+
+// buffer ที่ใหญ่ได้มากและควรอยู่บน pager (เช่น arena ของ dictionary)
+fn make_p(cap i64, pg *page.Pager) *Buf {
     unsafe {
-        let b = sys.alloc(24) as *Buf
+        let b = sys.alloc(32) as *Buf
         let c = cap
         if c < 16 { c = 16 }
-        *b = Buf(sys.alloc(c), 0, c)
+        *b = Buf(page.alloc(pg, c), 0, c, pg)
         return b
     }
 }
 
 fn free(b *Buf) {
     unsafe {
-        sys.release((*b).p)
+        page.free((*b).pg, (*b).p, (*b).cap)
         sys.release(b as *u8)
     }
 }
@@ -26,7 +30,7 @@ fn reserve(b *Buf, extra i64) {
         if need > (*b).cap {
             let c = (*b).cap * 2
             if c < need { c = need }
-            (*b).p = sys.grow((*b).p, c)
+            (*b).p = page.grow((*b).pg, (*b).p, (*b).cap, c)
             (*b).cap = c
         }
     }

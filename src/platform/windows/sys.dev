@@ -24,6 +24,11 @@ extern fn RtlQueryPerformanceCounter(c *i64) i32
 extern fn RtlQueryPerformanceFrequency(c *i64) i32
 extern fn NtDelayExecution(alertable u8, interval *i64) i32
 extern fn GetCommandLineW() *u16
+extern fn NtCreateSection(h *i64, access u32, attrs *void, size *i64, prot u32, alloc u32, file i64) i32
+extern fn NtMapViewOfSection(sec i64, proc i64, base *i64, zero u64, commit u64, off *i64, view *u64, inherit i32, atype u32, prot u32) i32
+extern fn NtUnmapViewOfSection(proc i64, base *void) i32
+extern fn NtClose(h i64) i32
+extern fn sys_osfhandle(fd i32) i64
 
 extern fn sys_open(path *u8, flags i32, ...) i32
 extern fn sys_read(fd i32, buf *u8, n u32) i32
@@ -518,5 +523,42 @@ fn args(out *i64, max i64) i64 {
             count += 1
         }
         return count
+    }
+}
+
+// ---------- file-backed memory (serve --paged) ----------
+
+// map ไฟล์ใหม่ขนาด n ไบต์ (ค่าเริ่มต้นเป็นศูนย์) — ไฟล์ถูกลบเองเมื่อปิด (_O_TEMPORARY) แม้ process ตาย
+// OS เขียนหน้าที่ไม่ได้ใช้ลงไฟล์นี้แทน pagefile ได้ ข้อมูลจึงใหญ่กว่า RAM ได้
+fn map_new(path *u8, n i64, handle *i64) *u8 {
+    unsafe {
+        // _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY | _O_TEMPORARY, _S_IREAD | _S_IWRITE
+        let fd = sys_open(path, (2 | 256 | 1024 | 32768 | 64) as i32, 384 as i32)
+        if fd < 0 { return null as *u8 }
+        let sec: i64 = 0
+        let size = n
+        // SECTION_ALL_ACCESS, PAGE_READWRITE, SEC_COMMIT — ขยายไฟล์เป็น n ไบต์ให้เอง
+        let st = NtCreateSection(&sec, 983071 as u32, null as *void, &size, 4 as u32, 134217728 as u32, sys_osfhandle(fd))
+        if st != 0 {
+            sys_close(fd)
+            return null as *u8
+        }
+        let base: i64 = 0
+        let view: u64 = 0
+        st = NtMapViewOfSection(sec, -1, &base, 0 as u64, 0 as u64, null as *i64, &view, 2 as i32, 0 as u32, 4 as u32)
+        NtClose(sec)
+        if st != 0 {
+            sys_close(fd)
+            return null as *u8
+        }
+        *handle = fd as i64
+        return base as *u8
+    }
+}
+
+fn map_free(p *u8, n i64, handle i64) {
+    unsafe {
+        NtUnmapViewOfSection(-1, p as *void)
+        sys_close(handle as i32)
     }
 }

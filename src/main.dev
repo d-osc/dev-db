@@ -15,6 +15,7 @@ use bench
 use mcp
 use repl
 use stream
+use page
 use "tls/tls"
 
 fn VERSION() str { return "0.1.0" }
@@ -114,12 +115,13 @@ fn usage() {
         sys.out(" — realtime document database written in DevLang\n\n")
         sys.out("usage:\n")
         sys.out("  devdb serve  [--port 7070] [--host 127.0.0.1] [--data ./data] [--workers 8]\n")
+        sys.out("               [--paged DIR]  keep large column arrays in memory-mapped files in DIR so data can exceed RAM\n")
         sys.out("               [--sync interval|always|off] [--memory] [--token T] [--read-token R]\n")
         sys.out("               [--replica-of host:port] [--leader-token T]   read-only replica\n")
         sys.out("               [--tls-cert cert.pem --tls-key key.pem]  (Windows: --tls-pfx file.pfx --tls-pass pw)\n")
         sys.out("  (shell, mcp and load accept --token T, --tls and --tls-insecure; replicas --leader-tls)\n")
         sys.out("  devdb shell  [--port 7070] [--host 127.0.0.1]     interactive / pipe commands\n")
-        sys.out("  devdb bench  [--rows 1000000] [--threads 8]      in-process engine benchmark\n")
+        sys.out("  devdb bench  [--rows 1000000] [--threads 8] [--paged DIR]   in-process engine benchmark\n")
         sys.out("  devdb load   [--port 7070] [--clients 64] [--seconds 5] [--query \"find ...\"]\n")
         sys.out("  devdb mcp    [--port 7070] [--host 127.0.0.1]     MCP stdio server for AI agents\n")
         sys.out("  devdb restore <backup-file> [--data ./data] [--force]   (server stopped)\n")
@@ -136,6 +138,8 @@ fn cmd_serve(o *Opts) i32 {
         if workers < 1 { workers = 1 }
         if workers > 256 { workers = 256 }
         let db = exec.db_make()
+        let pgi = opt(o, "--paged")
+        if pgi >= 0 { (*db).pg = page.make(arg_ptr(o, pgi), arg_len(o, pgi)) }
         let si = opt(o, "--sync")
         if si >= 0 {
             if arg_eq(o, si, "always") { (*db).sync = 2 }
@@ -397,7 +401,12 @@ fn main() i32 {
         if arg_eq(o, 1, "shell") or arg_eq(o, 1, "cli") { return cmd_shell(o) }
         if arg_eq(o, 1, "restore") { return cmd_restore(o) }
         if arg_eq(o, 1, "mcp") { return mcp.serve(client_opts(o)) as i32 }
-        if arg_eq(o, 1, "bench") { return bench.engine(opt_int(o, "--rows", 1000000), opt_int(o, "--threads", 8)) as i32 }
+        if arg_eq(o, 1, "bench") {
+            let bpg = null as *page.Pager
+            let bpi = opt(o, "--paged")
+            if bpi >= 0 { bpg = page.make(arg_ptr(o, bpi), arg_len(o, bpi)) }
+            return bench.engine(opt_int(o, "--rows", 1000000), opt_int(o, "--threads", 8), bpg) as i32
+        }
         if arg_eq(o, 1, "load") {
             let qi = opt(o, "--query")
             let qp = sys.sptr("find users where city = \"Bangkok\" and age > 30 limit 10")

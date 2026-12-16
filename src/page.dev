@@ -1,0 +1,148 @@
+// page.dev — หน่วยความจำของ array ใหญ่ที่ OS ย้ายลงดิสก์ได้ (serve --paged DIR)
+//
+// array ที่ใหญ่ตั้งแต่ 1 MB ขึ้นไปของ collection (คอลัมน์ tag/val/fval, posting list, dictionary,
+// full-text index, sorted index) ถูกวางบนไฟล์ที่ map เข้าหน่วยความจำ แทน malloc
+// เมื่อ RAM ไม่พอ OS เขียนหน้าที่ไม่ได้ใช้ลงไฟล์เหล่านี้แล้วคืน RAM (ไม่ต้องพึ่ง swap/pagefile)
+// หน้าที่ใช้บ่อยยังอยู่ใน RAM ตามปกติ — ข้อมูลทั้งหมดจึงใหญ่กว่า RAM ได้
+// ไฟล์เหล่านี้เป็นที่พักชั่วคราว ไม่ใช่ข้อมูลถาวร (WAL ยังเป็นสำเนาที่ทนทาน) และถูกลบเองเมื่อ process จบ
+//
+// array ใดถูก map หรือไม่ ตัดสินจาก (pager != null และขนาด >= 1 MB) เท่านั้น
+// ผู้เรียกจึงต้องส่งขนาดเดียวกับตอนจองมาให้ free/grow เสมอ
+use "os/sys"
+
+struct Pager { dir *u8; dirn i64; lock *u8; seq i64; bytes i64; blocks i64 }
+
+fn min_bytes() i64 { return 1048576 }
+fn magic() i64 { return 4851128249631098689 }
+
+fn make(dir *u8, n i64) *Pager {
+    unsafe {
+        let pg = sys.alloc(48) as *Pager
+        let d = sys.cstr(dir, n)
+        sys.mkdir(d)
+        *pg = Pager(d, n, sys.lock_new(), 0, 0, 0)
+        return pg
+    }
+}
+
+fn mapped(pg *Pager, n i64) bool {
+    unsafe { return pg != null and n >= min_bytes() }
+}
+
+// จำนวนไบต์ที่ map อยู่ (สำหรับ ping)
+fn bytes(pg *Pager) i64 {
+    unsafe {
+        if pg == null { return 0 }
+        sys.rlock((*pg).lock)
+        let b = (*pg).bytes
+        sys.runlock((*pg).lock)
+        return b
+    }
+}
+
+fn put_num(p *u8, at i64, x i64) i64 {
+    unsafe {
+        let tmp = sys.alloc(24)
+        let k = 0
+        let v = x
+        if v == 0 {
+            tmp[0] = 48 as u8
+            k = 1
+        }
+        while v > 0 {
+            tmp[k] = (48 + v % 10) as u8
+            v = v / 10
+            k += 1
+        }
+        let o = at
+        while k > 0 {
+            k -= 1
+            p[o] = tmp[k]
+            o += 1
+        }
+        sys.release(tmp)
+        return o
+    }
+}
+
+fn map_block(pg *Pager, total i64) *u8 {
+    unsafe {
+        let path = sys.alloc((*pg).dirn + 48)
+        let h: i64 = -1
+        let base = null as *u8
+        let tries = 0
+        while base == null and tries < 32 {
+            sys.wlock((*pg).lock)
+            let seq = (*pg).seq
+            (*pg).seq += 1
+            sys.wunlock((*pg).lock)
+            sys.copy(path, (*pg).dir, (*pg).dirn)
+            let o = (*pg).dirn
+            let name = sys.sptr("/devdb-page-")
+            sys.copy(path + o, name, 12)
+            o = put_num(path, o + 12, seq)
+            sys.copy(path + o, sys.sptr(".tmp"), 4)
+            path[o + 4] = 0 as u8
+            base = sys.map_new(path, total, &h)
+            tries += 1
+        }
+        sys.release(path)
+        if base == null { sys.die("devdb: cannot create a page file in the --paged directory (missing directory or disk full?)") }
+        let hd = base as *i64
+        hd[0] = magic()
+        hd[1] = total
+        hd[2] = h
+        sys.wlock((*pg).lock)
+        (*pg).bytes += total
+        (*pg).blocks += 1
+        sys.wunlock((*pg).lock)
+        return base + 64
+    }
+}
+
+// จอง n ไบต์ (ค่าไม่ถูกกำหนดถ้าไม่ได้ map)
+fn alloc(pg *Pager, n i64) *u8 {
+    unsafe {
+        if not mapped(pg, n) { return sys.alloc(n) }
+        return map_block(pg, n + 64)
+    }
+}
+
+// จอง n ไบต์ที่เป็นศูนย์
+fn zalloc(pg *Pager, n i64) *u8 {
+    unsafe {
+        if not mapped(pg, n) { return sys.zalloc(n) }
+        return map_block(pg, n + 64)
+    }
+}
+
+fn free(pg *Pager, p *u8, n i64) {
+    unsafe {
+        if not mapped(pg, n) {
+            sys.release(p)
+            return
+        }
+        let base = p - 64
+        let hd = base as *i64
+        if hd[0] != magic() { sys.die("devdb: page block header is corrupt") }
+        let total = hd[1]
+        sys.wlock((*pg).lock)
+        (*pg).bytes -= total
+        (*pg).blocks -= 1
+        sys.wunlock((*pg).lock)
+        sys.map_free(base, total, hd[2])
+    }
+}
+
+// เหมือน realloc: ขยาย/ย่อจาก oldn เป็น newn ไบต์ เก็บข้อมูลเดิมไว้
+fn grow(pg *Pager, p *u8, oldn i64, newn i64) *u8 {
+    unsafe {
+        if not mapped(pg, oldn) and not mapped(pg, newn) { return sys.grow(p, newn) }
+        let q = alloc(pg, newn)
+        let k = oldn
+        if newn < k { k = newn }
+        sys.copy(q, p, k)
+        free(pg, p, oldn)
+        return q
+    }
+}

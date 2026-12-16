@@ -4,8 +4,9 @@
 use "os/sys"
 use buf
 use vec
+use page
 
-struct SMap { slots *i64; cap i64; count i64; offs *vec.V64; lens *vec.V64; hs *vec.V64; arena *buf.Buf }
+struct SMap { slots *i64; cap i64; count i64; offs *vec.V64; lens *vec.V64; hs *vec.V64; arena *buf.Buf; pg *page.Pager }
 
 fn hash(p *u8, n i64) i64 {
     unsafe {
@@ -18,17 +19,19 @@ fn hash(p *u8, n i64) i64 {
     }
 }
 
-fn make() *SMap {
+fn make() *SMap { unsafe { return make_p(null as *page.Pager) } }
+
+fn make_p(pg *page.Pager) *SMap {
     unsafe {
-        let m = sys.alloc(56) as *SMap
-        *m = SMap(sys.zalloc(16 * 8) as *i64, 16, 0, vec.new64(8), vec.new64(8), vec.new64(8), buf.make(64))
+        let m = sys.alloc(64) as *SMap
+        *m = SMap(page.zalloc(pg, 16 * 8) as *i64, 16, 0, vec.new64p(8, pg), vec.new64p(8, pg), vec.new64p(8, pg), buf.make_p(64, pg), pg)
         return m
     }
 }
 
 fn free(m *SMap) {
     unsafe {
-        sys.release((*m).slots as *u8)
+        page.free((*m).pg, (*m).slots as *u8, (*m).cap * 8)
         vec.free64((*m).offs)
         vec.free64((*m).lens)
         vec.free64((*m).hs)
@@ -73,7 +76,7 @@ fn find(m *SMap, p *u8, n i64) i64 {
 fn rehash(m *SMap) {
     unsafe {
         let nc = (*m).cap * 2
-        let slots = sys.zalloc(nc * 8) as *i64
+        let slots = page.zalloc((*m).pg, nc * 8) as *i64
         let mask = nc - 1
         let hs = vec.data64((*m).hs)
         for id in 0..(*m).count {
@@ -81,7 +84,7 @@ fn rehash(m *SMap) {
             while slots[i] != 0 { i = (i + 1) & mask }
             slots[i] = id + 1
         }
-        sys.release((*m).slots as *u8)
+        page.free((*m).pg, (*m).slots as *u8, (*m).cap * 8)
         (*m).slots = slots
         (*m).cap = nc
     }

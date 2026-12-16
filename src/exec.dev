@@ -11,6 +11,7 @@ use strmap
 use json
 use text
 use store
+use page
 use query
 use engine
 use index
@@ -18,7 +19,7 @@ use conn
 use help
 use sql
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager }
 // epoch: เลขประจำไฟล์ WAL (เปลี่ยนเมื่อ compact) · lsn: จำนวน record ใน WAL ของ epoch นี้
 // บน replica ทั้งสองค่าคือตำแหน่งใน log ของ leader ที่ใช้แล้ว
 
@@ -26,8 +27,8 @@ struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; 
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(216) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0)
+        let d = sys.alloc(224) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null)
         return d
     }
 }
@@ -59,7 +60,7 @@ fn ensure_coll(db *DB, p *u8, n i64) *store.Coll {
             (*c).dropped = 0
         } else {
             strmap.intern((*db).names, p, n)
-            c = store.coll_make(p, n)
+            c = store.coll_make_p(p, n, (*db).pg)
             vec.push64((*db).colls, c as i64)
         }
         sys.wunlock((*db).lock)
@@ -3043,6 +3044,10 @@ fn cmd_ping(db *DB, out *buf.Buf) {
         buf.num(out, (*db).epoch)
         buf.text(out, ",\"lsn\":")
         buf.num(out, (*db).lsn)
+        if (*db).pg != null {
+            buf.text(out, ",\"paged_mb\":")
+            buf.num(out, page.bytes((*db).pg) / 1048576)
+        }
     }
 }
 

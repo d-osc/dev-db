@@ -13,21 +13,27 @@ use strmap
 use json
 use text
 use index
+use page
 
 // hidden = คอลัมน์ย่อยที่แตกจาก object ซ้อน (เช่น address.city) ไม่แสดงตอน render เอกสาร
 // kids   = คอลัมน์ย่อยทั้งหมดของคอลัมน์ระดับบนสุดนี้ (ล้างเมื่อค่าของคอลัมน์บนถูกเขียนใหม่)
 // fval = ค่า float แยกจาก val (ไม่อ่าน f64 ผ่านหน่วยความจำของ i64 จึงไม่ผิดกฎ strict aliasing)
 //        จองเมื่อคอลัมน์มี float ค่าแรก
-struct Col { name *u8; nlen i64; tag *u8; val *i64; dict *strmap.SMap; posts *vec.V64; cnt *i64; hidden i64; kids *vec.V64; fval *f64; fcap i64; idx *index.Idx }
+struct Col { name *u8; nlen i64; tag *u8; val *i64; dict *strmap.SMap; posts *vec.V64; cnt *i64; hidden i64; kids *vec.V64; fval *f64; fcap i64; idx *index.Idx; pg *page.Pager }
 // idx = sorted index ของค่าตัวเลข (null ถ้าไม่ได้สร้าง)
 
-struct Coll { name *u8; nlen i64; lock *u8; n i64; cap i64; alive *u64; live i64; cols *vec.V64; colmap *strmap.SMap; toks *strmap.SMap; tposts *vec.V64; tdirty *u8; subs *vec.V64; dropped i64; scratch *buf.Buf; pfx *vec.V64 }
+// pg = pager ของ array ใหญ่ (null = อยู่ใน RAM ทั้งหมด) ดู page.dev
+struct Coll { name *u8; nlen i64; lock *u8; n i64; cap i64; alive *u64; live i64; cols *vec.V64; colmap *strmap.SMap; toks *strmap.SMap; tposts *vec.V64; tdirty *u8; subs *vec.V64; dropped i64; scratch *buf.Buf; pfx *vec.V64; pg *page.Pager }
 
-fn coll_make(name *u8, nlen i64) *Coll {
+fn coll_make(name *u8, nlen i64) *Coll { unsafe { return coll_make_p(name, nlen, null as *page.Pager) } }
+
+fn alive_bytes(cap i64) i64 { return vec.words(cap) * 8 + 8 }
+
+fn coll_make_p(name *u8, nlen i64, pg *page.Pager) *Coll {
     unsafe {
-        let c = sys.alloc(128) as *Coll
+        let c = sys.alloc(136) as *Coll
         let cap = 1024
-        *c = Coll(sys.cstr(name, nlen), nlen, sys.lock_new(), 0, cap, vec.bits_new(cap), 0, vec.new64(8), strmap.make(), strmap.make(), vec.new64(64), sys.zalloc(cap), vec.new64(4), 0, buf.make(256), null)
+        *c = Coll(sys.cstr(name, nlen), nlen, sys.lock_new(), 0, cap, page.zalloc(pg, alive_bytes(cap)) as *u64, 0, vec.new64(8), strmap.make(), strmap.make_p(pg), vec.new64p(64, pg), page.zalloc(pg, cap), vec.new64(4), 0, buf.make(256), null, pg)
         return c
     }
 }
@@ -41,8 +47,8 @@ fn coll_free(c *Coll) {
         vec.free64((*c).tposts)
         vec.free64((*c).cols)
         vec.free64((*c).subs)
-        sys.release((*c).alive as *u8)
-        sys.release((*c).tdirty)
+        page.free((*c).pg, (*c).alive as *u8, alive_bytes((*c).cap))
+        page.free((*c).pg, (*c).tdirty, (*c).cap)
         sys.release((*c).lock)
         sys.release((*c).name)
         buf.free((*c).scratch)
@@ -55,7 +61,7 @@ fn coll_reset(c *Coll) {
     unsafe {
         for i in 0..vec.len64((*c).cols) {
             let col = vec.get64((*c).cols, i) as *Col
-            col_free(col)
+            col_free(col, (*c).cap)
         }
         vec.clear64((*c).cols)
         strmap.free((*c).colmap)
@@ -75,7 +81,7 @@ fn text_reset(c *Coll) {
         }
         vec.clear64((*c).tposts)
         strmap.free((*c).toks)
-        (*c).toks = strmap.make()
+        (*c).toks = strmap.make_p((*c).pg)
         if (*c).pfx != null {
             for i in 0..vec.len64((*c).pfx) {
                 let b = vec.get64((*c).pfx, i)
@@ -87,20 +93,22 @@ fn text_reset(c *Coll) {
     }
 }
 
-fn col_make(name *u8, nlen i64, cap i64) *Col {
+fn col_make(name *u8, nlen i64, cap i64, pg *page.Pager) *Col {
     unsafe {
-        let col = sys.alloc(96) as *Col
-        *col = Col(sys.cstr(name, nlen), nlen, sys.zalloc(cap), sys.alloc(cap * 8) as *i64, strmap.make(), vec.new64(16), sys.zalloc(8 * 8) as *i64, 0, null, null, 0, null)
+        let col = sys.alloc(104) as *Col
+        *col = Col(sys.cstr(name, nlen), nlen, page.zalloc(pg, cap), page.alloc(pg, cap * 8) as *i64, strmap.make_p(pg), vec.new64p(16, pg), sys.zalloc(8 * 8) as *i64, 0, null, null, 0, null, pg)
         return col
     }
 }
 
-fn col_free(col *Col) {
+// cap = ความจุแถวปัจจุบันของ collection (ขนาดของ tag/val)
+fn col_free(col *Col, cap i64) {
     unsafe {
+        let pg = (*col).pg
         sys.release((*col).name)
-        sys.release((*col).tag)
-        sys.release((*col).val as *u8)
-        if (*col).fval != null { sys.release((*col).fval as *u8) }
+        page.free(pg, (*col).tag, cap)
+        page.free(pg, (*col).val as *u8, cap * 8)
+        if (*col).fval != null { page.free(pg, (*col).fval as *u8, (*col).fcap * 8) }
         strmap.free((*col).dict)
         for i in 0..vec.len64((*col).posts) {
             let p = vec.get64((*col).posts, i)
@@ -134,7 +142,7 @@ fn col_ensure(c *Coll, name *u8, nlen i64) i64 {
         let i = strmap.find((*c).colmap, name, nlen)
         if i >= 0 { return i }
         let id = strmap.intern((*c).colmap, name, nlen)
-        vec.push64((*c).cols, col_make(name, nlen, (*c).cap) as i64)
+        vec.push64((*c).cols, col_make(name, nlen, (*c).cap, (*c).pg) as i64)
         return id
     }
 }
@@ -143,22 +151,23 @@ fn grow(c *Coll) {
     unsafe {
         let old = (*c).cap
         let nc = old * 2
+        let pg = (*c).pg
         for i in 0..vec.len64((*c).cols) {
             let col = vec.get64((*c).cols, i) as *Col
-            (*col).tag = sys.grow((*col).tag, nc)
+            (*col).tag = page.grow(pg, (*col).tag, old, nc)
             sys.zero((*col).tag + old, nc - old)
-            (*col).val = sys.grow((*col).val as *u8, nc * 8) as *i64
+            (*col).val = page.grow(pg, (*col).val as *u8, old * 8, nc * 8) as *i64
             if (*col).fval != null {
-                (*col).fval = sys.grow((*col).fval as *u8, nc * 8) as *f64
+                (*col).fval = page.grow(pg, (*col).fval as *u8, (*col).fcap * 8, nc * 8) as *f64
                 sys.zero(((*col).fval as *u8) + old * 8, (nc - old) * 8)
                 (*col).fcap = nc
             }
         }
         let ow = vec.words(old)
         let nw = vec.words(nc)
-        (*c).alive = sys.grow((*c).alive as *u8, nw * 8 + 8) as *u64
+        (*c).alive = page.grow(pg, (*c).alive as *u8, alive_bytes(old), alive_bytes(nc)) as *u64
         sys.zero(((*c).alive as *u8) + ow * 8, (nw - ow) * 8 + 8)
-        (*c).tdirty = sys.grow((*c).tdirty, nc)
+        (*c).tdirty = page.grow(pg, (*c).tdirty, old, nc)
         sys.zero((*c).tdirty + old, nc - old)
         (*c).cap = nc
     }
@@ -180,7 +189,7 @@ fn posting(col *Col, id i64) *vec.V32 {
         while vec.len64((*col).posts) <= id { vec.push64((*col).posts, 0) }
         let p = vec.get64((*col).posts, id)
         if p == 0 {
-            let v = vec.new32(2)
+            let v = vec.new32p(2, (*col).pg)
             vec.set64((*col).posts, id, v as i64)
             return v
         }
@@ -222,7 +231,7 @@ fn set_value(c *Coll, ci i64, row i64, v *json.Val) bool {
         (*col).tag[row] = kind as u8
         if kind == json.FLOAT() {
             if (*col).fval == null {
-                (*col).fval = sys.zalloc((*c).cap * 8) as *f64
+                (*col).fval = page.zalloc((*c).pg, (*c).cap * 8) as *f64
                 (*col).fcap = (*c).cap
             }
             (*col).fval[row] = (*v).fv
@@ -471,7 +480,7 @@ fn index_text(c *Coll, row i64) {
             let before = strmap.count((*c).toks)
             let tid = strmap.intern((*c).toks, tp + off, len)
             if tid == before { pfx_add(c, tid, tp + off, len) }
-            while vec.len64((*c).tposts) <= tid { vec.push64((*c).tposts, vec.new32(2) as i64) }
+            while vec.len64((*c).tposts) <= tid { vec.push64((*c).tposts, vec.new32p(2, (*c).pg) as i64) }
             vec.push32(vec.get64((*c).tposts, tid) as *vec.V32, row)
             k += 2
         }
@@ -495,7 +504,7 @@ fn pfx_add(c *Coll, tid i64, p *u8, n i64) {
     unsafe {
         if n < 2 or (p[0] as i64) >= 128 { return }
         if (*c).pfx == null {
-            let t = vec.new64(131072)
+            let t = vec.new64p(131072, (*c).pg)
             for i in 0..131072 { vec.push64(t, 0) }
             (*c).pfx = t
         }
@@ -506,7 +515,7 @@ fn pfx_add(c *Coll, tid i64, p *u8, n i64) {
             if key >= 0 {
                 let b = vec.get64((*c).pfx, key)
                 if b == 0 {
-                    b = vec.new32(4) as i64
+                    b = vec.new32p(4, (*c).pg) as i64
                     vec.set64((*c).pfx, key, b)
                 }
                 vec.push32(b as *vec.V32, tid)
@@ -556,7 +565,7 @@ fn restore_cell(c *Coll, ci i64, row i64, t i64, v i64, f f64) {
             (*col).cnt[t] += 1
             if t == json.FLOAT() {
                 if (*col).fval == null {
-                    (*col).fval = sys.zalloc((*c).cap * 8) as *f64
+                    (*col).fval = page.zalloc((*c).pg, (*c).cap * 8) as *f64
                     (*col).fcap = (*c).cap
                 }
                 (*col).fval[row] = f
@@ -632,10 +641,10 @@ fn truncate_rows(c *Coll, n0 i64) {
 fn index_build(c *Coll, ci i64) {
     unsafe {
         let col = col(c, ci)
-        if (*col).idx == null { (*col).idx = index.make() }
+        if (*col).idx == null { (*col).idx = index.make((*c).pg) }
         let n = (*c).n
-        let keys = sys.alloc(n * 8 + 8) as *f64
-        let rows = sys.alloc(n * 4 + 4) as *u32
+        let keys = index.alloc_keys((*col).idx, n)
+        let rows = index.alloc_rows((*col).idx, n)
         let m = 0
         for r in 0..n {
             let t = (*col).tag[r] as i64
@@ -645,7 +654,7 @@ fn index_build(c *Coll, ci i64) {
                 m += 1
             }
         }
-        index.rebuild((*col).idx, keys, rows, m)
+        index.rebuild((*col).idx, keys, rows, m, n)
     }
 }
 

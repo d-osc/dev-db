@@ -2,23 +2,27 @@
 //   V64: i64 (ใช้เก็บ pointer/ค่าทั่วไป)
 //   V32: u32 (posting list ของ index ประหยัดหน่วยความจำครึ่งหนึ่ง)
 use "os/sys"
+use page
 
-struct V64 { d *i64; len i64; cap i64 }
-struct V32 { d *u32; len i64; cap i64 }
+// pg = pager ของ array (null = malloc ปกติ) ดู page.dev
+struct V64 { d *i64; len i64; cap i64; pg *page.Pager }
+struct V32 { d *u32; len i64; cap i64; pg *page.Pager }
 
-fn new64(cap i64) *V64 {
+fn new64(cap i64) *V64 { unsafe { return new64p(cap, null as *page.Pager) } }
+
+fn new64p(cap i64, pg *page.Pager) *V64 {
     unsafe {
-        let v = sys.alloc(24) as *V64
+        let v = sys.alloc(32) as *V64
         let c = cap
         if c < 4 { c = 4 }
-        *v = V64(sys.alloc(c * 8) as *i64, 0, c)
+        *v = V64(page.alloc(pg, c * 8) as *i64, 0, c, pg)
         return v
     }
 }
 
 fn free64(v *V64) {
     unsafe {
-        sys.release((*v).d as *u8)
+        page.free((*v).pg, (*v).d as *u8, (*v).cap * 8)
         sys.release(v as *u8)
     }
 }
@@ -27,7 +31,7 @@ fn push64(v *V64, x i64) {
     unsafe {
         if (*v).len == (*v).cap {
             let c = (*v).cap * 2
-            (*v).d = sys.grow((*v).d as *u8, c * 8) as *i64
+            (*v).d = page.grow((*v).pg, (*v).d as *u8, (*v).cap * 8, c * 8) as *i64
             (*v).cap = c
         }
         (*v).d[(*v).len] = x
@@ -58,17 +62,23 @@ fn swap_remove64(v *V64, i i64) {
 
 fn new32(cap i64) *V32 {
     unsafe {
-        let v = sys.alloc(24) as *V32
+        return new32p(cap, null as *page.Pager)
+    }
+}
+
+fn new32p(cap i64, pg *page.Pager) *V32 {
+    unsafe {
+        let v = sys.alloc(32) as *V32
         let c = cap
         if c < 2 { c = 2 }
-        *v = V32(sys.alloc(c * 4) as *u32, 0, c)
+        *v = V32(page.alloc(pg, c * 4) as *u32, 0, c, pg)
         return v
     }
 }
 
 fn free32(v *V32) {
     unsafe {
-        sys.release((*v).d as *u8)
+        page.free((*v).pg, (*v).d as *u8, (*v).cap * 4)
         sys.release(v as *u8)
     }
 }
@@ -77,7 +87,7 @@ fn push32(v *V32, x i64) {
     unsafe {
         if (*v).len == (*v).cap {
             let c = (*v).cap * 2
-            (*v).d = sys.grow((*v).d as *u8, c * 4) as *u32
+            (*v).d = page.grow((*v).pg, (*v).d as *u8, (*v).cap * 4, c * 4) as *u32
             (*v).cap = c
         }
         (*v).d[(*v).len] = x as u32

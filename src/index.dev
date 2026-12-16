@@ -6,23 +6,35 @@
 // และสร้างใหม่ทั้งก้อนเมื่อ stale เกินครึ่ง
 use "os/sys"
 use vec
+use page
 
-struct Idx { keys *f64; rows *u32; n i64; cap i64; dkeys *f64; drows *u32; dn i64; dcap i64; stale i64 }
+// cap = จำนวนช่องที่จองของ keys (cap*8+8 ไบต์) และ rows (cap*4+4 ไบต์)
+struct Idx { keys *f64; rows *u32; n i64; cap i64; dkeys *f64; drows *u32; dn i64; dcap i64; stale i64; pg *page.Pager }
 
-fn make() *Idx {
+fn make(pg *page.Pager) *Idx {
     unsafe {
-        let x = sys.alloc(72) as *Idx
-        *x = Idx(sys.alloc(8 * 64) as *f64, sys.alloc(4 * 64) as *u32, 0, 64, sys.alloc(8 * 256) as *f64, sys.alloc(4 * 256) as *u32, 0, 256, 0)
+        let x = sys.alloc(80) as *Idx
+        *x = Idx(page.alloc(pg, 8 * 64 + 8) as *f64, page.alloc(pg, 4 * 64 + 4) as *u32, 0, 64, page.alloc(pg, 8 * 256) as *f64, page.alloc(pg, 4 * 256) as *u32, 0, 256, 0, pg)
         return x
+    }
+}
+
+// keys/rows ขนาด cap ช่องบน pager ของ index (ใช้กับ rebuild)
+fn alloc_keys(x *Idx, cap i64) *f64 { unsafe { return page.alloc((*x).pg, cap * 8 + 8) as *f64 } }
+fn alloc_rows(x *Idx, cap i64) *u32 { unsafe { return page.alloc((*x).pg, cap * 4 + 4) as *u32 } }
+
+fn free_main(x *Idx) {
+    unsafe {
+        page.free((*x).pg, (*x).keys as *u8, (*x).cap * 8 + 8)
+        page.free((*x).pg, (*x).rows as *u8, (*x).cap * 4 + 4)
     }
 }
 
 fn free(x *Idx) {
     unsafe {
-        sys.release((*x).keys as *u8)
-        sys.release((*x).rows as *u8)
-        sys.release((*x).dkeys as *u8)
-        sys.release((*x).drows as *u8)
+        free_main(x)
+        page.free((*x).pg, (*x).dkeys as *u8, (*x).dcap * 8)
+        page.free((*x).pg, (*x).drows as *u8, (*x).dcap * 4)
         sys.release(x as *u8)
     }
 }
@@ -105,8 +117,8 @@ fn merge(x *Idx) {
         sys.release(tr as *u8)
         let n = (*x).n
         let total = n + dn
-        let nk = sys.alloc(total * 8 + 8) as *f64
-        let nr = sys.alloc(total * 4 + 4) as *u32
+        let nk = alloc_keys(x, total)
+        let nr = alloc_rows(x, total)
         let a = 0
         let b = 0
         let o = 0
@@ -138,8 +150,7 @@ fn merge(x *Idx) {
             b += 1
             o += 1
         }
-        sys.release((*x).keys as *u8)
-        sys.release((*x).rows as *u8)
+        free_main(x)
         (*x).keys = nk
         (*x).rows = nr
         (*x).n = total
@@ -152,8 +163,8 @@ fn add(x *Idx, key f64, row i64) {
     unsafe {
         if (*x).dn >= (*x).dcap {
             let c = (*x).dcap * 2
-            (*x).dkeys = sys.grow((*x).dkeys as *u8, c * 8) as *f64
-            (*x).drows = sys.grow((*x).drows as *u8, c * 4) as *u32
+            (*x).dkeys = page.grow((*x).pg, (*x).dkeys as *u8, (*x).dcap * 8, c * 8) as *f64
+            (*x).drows = page.grow((*x).pg, (*x).drows as *u8, (*x).dcap * 4, c * 4) as *u32
             (*x).dcap = c
         }
         (*x).dkeys[(*x).dn] = key
@@ -226,20 +237,20 @@ fn sorted_delta(x *Idx, keys_out **f64, rows_out **u32) i64 {
     }
 }
 
-// สร้างใหม่จากคู่ (key,row) ทั้งหมด (ใช้ตอนสร้าง index และตอนล้าง stale)
-fn rebuild(x *Idx, keys *f64, rows *u32, m i64) {
+// สร้างใหม่จากคู่ (key,row) m คู่ (ใช้ตอนสร้าง index และตอนล้าง stale)
+// keys/rows ต้องจองด้วย alloc_keys/alloc_rows(x, cap) — index รับเป็นเจ้าของ
+fn rebuild(x *Idx, keys *f64, rows *u32, m i64, cap i64) {
     unsafe {
-        let tk = sys.alloc(m * 8 + 8) as *f64
-        let tr = sys.alloc(m * 4 + 4) as *u32
+        let tk = page.alloc((*x).pg, m * 8 + 8) as *f64
+        let tr = page.alloc((*x).pg, m * 4 + 4) as *u32
         sort_pairs(keys, rows, tk, tr, 0, m)
-        sys.release(tk as *u8)
-        sys.release(tr as *u8)
-        sys.release((*x).keys as *u8)
-        sys.release((*x).rows as *u8)
+        page.free((*x).pg, tk as *u8, m * 8 + 8)
+        page.free((*x).pg, tr as *u8, m * 4 + 4)
+        free_main(x)
         (*x).keys = keys
         (*x).rows = rows
         (*x).n = m
-        (*x).cap = m
+        (*x).cap = cap
         (*x).dn = 0
         (*x).stale = 0
     }
