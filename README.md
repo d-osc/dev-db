@@ -1,6 +1,7 @@
 # DevDB
 
-DevDB เป็น document database แบบ realtime ที่เขียนด้วย [DevLang](https://github.com/d-osc/DevLang) ทั้งหมด
+DevDB เป็น document database แบบ realtime แกนหลักเขียนด้วย [DevLang](https://github.com/d-osc/DevLang)
+ใช้ C ช่วยจัดการเพดานหน่วยความจำและอ่านนาฬิกา monotonic บน Linux
 คอมไพล์เป็น native executable ไฟล์เดียว (`bin/devdb.exe` บน Windows, `bin/devdb` บน Linux) ไม่ต้องติดตั้ง runtime หรือ dependency เพิ่ม
 
 | เป้าหมาย | DevDB ทำอย่างไร |
@@ -91,7 +92,14 @@ for event in db.watch("users", where="age > 30"):
 เมื่อเปิด TLS พอร์ตนั้นรับเฉพาะ TLS ทั้ง line protocol, HTTPS และ SSE ส่วน client library ใช้
 `DevDB(..., tls=True)` (Python) หรือ `{ tls: true }` (Node.js) และ replica ใช้ `--leader-tls`
 
-### Backup และ replication
+### เลือก leader อัตโนมัติและรอเสียงข้างมาก
+
+โหมด **Raft สำหรับ staging** ใช้สมาชิกคงที่ 3 หรือ 5 โหนด รอให้ journal ลงดิสก์ครบอย่างน้อย 2 หรือ 3 โหนดตามลำดับ
+ก่อนตอบว่าเขียนสำเร็จ ใช้ `GET /ready` เลือก leader สำหรับ connection ใหม่ เมื่อขาดเสียงข้างมากจะไม่ให้บริการอ่านเขียนข้อมูล
+ดู [วิธีเริ่มคลัสเตอร์ ทดสอบ failover และข้อจำกัด](docs/RAFT.md) ต้องใช้โฟลเดอร์แยกจาก WAL เดิม
+พอร์ตระหว่างโหนดยังไม่เข้ารหัสและ journal ยังย่อไม่ได้
+
+### Backup และ replication แบบเดิม
 
 ```text
 backup nightly.wal                                         # snapshot ลง data\backups\nightly.wal ขณะ server ทำงาน
@@ -102,8 +110,18 @@ devdb serve --port 7071 --replica-of 127.0.0.1:7070 --data replica   # replica �
 
 replica จำตำแหน่งสุดท้ายใน log ที่ใช้แล้ว ต่อใหม่ (หรือ restart ด้วย `--data`) จึงรับเฉพาะส่วนที่ขาด
 ถ้า epoch เปลี่ยนหรือ WAL ส่วนที่ต้องการอยู่ใน checkpoint ไปแล้ว จะรับ snapshot ใหม่
-การทำ replication เป็นแบบ asynchronous ข้อมูลล่าสุดที่ leader ยืนยันแล้วอาจยังมาไม่ถึง replica
+การทำ replication ด้วย `--replica-of` เป็นแบบ asynchronous ข้อมูลล่าสุดที่ leader ยืนยันแล้วอาจยังมาไม่ถึง replica
 การสลับ leader ต้องแยกเครื่องเก่าออกจากระบบก่อน ดู [ขั้นตอนสลับ leader และตรวจข้อมูล](docs/OPERATIONS.md)
+
+### เพดานหน่วยความจำ
+
+```powershell
+.\bin\devdb.exe serve --data data --query-memory-mb 64 --max-memory-mb 2048
+```
+
+ตัวอย่างจำกัดพื้นที่ทำงานของคำสั่งอ่านที่ 64 MiB และ heap ที่ DevDB จัดสรรที่ 2 GiB ต่อ process
+ค่าเริ่มต้นทั้งสองเป็น 0 (ปิด) ถ้าเกินงบอ่านจะได้ `memory limit exceeded` การจองนอกส่วนอ่านที่เกินเพดานรวมอาจทำให้ process หยุด
+ดู [ขอบเขตการนับ การเผื่อพื้นที่ และ metrics](docs/OPERATIONS.md#memory)
 
 ### การดูแลระบบ
 
@@ -316,7 +334,7 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 python tests\run_all.py     # รันทุกชุด
 ```
 
-ชุดทดสอบเริ่ม DevDB ในเครื่องและใช้โฟลเดอร์ข้อมูลชั่วคราว ตารางนี้รวมทั้งการทดสอบผ่าน network และคำสั่งแบบ offline
+ชุดทดสอบทั้ง 21 ชุดเริ่ม DevDB ในเครื่องและใช้โฟลเดอร์ข้อมูลชั่วคราว ตารางนี้รวมทั้งการทดสอบผ่าน network และคำสั่งแบบ offline
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
@@ -325,6 +343,8 @@ python tests\run_all.py     # รันทุกชุด
 | `test_chaos.py` | ปรับได้ | สุ่ม DQL, SQL, JSON เทียบกับ Python และจำลอง process ล่มซ้ำ รวมการจำกัดขนาดไฟล์บน Linux |
 | `test_integrity.py` | 20 | ตรวจและซ่อม WAL, checksum, การย้ายเวอร์ชันไฟล์ |
 | `test_limits.py` | 10 | เวลาอ่าน จำนวนแถวและขนาดคำตอบ |
+| `test_memory.py` | — | ยกเลิกคำสั่งอ่านที่เกินงบ คืน heap และ lock เมื่อมีหลาย client และปฏิเสธการเขียนขนาดใหญ่ |
+| `test_raft.py` | — | 3 และ 5 โหนด เลือก leader รอเสียงข้างมาก สลับเครื่อง ตรวจ watch และกู้ journal |
 | `test_monitor.py` | — | สิทธิ์อ่าน metrics ตัวนับข้าม worker และการปกปิดข้อมูลใน log |
 | `test_failover.py` | — | สลับ leader, ปฏิเสธ snapshot ที่ไม่ครบ และนำเครื่องเก่ากลับเป็น replica |
 | `test_auth.py` | 15 | token เต็มสิทธิ์ / อ่านอย่างเดียว ทาง TCP, HTTP, shell และ MCP |
@@ -352,6 +372,8 @@ python tests\run_all.py     # รันทุกชุด
 | `src/par.dev` | pool ของ thread สำหรับ query ขนานภายใน shard (`--query-threads`) |
 | `src/query.dev` `sql.dev` | parser ของ DQL และตัวแปล SQL → DQL |
 | `src/index.dev` | sorted index ของตัวเลข (main ที่เรียงแล้ว + delta) |
+| `src/raft.dev`, `src/raftlog.dev` | เลือก leader ยืนยันการเขียนด้วยเสียงข้างมาก และกู้ journal |
+| `src/platform/memory.c`, `src/platform/linux/clock.c` | ตัวนับ heap การยกเลิกคำสั่งอ่าน และนาฬิกาสำหรับจับเวลา |
 | `src/page.dev` | หน่วยความจำบนไฟล์ที่ map (`--paged`) |
 | `src/router.dev` | sharding: กระจายคำสั่งและรวมผลจากหลาย shard |
 | `src/ckpt.dev` | checkpoint แบบ binary ที่ไม่หยุดการเขียน (เขียนตอน checkpoint/compact อ่านตอนเริ่ม server) |

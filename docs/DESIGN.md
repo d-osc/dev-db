@@ -17,7 +17,7 @@
  store.dev   columnar storage + dictionary + posting lists + text index
 ```
 
-ทั้งหมดเป็น process เดียว ข้อมูลอยู่ในหน่วยความจำ และเขียนทุกการเปลี่ยนแปลงต่อท้าย `devdb.wal`
+ในโหมด standalone ทั้งหมดเป็น process เดียว ข้อมูลอยู่ในหน่วยความจำ และเขียนทุกการเปลี่ยนแปลงต่อท้าย `devdb.wal`
 
 ## 1. ความเร็วของ find / filter / search
 
@@ -218,7 +218,15 @@ replica บันทึก `#snapshot` ก่อนรับข้อมูล �
 `devdb promote` ตรวจ WAL ของ replica ที่หยุดแล้วภายใต้ lock ของ directory เทียบ epoch และ LSN ตามที่ผู้ดูแลระบุ
 จากนั้นเขียน checkpoint กับ WAL ของ leader ใน epoch ที่สูงขึ้น และตั้ง `wbase` เป็น LSN ที่รับไว้
 replica จะปฏิเสธ upstream ที่มี epoch ต่ำกว่า หรือ epoch เท่ากันแต่ LSN ถอยหลัง
-ระบบไม่มี quorum ผู้ดูแลต้องแยก leader เก่าก่อนเสมอ ดู [คู่มือปฏิบัติการ](OPERATIONS.md)
+โหมด `--replica-of` ไม่มี quorum ผู้ดูแลต้องแยก leader เก่าก่อนเสมอ ดู [คู่มือปฏิบัติการ](OPERATIONS.md)
+
+## Raft แบบสมาชิกคงที่
+
+`raft.dev` ใช้กลุ่ม 3 หรือ 5 โหนด ส่ง RequestVote และ AppendEntries บนพอร์ตภายใน
+`raftlog.dev` บันทึก term, vote, log และ commit index ลง `devdb.raft` โดย fsync ก่อนยืนยัน
+leader เขียนรายการว่างเมื่อเริ่ม term ใหม่ เลื่อนตำแหน่ง commit ผ่านรายการใน term ปัจจุบันเมื่อได้เสียงข้างมาก
+และนำรายการที่ commit มาใช้ตามลำดับเท่านั้น การอ่านรอเสียงข้างมากในรอบที่เริ่มหลังรับคำขอ
+ดู [ขั้นตอนทดสอบและข้อจำกัด](RAFT.md)
 
 ## TLS
 

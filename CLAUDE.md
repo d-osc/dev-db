@@ -11,7 +11,7 @@ python tests\run_all.py          # every suite
 python tests\test_server.py      # 52 end-to-end cases over TCP/HTTP/SSE + WAL restart
 # also: test_recovery, test_auth, test_features, test_sql, test_ecosystem, test_replication,
 #       test_tls, test_paged, test_checkpoint, test_ckpt_live, test_router, test_mcp, test_parallel,
-#       test_integrity, test_limits, test_monitor, test_failover, test_chaos
+#       test_integrity, test_limits, test_monitor, test_failover, test_chaos, test_raft, test_memory
 # (set PYTHONIOENCODING=utf-8 when the console code page is not UTF-8)
 .\bin\devdb.exe bench --rows 1000000
 ```
@@ -49,6 +49,18 @@ After editing `docs/help.txt` or `web/ui.html`, regenerate `src/help.dev` / `src
   loaded it. Linux needs `libssl-dev` at build time.
 - To test Linux on this Windows machine: Docker Desktop + an ubuntu:24.04 container with clang, lld,
   python3, Rust (build DevLang from source), then `./build.sh && python3 tests/run_all.py`.
+
+## Raft and memory limits
+
+- `raft.dev` handles fixed groups of three or five voters. See `docs/RAFT.md` for the private network,
+  storage and restart constraints. Keep application writes on the committed path in `apply_to`.
+  `raftlog.dev` owns the journal, persisted votes and commit position. Never route it through standalone WAL repair.
+- `src/platform/memory.c` wraps raw heap allocations when either limit is enabled. Keep the callback in
+  `exec.bounded_read` synchronous. It can abort during parsing or reads and can hold only tracked read locks.
+  Mutations, subscriptions, replay and tasks on other threads must stay outside that scope.
+  Check the adapter and context fields of the generated native callable for `fn(i64) i64` on compiler upgrades.
+  Run both `test_memory.py` and `test_raft.py` after changes to the parser, allocator, executor or native ABI.
+- The build scripts also link `src/platform/linux/clock.c` on Linux to expose CLOCK_MONOTONIC to DevLang.
 
 ## Code map
 
