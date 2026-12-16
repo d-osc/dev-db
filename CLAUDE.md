@@ -10,7 +10,7 @@ Realtime document database written in DevLang (native build). See README.md (Tha
 python tests\run_all.py          # every suite
 python tests\test_server.py      # 52 end-to-end cases over TCP/HTTP/SSE + WAL restart
 # also: test_recovery, test_auth, test_features, test_sql, test_ecosystem, test_replication,
-#       test_tls, test_paged, test_checkpoint, test_router, test_mcp
+#       test_tls, test_paged, test_checkpoint, test_ckpt_live, test_router, test_mcp
 # (set PYTHONIOENCODING=utf-8 when the console code page is not UTF-8)
 .\bin\devdb.exe bench --rows 1000000
 ```
@@ -57,6 +57,10 @@ After editing `docs/help.txt` or `web/ui.html`, regenerate `src/help.dev` / `src
 connection (optional TLS) · `router` sharding (`devdb router`) · `tls/tls` per-platform TLS (SChannel / OpenSSL / none) ·
 `ckpt` binary checkpoint written by `compact` and by the automatic checkpointer (`--checkpoint-mb`); WAL line
 `#ckpt <id>` loads `devdb-<id>.ckpt` at startup, and `db.wbase` is the log position at the start of the WAL file.
+
+Checkpoints run while writers keep going: any new store code that changes a row must call `store.touch(c, row)`
+(under the collection write lock), and code that wipes a collection must go through `coll_reset`, or the checkpoint
+will miss the change. `test_ckpt_live` checks this end to end.
 
 Large collection arrays go through `page.alloc/grow/free(pg, p, size)`: an array is mapped iff a pager is set and its size
 is at least 1 MB, so always pass the same size that was allocated.

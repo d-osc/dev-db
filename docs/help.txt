@@ -72,7 +72,8 @@ SCHEMA / ADMIN
   collections                       describe users          ping          compact          help
   compact writes a binary checkpoint (devdb-<id>.ckpt); restarts load it at disk speed + the WAL tail.
   The server also checkpoints by itself each time the WAL grows by --checkpoint-mb (default 256, 0 = off);
-  ping shows wal_mb and checkpoints
+  "checkpoint" runs one now. Checkpoints do not stop writes (they pause them for a few ms at the end);
+  compact also rebuilds the indexes and blocks writes while it runs. ping shows wal_mb and checkpoints
   backup [name.wal]                 consistent snapshot into <data>/backups/ (restore: devdb restore <file>)
 
 REPLICATION

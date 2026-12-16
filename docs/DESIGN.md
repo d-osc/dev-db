@@ -126,11 +126,21 @@ float ล้วน อ่าน `tag` + `fval`, ส่วนคอลัมน�
   ที่คู่กันอยู่เสมอ ตอนเริ่มระบบ บรรทัด `#ckpt` โหลด checkpoint ของ epoch นั้น (posting list ของค่าและ sorted index
   สร้างจากคอลัมน์) แล้ว replay ส่วนท้าย ถ้าเขียน checkpoint ไม่ได้ (เช่นดิสก์เต็ม) จะใช้ snapshot แบบคำสั่ง
   `_put` ใน WAL เหมือนเดิม ส่วน backup และ snapshot ที่ส่งให้ replica ยังเป็นคำสั่ง DQL ที่อ่านได้
-- **checkpoint อัตโนมัติ**: thread ตรวจทุกวินาที เมื่อ WAL หลัง checkpoint ล่าสุดเกิน `--checkpoint-mb` (ค่าเริ่มต้น 256)
-  จะถือ read lock ของทุก collection (ผู้อ่านทำงานต่อ ผู้เขียนรอ) เขียน `devdb-<id>.ckpt` แล้วเริ่ม WAL ใหม่ด้วย
+- **checkpoint อัตโนมัติ** (และคำสั่ง `checkpoint`): thread ตรวจทุกวินาที เมื่อ WAL หลัง checkpoint ล่าสุดเกิน
+  `--checkpoint-mb` (ค่าเริ่มต้น 256) จะเขียน `devdb-<id>.ckpt` แบบไม่หยุดการเขียน (ดูหัวข้อถัดไป) แล้วเริ่ม WAL ใหม่ด้วย
   `#epoch E L` (replica ใช้ `#repl E L`) + `#ckpt <id>` ต่างจาก compact ตรงที่ epoch และตำแหน่งใน log คงเดิม และไม่สร้าง
   index ใหม่ leader จำ `wbase` (ตำแหน่ง log ที่ต้นไฟล์ WAL) replica ที่ต่อด้วยตำแหน่ง ≥ `wbase` จึงได้เฉพาะส่วนที่ขาด
   ส่วนตำแหน่งที่เก่ากว่า (อยู่ใน checkpoint แล้ว) จะได้ snapshot ทั้งหมด
+- **copy-on-write ระดับแถว**: ขั้นแรกเปิด bitmap `ckt` ของทุก collection (ภายใต้ write lock สั้น ๆ) ทุกฟังก์ชันใน store ที่แก้แถว
+  (`new_row`, `set_value`, `clear_value`, `delete_row`, `restore_cell`, `set_alive`, `retext`, `truncate_rows`) เรียก `touch`
+  และ `coll_reset` ตั้ง `ckreset` จากนั้นคัดลอก array (alive, tdirty, tag/val/fval, dictionary, posting ของ token) ทีละก้อน
+  ไม่เกิน 4 MB ภายใต้ read lock ของ collection นั้น แล้วปล่อย lock ก่อนเขียนดิสก์และ fsync ภาพที่ได้ถูกต้องสำหรับทุกแถวที่ไม่ถูกแตะ
+  (dictionary ต่อท้ายอย่างเดียว ส่วนต้นจึงคงที่) ขั้นสุดท้ายถือ read lock ทุก collection + WAL lock แล้วเขียน FIXUP: ภาพล่าสุดของแถวที่
+  ถูกแตะหรือเพิ่มใหม่, dictionary ส่วนที่ต่อ, คอลัมน์ใหม่, index ปัจจุบัน และ IMAGE เต็มของ collection ที่สร้าง/ถูก reset ระหว่างนั้น
+  (DROP ถ้าถูก drop) ตอนโหลด IMAGE + FIXUP = สถานะตอนจบพอดี แล้วคำนวณ live, cnt, posting list ของค่า, full-text ของแถวที่ถูกแตะ
+  และ sorted index ใหม่ เวลาที่การเขียนรอจึงขึ้นกับจำนวนแถวที่ถูกแก้ระหว่าง checkpoint ไม่ใช่ขนาดข้อมูล (2 ล้านเอกสาร: ทั้งหมด 320 ms
+  รอ 18 ms ซึ่งส่วนใหญ่คือ fsync สองครั้ง) posting ของ token ในภาพอาจมีแถวที่ถูกแก้ซ้ำอยู่ ซึ่งเป็นแบบเดียวกับการ update ปกติ
+  (ตรวจซ้ำด้วย `tdirty` และล้างเมื่อ compact)
 
 ## 3. ใช้ง่ายสำหรับคนและ AI agent
 
@@ -239,7 +249,7 @@ thread ของ router ถาม `ping` ทุก shard ทุก 2 วิน�
 | --- | --- |
 | macOS / musl | เพิ่ม `src/platform/<os>/sys.dev` (kqueue หรือ poll, layout ของ rwlock ต่างจาก glibc) |
 | epoll | Linux ใช้ `poll` ตอนนี้ ซึ่งเป็น O(จำนวน connection) ต่อรอบ เปลี่ยนเป็น epoll เมื่อมีหลักหมื่น connection |
-| checkpoint ไม่หยุดการเขียน | ตอนนี้การเขียนรอระหว่างเขียน checkpoint ถ้าทำ copy-on-write ต่อ page การเขียนจะไม่ต้องรอ |
+| compact แบบไม่หยุดการเขียน | compact ยังถือ write lock ระหว่างสร้าง index ใหม่ (checkpoint ไม่หยุดการเขียนแล้ว) |
 | rebalance shard | ย้ายเอกสารเก่าไป shard ใหม่ (ต้องแยก id ออกจากตำแหน่งแถวก่อน เพราะ id ใน shard = ลำดับแถว) |
 | query ขนานภายใน shard | ตอนนี้แต่ละ query ใช้ core เดียว ใช้หลาย shard ต่อเครื่องแทนได้ |
 | IOCP | WSAPoll เป็น O(จำนวน connection) ต่อรอบ เมื่อมีหลักหมื่น connection ต่อ worker ควรเปลี่ยนเป็น IOCP |

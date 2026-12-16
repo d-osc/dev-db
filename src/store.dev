@@ -23,7 +23,8 @@ struct Col { name *u8; nlen i64; tag *u8; val *i64; dict *strmap.SMap; posts *ve
 // idx = sorted index ของค่าตัวเลข (null ถ้าไม่ได้สร้าง)
 
 // pg = pager ของ array ใหญ่ (null = อยู่ใน RAM ทั้งหมด) ดู page.dev
-struct Coll { name *u8; nlen i64; lock *u8; n i64; cap i64; alive *u64; live i64; cols *vec.V64; colmap *strmap.SMap; toks *strmap.SMap; tposts *vec.V64; tdirty *u8; subs *vec.V64; dropped i64; scratch *buf.Buf; pfx *vec.V64; pg *page.Pager }
+struct Coll { name *u8; nlen i64; lock *u8; n i64; cap i64; alive *u64; live i64; cols *vec.V64; colmap *strmap.SMap; toks *strmap.SMap; tposts *vec.V64; tdirty *u8; subs *vec.V64; dropped i64; scratch *buf.Buf; pfx *vec.V64; pg *page.Pager; ckt *u64; ckreset i64 }
+// ckt = bitmap ของแถวที่ถูกแก้ระหว่าง checkpoint (null = ไม่มี checkpoint ทำงานอยู่) · ckreset = ถูก drop/reset ระหว่าง checkpoint
 
 fn coll_make(name *u8, nlen i64) *Coll { unsafe { return coll_make_p(name, nlen, null as *page.Pager) } }
 
@@ -31,9 +32,9 @@ fn alive_bytes(cap i64) i64 { return vec.words(cap) * 8 + 8 }
 
 fn coll_make_p(name *u8, nlen i64, pg *page.Pager) *Coll {
     unsafe {
-        let c = sys.alloc(136) as *Coll
+        let c = sys.alloc(152) as *Coll
         let cap = 1024
-        *c = Coll(sys.cstr(name, nlen), nlen, sys.lock_new(), 0, cap, page.zalloc(pg, alive_bytes(cap)) as *u64, 0, vec.new64(8), strmap.make(), strmap.make_p(pg), vec.new64p(64, pg), page.zalloc(pg, cap), vec.new64(4), 0, buf.make(256), null, pg)
+        *c = Coll(sys.cstr(name, nlen), nlen, sys.lock_new(), 0, cap, page.zalloc(pg, alive_bytes(cap)) as *u64, 0, vec.new64(8), strmap.make(), strmap.make_p(pg), vec.new64p(64, pg), page.zalloc(pg, cap), vec.new64(4), 0, buf.make(256), null, pg, null as *u64, 0)
         return c
     }
 }
@@ -57,8 +58,38 @@ fn coll_free(c *Coll) {
 }
 
 // ล้างข้อมูลทั้งหมด (drop) — โครงสร้าง Coll ยังอยู่เพื่อความปลอดภัยของ thread อื่น
+// ---------- การติดตามแถวที่ถูกแก้ระหว่าง checkpoint (copy-on-write ระดับแถว) ----------
+// ผู้เขียนถือ write lock ของ collection อยู่แล้วทุกครั้งที่เรียก touch
+
+fn touch(c *Coll, row i64) {
+    unsafe {
+        if (*c).ckt != null and row >= 0 { vec.bit_set((*c).ckt, row) }
+    }
+}
+
+fn touched(c *Coll, row i64) bool {
+    unsafe { return (*c).ckt != null and vec.bit_get((*c).ckt, row) }
+}
+
+// เริ่ม/เลิกติดตาม (ผู้เรียกถือ lock ของ collection)
+fn ck_begin(c *Coll) {
+    unsafe {
+        (*c).ckt = sys.zalloc(alive_bytes((*c).cap)) as *u64
+        (*c).ckreset = 0
+    }
+}
+
+fn ck_end(c *Coll) {
+    unsafe {
+        if (*c).ckt != null { sys.release((*c).ckt as *u8) }
+        (*c).ckt = null as *u64
+        (*c).ckreset = 0
+    }
+}
+
 fn coll_reset(c *Coll) {
     unsafe {
+        if (*c).ckt != null { (*c).ckreset = 1 }
         for i in 0..vec.len64((*c).cols) {
             let col = vec.get64((*c).cols, i) as *Col
             col_free(col, (*c).cap)
@@ -165,6 +196,10 @@ fn grow(c *Coll) {
         (*c).alive = page.grow(pg, (*c).alive as *u8, alive_bytes(old), alive_bytes(nc)) as *u64
         sys.zero(((*c).alive as *u8) + ow * 8, (nw - ow) * 8 + 8)
         (*c).tdirty = page.grow(pg, (*c).tdirty, old, nc)
+        if (*c).ckt != null {
+            (*c).ckt = sys.grow((*c).ckt as *u8, alive_bytes(nc)) as *u64
+            sys.zero(((*c).ckt as *u8) + ow * 8, (nw - ow) * 8 + 8)
+        }
         sys.zero((*c).tdirty + old, nc - old)
         (*c).cap = nc
     }
@@ -175,6 +210,7 @@ fn new_row(c *Coll) i64 {
         if (*c).n >= (*c).cap { grow(c) }
         let row = (*c).n
         (*c).n += 1
+        touch(c, row)
         vec.bit_set((*c).alive, row)
         (*c).live += 1
         return row
@@ -209,6 +245,7 @@ fn posting_rows(col *Col, id i64, one *u32) *u32 {
 fn set_value(c *Coll, ci i64, row i64, v *json.Val) bool {
     unsafe {
         let col = col(c, ci)
+        touch(c, row)
         let old = (*col).tag[row] as i64
         let kind = (*v).kind
         if (*col).idx != null {
@@ -240,6 +277,7 @@ fn set_value(c *Coll, ci i64, row i64, v *json.Val) bool {
 fn clear_value(c *Coll, ci i64, row i64) {
     unsafe {
         let col = col(c, ci)
+        touch(c, row)
         let old = (*col).tag[row] as i64
         if old != 0 {
             (*col).cnt[old] -= 1
@@ -442,6 +480,7 @@ fn has_id_key(p *u8, n i64, sb *buf.Buf) bool {
 fn delete_row(c *Coll, row i64) {
     unsafe {
         if not is_alive(c, row) { return }
+        touch(c, row)
         vec.bit_clear((*c).alive, row)
         (*c).live -= 1
         for ci in 0..ncols(c) { clear_value(c, ci, row) }
@@ -544,6 +583,7 @@ fn row_has_text(c *Coll, row i64, p *u8, n i64) bool {
 fn restore_cell(c *Coll, ci i64, row i64, t i64, v i64, f f64) {
     unsafe {
         let col = col(c, ci)
+        touch(c, row)
         let cur = (*col).tag[row] as i64
         if cur != 0 {
             (*col).cnt[cur] -= 1
@@ -589,6 +629,7 @@ fn cell_f(c *Coll, ci i64, row i64) f64 {
 
 fn set_alive(c *Coll, row i64, alive bool) {
     unsafe {
+        touch(c, row)
         let now = is_alive(c, row)
         if alive and not now {
             vec.bit_set((*c).alive, row)
@@ -603,6 +644,7 @@ fn set_alive(c *Coll, row i64, alive bool) {
 
 fn retext(c *Coll, row i64) {
     unsafe {
+        touch(c, row)
         (*c).tdirty[row] = 1 as u8
         index_text(c, row)
     }
@@ -614,6 +656,7 @@ fn truncate_rows(c *Coll, n0 i64) {
     unsafe {
         let r = n0
         while r < (*c).n {
+            touch(c, r)
             (*c).tdirty[r] = 1 as u8
             r += 1
         }

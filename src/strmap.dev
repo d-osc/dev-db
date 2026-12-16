@@ -73,6 +73,26 @@ fn find(m *SMap, p *u8, n i64) i64 {
     }
 }
 
+// สร้างตาราง hash ใหม่จาก hs ที่มีอยู่ (ใช้ตอนโหลด checkpoint: ไม่ต้อง hash สตริงใหม่)
+fn rebuild_slots(m *SMap) {
+    unsafe {
+        let k = (*m).count
+        let nc = 16
+        while nc < k * 2 { nc = nc * 2 }
+        page.free((*m).pg, (*m).slots as *u8, (*m).cap * 8)
+        let slots = page.zalloc((*m).pg, nc * 8) as *i64
+        let mask = nc - 1
+        let hs = vec.data64((*m).hs)
+        for id in 0..k {
+            let i = hs[id] & mask
+            while slots[i] != 0 { i = (i + 1) & mask }
+            slots[i] = id + 1
+        }
+        (*m).slots = slots
+        (*m).cap = nc
+    }
+}
+
 fn rehash(m *SMap) {
     unsafe {
         let nc = (*m).cap * 2

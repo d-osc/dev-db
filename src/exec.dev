@@ -20,7 +20,8 @@ use conn
 use help
 use sql
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64; cklk *u8; ckpause i64 }
+// cklk = ให้ checkpoint/compact ทำทีละครั้ง · ckpause = เวลาที่การเขียนต้องรอใน checkpoint ล่าสุด (µs)
 // wbase = lsn ที่ต้นไฟล์ WAL ปัจจุบัน · wbytes = ไบต์ที่เขียนลง WAL หลัง checkpoint ล่าสุด
 // ckmb = ทำ checkpoint อัตโนมัติเมื่อ wbytes เกินกี่ MB (0 = ปิด) · ckid = checkpoint ที่ WAL ปัจจุบันอ้างถึง · cks = จำนวนครั้งที่ทำอัตโนมัติ
 // rt = router (devdb router) — server ส่งคำสั่งไปที่ router.run แทน exec.run
@@ -31,8 +32,8 @@ struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; 
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(272) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0)
+        let d = sys.alloc(288) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0, sys.lock_new(), 0)
         return d
     }
 }
@@ -2154,6 +2155,7 @@ fn cmd_put(db *DB, cmd *query.Cmd, out *buf.Buf) {
         let row = id - 1
         if row >= 0 {
             if not store.is_alive(c, row) {
+                store.touch(c, row)
                 vec.bit_set((*c).alive, row)
                 (*c).live += 1
             }
@@ -2472,15 +2474,39 @@ fn checkpoint_due(db *DB) bool {
 fn checkpoint(db *DB) bool {
     unsafe {
         if (*db).wal < 0 { return false }
+        sys.wlock((*db).cklk)
+        let id = sys.unix_time() * 1000 + (sys.now_us() % 1000)
+        if id <= (*db).ckid { id = (*db).ckid + 1 }
+        // ขั้นที่ 1: เริ่มติดตามแถวที่ถูกแก้ แล้วคัดลอกข้อมูลทีละก้อน (ผู้เขียนทำงานต่อได้ระหว่างก้อน)
+        sys.rlock((*db).lock)
+        let list = vec.new64(8)
+        for i in 0..vec.len64((*db).colls) {
+            let c = vec.get64((*db).colls, i) as *store.Coll
+            sys.wlock((*c).lock)
+            store.ck_begin(c)
+            sys.wunlock((*c).lock)
+            vec.push64(list, c as i64)
+        }
+        sys.runlock((*db).lock)
+        let cb = ckpt_path(db, id)
+        let ck = ckpt.begin(buf.ptr(cb), buf.len(cb))
+        buf.free(cb)
+        if ck != null {
+            for i in 0..vec.len64(list) { ckpt.image(ck, vec.get64(list, i) as *store.Coll, false) }
+            ckpt.sync(ck)
+        }
+        vec.free64(list)
+        // ขั้นที่ 2: lock ทุก collection ช่วงสั้น ๆ → แถวที่ถูกแตะ + สลับ WAL
+        let t0 = sys.now_us()
         sys.rlock((*db).lock)
         let nc = vec.len64((*db).colls)
         for i in 0..nc { sys.rlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
         sys.wlock((*db).walk)
-        let id = sys.unix_time() * 1000 + (sys.now_us() % 1000)
-        if id <= (*db).ckid { id = (*db).ckid + 1 }
-        let cb = ckpt_path(db, id)
-        let ok = ckpt.write(buf.ptr(cb), buf.len(cb), (*db).colls, nc)
-        buf.free(cb)
+        let ok = false
+        if ck != null {
+            ckpt.fixups(ck, (*db).colls, nc)
+            ok = ckpt.finish(ck)
+        }
         if ok {
             let tmp = path(db, ".tmp")
             let main = path(db, "")
@@ -2522,6 +2548,9 @@ fn checkpoint(db *DB) bool {
             // เขียนไม่ได้ (เช่นดิสก์เต็ม): ลองใหม่เมื่อ WAL โตอีกครึ่งหนึ่งของเกณฑ์
             (*db).wbytes = (*db).wbytes - (*db).ckmb * 524288
         }
+        // เลิกติดตาม (ถือ read lock อยู่: ผู้เขียนซึ่งต้องใช้ write lock แตะ ckt ไม่ได้ตอนนี้)
+        for i in 0..nc { store.ck_end(vec.get64((*db).colls, i) as *store.Coll) }
+        (*db).ckpause = sys.now_us() - t0
         sys.wunlock((*db).walk)
         let j = nc - 1
         while j >= 0 {
@@ -2529,12 +2558,32 @@ fn checkpoint(db *DB) bool {
             j -= 1
         }
         sys.runlock((*db).lock)
+        sys.wunlock((*db).cklk)
         return ok
+    }
+}
+
+// checkpoint: เขียน checkpoint ตอนนี้ (เหมือนที่ทำเองอัตโนมัติ) โดยไม่หยุดการเขียน
+fn cmd_checkpoint(db *DB, out *buf.Buf) {
+    unsafe {
+        if (*db).wal < 0 {
+            buf.text(out, "{\"ok\":false,\"error\":\"this server has no data directory\",\"hint\":\"start it with --data DIR\"")
+            return
+        }
+        if checkpoint(db) {
+            buf.text(out, "{\"ok\":true,\"checkpoint\":")
+            buf.num(out, (*db).ckid)
+            buf.text(out, ",\"writes_paused_us\":")
+            buf.num(out, (*db).ckpause)
+        } else {
+            buf.text(out, "{\"ok\":false,\"error\":\"cannot write the checkpoint (disk full?)\"")
+        }
     }
 }
 
 fn cmd_compact(db *DB, out *buf.Buf) {
     unsafe {
+        sys.wlock((*db).cklk)
         sys.rlock((*db).lock)
         let nc = vec.len64((*db).colls)
         for i in 0..nc { sys.wlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
@@ -2602,6 +2651,7 @@ fn cmd_compact(db *DB, out *buf.Buf) {
         }
         for i in 0..nc { sys.wunlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
         sys.runlock((*db).lock)
+        sys.wunlock((*db).cklk)
         buf.text(out, "{\"ok\":true,\"compacted\":true,\"log_entries_before\":")
         buf.num(out, before)
         buf.text(out, ",\"documents_written\":")
@@ -2636,7 +2686,7 @@ fn is_write(k i64) bool {
 
 fn tx_forbidden(k i64) bool {
     unsafe {
-        return k == query.DROP() or k == query.COMPACT() or k == query.WATCH() or k == query.PUT() or k == query.BEGIN() or k == query.BACKUP() or k == query.INDEX() or k == query.UNINDEX()
+        return k == query.DROP() or k == query.COMPACT() or k == query.CHECKPOINT() or k == query.WATCH() or k == query.PUT() or k == query.BEGIN() or k == query.BACKUP() or k == query.INDEX() or k == query.UNINDEX()
     }
 }
 
@@ -3232,6 +3282,8 @@ fn cmd_ping(db *DB, out *buf.Buf) {
             buf.num(out, (*db).wbytes / 1048576)
             buf.text(out, ",\"checkpoints\":")
             buf.num(out, (*db).cks)
+            buf.text(out, ",\"checkpoint_pause_us\":")
+            buf.num(out, (*db).ckpause)
             sys.runlock((*db).walk)
         }
         if (*db).pg != null {
@@ -3268,7 +3320,7 @@ fn token_level(db *DB, p *u8, n i64) i64 {
 fn required(k i64) i64 {
     if k == query.AUTH() or k == query.PING() or k == query.HELP() { return 0 }
     if k == query.INSERT() or k == query.UPSERT() or k == query.UPDATE() or k == query.DELETE() { return 2 }
-    if k == query.PUT() or k == query.DROP() or k == query.COMPACT() { return 2 }
+    if k == query.PUT() or k == query.DROP() or k == query.COMPACT() or k == query.CHECKPOINT() { return 2 }
     if k == query.BEGIN() or k == query.COMMIT() or k == query.ROLLBACK() { return 2 }
     if k == query.BACKUP() or k == query.REPLICATE() { return 2 }
     if k == query.INDEX() or k == query.UNINDEX() { return 2 }
@@ -3348,7 +3400,7 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
                 buf.text(out, "send 'auth <token>' first (HTTP: header Authorization: Bearer <token>)")
             }
             hint_end(out)
-        } else if (*db).replica != 0 and cn != null and required((*cmd).kind) == 2 and (*cmd).kind != query.BACKUP() {
+        } else if (*db).replica != 0 and cn != null and required((*cmd).kind) == 2 and (*cmd).kind != query.BACKUP() and (*cmd).kind != query.CHECKPOINT() {
             fail(out, "this server is a read-only replica")
             hint_begin(out)
             buf.text(out, "send writes to the leader at ")
@@ -3397,6 +3449,7 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             if k == query.COLLECTIONS() { cmd_collections(db, out) }
             if k == query.DESCRIBE() { cmd_describe(db, cmd, out) }
             if k == query.COMPACT() { cmd_compact(db, out) }
+            if k == query.CHECKPOINT() { cmd_checkpoint(db, out) }
             if k == query.BACKUP() { cmd_backup(db, cmd, out) }
             if k == query.INDEX() { cmd_index(db, cmd, out, true) }
             if k == query.AGGREGATE() { cmd_aggregate(db, cmd, out) }
