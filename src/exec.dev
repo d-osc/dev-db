@@ -22,7 +22,8 @@ use conn
 use help
 use sql
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64; cklk *u8; ckpause i64; qpool i64; repair i64; check i64 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64; cklk *u8; ckpause i64; qpool i64; repair i64; check i64; qtimeout i64; maxrows i64; maxres i64 }
+// qtimeout = ms ต่อ query อ่าน (0 = ไม่จำกัด) · maxrows = limit สูงสุดต่อ query · maxres = ขนาดคำตอบสูงสุด (ไบต์)
 // repair = ตัด WAL ที่ checksum ผิดทิ้ง (--repair) · check = devdb check: อ่านอย่างเดียว ไม่แก้ไฟล์
 // qpool = pool ของ thread สำหรับ scan แบบขนาน (engine.pool_start) 0 = ปิด
 // cklk = ให้ checkpoint/compact ทำทีละครั้ง · ckpause = เวลาที่การเขียนต้องรอใน checkpoint ล่าสุด (µs)
@@ -36,8 +37,8 @@ struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; 
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(312) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0, sys.lock_new(), 0, 0, 0, 0)
+        let d = sys.alloc(336) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0, sys.lock_new(), 0, 0, 0, 0, 30000, 100000, 268435456)
         return d
     }
 }
@@ -779,7 +780,7 @@ fn cmd_find(db *DB, cmd *query.Cmd, out *buf.Buf) {
         let rows = null as *vec.V64
         if (*cmd).ofn > 0 {
             let ci = field_index(cmd, c, (*cmd).ofoff, (*cmd).ofn)
-            rows = engine.sorted_p((*db).qpool, c, ci, (*cmd).desc != 0, bits, total, (*cmd).offset, limit)
+            rows = engine.sorted_p((*db).qpool, p, c, ci, (*cmd).desc != 0, bits, total, (*cmd).offset, limit)
         } else {
             rows = engine.rows_of(bits, n, (*cmd).offset, limit)
         }
@@ -802,7 +803,7 @@ fn cmd_find(db *DB, cmd *query.Cmd, out *buf.Buf) {
 // ---------- join ----------
 
 // แถวใน jc ที่ฟิลด์ rci มีค่าเท่ากับค่าของแถว row ใน c ฟิลด์ lci (สูงสุด max แถว)
-fn join_matches(c *store.Coll, lci i64, row i64, jc *store.Coll, rci i64, max i64) *vec.V64 {
+fn join_matches(c *store.Coll, lci i64, row i64, jc *store.Coll, rci i64, max i64, pl *query.Plan) *vec.V64 {
     unsafe {
         let out = vec.new64(4)
         let t = json.INT()
@@ -837,6 +838,7 @@ fn join_matches(c *store.Coll, lci i64, row i64, jc *store.Coll, rci i64, max i6
         let r = 0
         let nr = (*jc).n
         while r < nr and vec.len64(out) < max {
+            if (r & 65535) == 65535 and query.expired(pl) { break }
             if tag[r] == tt and val[r] == v and store.is_alive(jc, r) { vec.push64(out, r) }
             r += 1
         }
@@ -984,7 +986,7 @@ fn render_joined(out *buf.Buf, cmd *query.Cmd, c *store.Coll, r i64, fields *vec
                 sr = (*j).mrow[(*j).src[k]]
             }
             let m = null as *vec.V64
-            if jc != null and sc != null and sr >= 0 { m = join_matches(sc, (*j).lci[k], sr, jc, (*j).rci[k], 100) } else { m = vec.new64(1) }
+            if jc != null and sc != null and sr >= 0 { m = join_matches(sc, (*j).lci[k], sr, jc, (*j).rci[k], 100, (*cmd).plan) } else { m = vec.new64(1) }
             (*j).mrow[k] = -1
             if (*j).single[k] != 0 {
                 if vec.len64(m) > 0 {
@@ -1252,11 +1254,11 @@ fn group_key(c *store.Coll, ci i64, r i64, out *buf.Buf) {
 // ---------- aggregate แบบขนาน ----------
 //
 // starts/maps/lgt/lfirsts/aip/afp = array ต่อช่วง (pointer เก็บเป็น i64) · fill = ตำแหน่งเขียนของทางทีละ thread
-struct AggCtx { c *store.Coll; gci *i64; ng i64; bits *u64; nw i64; rowv *i64; gidv *i64; starts *i64; parts i64; lgt *i64; lfirsts *i64; ldmap *i64; dn i64; ftag *u8; fval *i64; maps *i64; afn *i64; aci *i64; na i64; aip *i64; afp *i64; gcount i64 }
+struct AggCtx { c *store.Coll; gci *i64; ng i64; bits *u64; nw i64; rowv *i64; gidv *i64; starts *i64; parts i64; lgt *i64; lfirsts *i64; ldmap *i64; dn i64; ftag *u8; fval *i64; maps *i64; afn *i64; aci *i64; na i64; aip *i64; afp *i64; gcount i64; pl *query.Plan }
 // stats แบบแบ่งช่วง: ires = cnt, isum, allint ต่อช่วง · fres = sum, min, max ต่อช่วง
-struct StCtx { c *store.Coll; ci i64; bits *u64; nw i64; parts i64; ires *i64; fres *f64 }
+struct StCtx { c *store.Coll; ci i64; bits *u64; nw i64; parts i64; ires *i64; fres *f64; pl *query.Plan }
 // count by แบบแบ่งช่วง: dcs/keys/counts = ต่อช่วง (pointer เก็บเป็น i64)
-struct GbCtx { c *store.Coll; ci i64; bits *u64; nw i64; parts i64; dn i64; dcs *i64; keys *i64; counts *i64 }
+struct GbCtx { c *store.Coll; ci i64; bits *u64; nw i64; parts i64; dn i64; dcs *i64; keys *i64; counts *i64; pl *query.Plan }
 
 // ใส่แถวถัดไปลง rowv/gidv (ทางทีละ thread ใช้ gcount เป็นตัวนับชั่วคราว)
 fn agg_put(ax *AggCtx, r i64, gid i64) {
@@ -1312,6 +1314,7 @@ fn agg_group_part(ax *AggCtx, p i64) {
         let ftag = (*ax).ftag
         let fval = (*ax).fval
         for w in w0..w1 {
+            if (w & 1023) == 1023 and query.expired((*ax).pl) { break }
             let x = bits[w]
             while x != (0 as u64) {
                 let jb = vec.ctz(x)
@@ -1418,9 +1421,10 @@ fn agg_merge(si *i64, sf *f64, di *i64, df *f64, gcount i64, na i64) {
 }
 
 // ขั้นที่ 2 สำหรับแถว rowv[i0..i1) · mode 0 = ทุกฟังก์ชัน, 1 = ทุกฟังก์ชันยกเว้น count_distinct, 2 = count_distinct เท่านั้น
-fn agg_acc(c *store.Coll, afn *i64, aci *i64, na i64, rowv *i64, gidv *i64, i0 i64, i1 i64, ai *i64, af *f64, tmp *buf.Buf, dkeys *strmap.SMap, mode i64) {
+fn agg_acc(c *store.Coll, afn *i64, aci *i64, na i64, rowv *i64, gidv *i64, i0 i64, i1 i64, ai *i64, af *f64, tmp *buf.Buf, dkeys *strmap.SMap, mode i64, pl *query.Plan) {
     unsafe {
         for a in 0..na {
+            if query.expired(pl) { return }
             let ci = aci[a]
             let f = afn[a]
             let isd = f == query.A_DISTINCT()
@@ -1534,7 +1538,7 @@ fn run_any(j *par.Job, k i64) {
                 let s: i64 = 0
                 let e: i64 = 0
                 agg_part_range(ax, k, &s, &e)
-                agg_acc((*ax).c, (*ax).afn, (*ax).aci, (*ax).na, (*ax).rowv, (*ax).gidv, s, e, (*ax).aip[k] as *i64, (*ax).afp[k] as *f64, null as *buf.Buf, null as *strmap.SMap, 1)
+                agg_acc((*ax).c, (*ax).afn, (*ax).aci, (*ax).na, (*ax).rowv, (*ax).gidv, s, e, (*ax).aip[k] as *i64, (*ax).afp[k] as *f64, null as *buf.Buf, null as *strmap.SMap, 1, (*ax).pl)
             }
         }
     }
@@ -1640,11 +1644,12 @@ fn cmd_aggregate(db *DB, cmd *query.Cmd, out *buf.Buf) {
         let gidv = sys.alloc(total_rows * 8 + 8) as *i64
         let m = total_rows
         let parts = agg_parts(db, total_rows)
-        let ax = sys.alloc(176) as *AggCtx
-        *ax = AggCtx(c, gci, ng, bits, nwb, rowv, gidv, sys.zalloc(parts * 8 + 8) as *i64, parts, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64, 0, ftag, fval, sys.zalloc(parts * 8 + 8) as *i64, afn, aci, na, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64, 0)
+        let ax = sys.alloc(184) as *AggCtx
+        *ax = AggCtx(c, gci, ng, bits, nwb, rowv, gidv, sys.zalloc(parts * 8 + 8) as *i64, parts, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64, 0, ftag, fval, sys.zalloc(parts * 8 + 8) as *i64, afn, aci, na, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64, 0, p)
         if dmap != null { (*ax).dn = strmap.count((*store.col(c, gci[0])).dict) }
         if parts <= 1 {
             for w in 0..nwb {
+                if (w & 1023) == 1023 and query.expired(p) { break }
                 let x = bits[w]
                 while x != (0 as u64) {
                     let j = vec.ctz(x)
@@ -1731,12 +1736,12 @@ fn cmd_aggregate(db *DB, cmd *query.Cmd, out *buf.Buf) {
                 sys.release((*ax).aip[p] as *u8)
                 sys.release((*ax).afp[p] as *u8)
             }
-            agg_acc(c, afn, aci, na, rowv, gidv, 0, m, ai, af, tmp, dkeys, 2)
+            agg_acc(c, afn, aci, na, rowv, gidv, 0, m, ai, af, tmp, dkeys, 2, p)
         } else {
             if parts > 1 {
                 for p in 0..parts { agg_remap(ax, p) }
             }
-            agg_acc(c, afn, aci, na, rowv, gidv, 0, m, ai, af, tmp, dkeys, 0)
+            agg_acc(c, afn, aci, na, rowv, gidv, 0, m, ai, af, tmp, dkeys, 0, p)
         }
         // คอลัมน์ int ล้วน: ค่า float ของตัวสะสม (สำหรับ avg) มาจากค่า int
         for a in 0..na {
@@ -1890,6 +1895,7 @@ fn groups_part(gx *GbCtx, p i64) {
             cval = (*col).val
         }
         for w in w0..w1 {
+            if (w & 1023) == 1023 and query.expired((*gx).pl) { break }
             let x = bits[w]
             while x != (0 as u64) {
                 let jb = vec.ctz(x)
@@ -1967,8 +1973,8 @@ fn groups(db *DB, out *buf.Buf, cmd *query.Cmd, c *store.Coll, bits *u64) {
             parts = 4194304 / dn
             if parts < 2 { parts = 1 }
         }
-        let gx = sys.alloc(72) as *GbCtx
-        *gx = GbCtx(c, ci, bits, nw, parts, dn, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64)
+        let gx = sys.alloc(80) as *GbCtx
+        *gx = GbCtx(c, ci, bits, nw, parts, dn, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64, (*cmd).plan)
         let job = par.job_make(103, parts)
         (*job).a[0] = gx as i64
         par_go((*db).qpool, job)
@@ -2059,6 +2065,7 @@ fn stats_part(sx *StCtx, p i64) {
         let allint = 1
         let isum = 0
         for w in w0..w1 {
+            if (w & 1023) == 1023 and query.expired((*sx).pl) { break }
             let x = bits[w]
             while x != (0 as u64) {
                 let jb = vec.ctz(x)
@@ -2108,8 +2115,8 @@ fn cmd_stats(db *DB, cmd *query.Cmd, out *buf.Buf) {
         let n = (*c).n
         let nw = vec.words(n)
         let parts = agg_parts(db, engine.bits_count(bits, nw))
-        let sx = sys.alloc(56) as *StCtx
-        *sx = StCtx(c, ci, bits, nw, parts, sys.zalloc(parts * 24 + 8) as *i64, sys.zalloc(parts * 24 + 8) as *f64)
+        let sx = sys.alloc(64) as *StCtx
+        *sx = StCtx(c, ci, bits, nw, parts, sys.zalloc(parts * 24 + 8) as *i64, sys.zalloc(parts * 24 + 8) as *f64, p)
         let j = par.job_make(102, parts)
         (*j).a[0] = sx as i64
         par_go((*db).qpool, j)
@@ -2178,7 +2185,7 @@ fn cmd_search(db *DB, cmd *query.Cmd, out *buf.Buf) {
         let total: i64 = 0
         let estimate: i64 = 0
         let scores = sys.zalloc(limit * 8 + 8) as *f64
-        let rows = engine.search_p((*db).qpool, c, q, (*cmd).qn, filter, (*cmd).offset, limit, &total, scores, &estimate)
+        let rows = engine.search_p((*db).qpool, p as i64, c, q, (*cmd).qn, filter, (*cmd).offset, limit, &total, scores, &estimate)
         let fields = resolve_fields(cmd, c)
         buf.text(out, "{\"ok\":true,\"total\":")
         buf.num(out, total)
@@ -3894,6 +3901,11 @@ fn run_cmd(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
         let cmd = query.cmd_make(p, n)
         let parsed = query.parse(cmd)
         (*(*cmd).plan).pool = (*db).qpool
+        let rk = (*cmd).kind
+        let reading = rk == query.FIND() or rk == query.GET() or rk == query.COUNT() or rk == query.SEARCH() or rk == query.STATS() or rk == query.AGGREGATE()
+        if parsed and reading and (*db).qtimeout > 0 { (*(*cmd).plan).deadline = sys.now_us() + (*db).qtimeout * 1000 }
+        let nids = 0
+        if (*cmd).ids != null { nids = vec.len64((*cmd).ids) }
         if not parsed {
             fail(out, "syntax error")
             buf.text(out, ",\"detail\":")
@@ -3919,6 +3931,13 @@ fn run_cmd(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
                 hint_begin(out)
                 buf.text(out, "send 'auth <token>' first (HTTP: header Authorization: Bearer <token>)")
             }
+            hint_end(out)
+        } else if (rk == query.FIND() or rk == query.SEARCH() or rk == query.GET()) and (*db).maxrows > 0 and ((*cmd).limit > (*db).maxrows or nids > (*db).maxrows) {
+            fail(out, "limit too large")
+            hint_begin(out)
+            buf.text(out, "at most ")
+            buf.num(out, (*db).maxrows)
+            buf.text(out, " documents per query (server option --max-rows); page with limit and offset")
             hint_end(out)
         } else if (*db).replica != 0 and cn != null and required((*cmd).kind) == 2 and (*cmd).kind != query.BACKUP() and (*cmd).kind != query.CHECKPOINT() {
             fail(out, "this server is a read-only replica")
@@ -3987,6 +4006,24 @@ fn run_cmd(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
                 let h = help.text()
                 buf.jstr(out, sys.sptr(h), sys.slen(h))
             }
+        }
+        // เกินเวลา / คำตอบใหญ่เกิน: แทนผลลัพธ์บางส่วนด้วย error
+        if (*(*cmd).plan).stop != 0 {
+            (*out).len = start
+            fail(out, "query timed out")
+            hint_begin(out)
+            buf.text(out, "it ran longer than ")
+            buf.num(out, (*db).qtimeout)
+            buf.text(out, " ms (server option --query-timeout-ms); narrow the where clause, add a sorted index, or use a smaller limit")
+            hint_end(out)
+        } else if (*db).maxres > 0 and buf.len(out) - start > (*db).maxres {
+            (*out).len = start
+            fail(out, "result too large")
+            hint_begin(out)
+            buf.text(out, "the answer is larger than ")
+            buf.num(out, (*db).maxres / 1048576)
+            buf.text(out, " MB (server option --max-result-mb); use fields, a smaller limit, or offset paging")
+            hint_end(out)
         }
         query.cmd_free(cmd)
         if dql != null {

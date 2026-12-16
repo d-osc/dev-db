@@ -520,7 +520,9 @@ fn search_bits_range(j *par.Job, w0 i64, w1 i64) {
             let qn = a[8]
             let wide_q = a[9] != 0
             let dirty = (*c).tdirty
+            let pl = a[14] as *query.Plan
             for w in w0..w1 {
+                if (w & 63) == 63 and query.expired(pl) { break }
                 let x = result[w]
                 while x != (0 as u64) {
                     let jb = vec.ctz(x)
@@ -656,6 +658,7 @@ fn dict_bits_range(p *query.Plan, nd i64, col *store.Col, out *u64, a i64, b i64
         let sn = query.nget(p, nd, query.S_SLEN())
         let id = a
         while id < e {
+            if (id & 65535) == 0 and query.expired(p) { return }
             let s1 = strmap.at(d, id)
             let n1 = strmap.size(d, id)
             let hit = false
@@ -1020,7 +1023,7 @@ fn sort_class(t i64) i64 {
     }
 }
 
-struct SortKeys { cls *i64; num *f64; iv *i64; c *store.Coll; ci i64; desc bool }
+struct SortKeys { cls *i64; num *f64; iv *i64; c *store.Coll; ci i64; desc bool; pl *query.Plan }
 
 fn key_cmp(k *SortKeys, rows *i64, a i64, b i64) i64 {
     unsafe {
@@ -1134,6 +1137,7 @@ fn topk(k *SortKeys, rows *i64, i0 i64, i1 i64, want i64, idx *i64) i64 {
     unsafe {
         let cnt = 0
         for i in i0..i1 {
+            if ((i - i0) & 65535) == 65535 and query.expired((*k).pl) { break }
             if cnt < want {
                 let j = cnt - 1
                 while j >= 0 and key_cmp(k, rows, idx[j], i) > 0 {
@@ -1156,11 +1160,11 @@ fn topk(k *SortKeys, rows *i64, i0 i64, i1 i64, want i64, idx *i64) i64 {
 }
 
 fn sorted(c *store.Coll, ci i64, desc bool, bits *u64, total i64, skip i64, take i64) *vec.V64 {
-    unsafe { return sorted_p(0, c, ci, desc, bits, total, skip, take) }
+    unsafe { return sorted_p(0, null as *query.Plan, c, ci, desc, bits, total, skip, take) }
 }
 
 // pool != 0: top-k ของผลลัพธ์จำนวนมากแบ่งทำแบบขนาน (แต่ละช่วงหา top-k ของตัวเอง แล้วรวม)
-fn sorted_p(pool i64, c *store.Coll, ci i64, desc bool, bits *u64, total i64, skip i64, take i64) *vec.V64 {
+fn sorted_p(pool i64, pl *query.Plan, c *store.Coll, ci i64, desc bool, bits *u64, total i64, skip i64, take i64) *vec.V64 {
     unsafe {
         if ci >= 0 and store.has_index(c, ci) and total >= 256 and (skip + take) * 8 <= total {
             let via = sorted_by_index(c, ci, desc, bits, skip, take)
@@ -1170,8 +1174,8 @@ fn sorted_p(pool i64, c *store.Coll, ci i64, desc bool, bits *u64, total i64, sk
         let all = rows_of(bits, n, 0, total)
         let m = vec.len64(all)
         let rows = vec.data64(all)
-        let k = sys.alloc(48) as *SortKeys
-        *k = SortKeys(sys.alloc(m * 8 + 8) as *i64, sys.alloc(m * 8 + 8) as *f64, sys.alloc(m * 8 + 8) as *i64, c, ci, desc)
+        let k = sys.alloc(56) as *SortKeys
+        *k = SortKeys(sys.alloc(m * 8 + 8) as *i64, sys.alloc(m * 8 + 8) as *f64, sys.alloc(m * 8 + 8) as *i64, c, ci, desc, pl)
         let want = skip + take
         if want > m { want = m }
         let idx = sys.alloc(m * 8 + 8) as *i64
@@ -1224,6 +1228,10 @@ fn sorted_p(pool i64, c *store.Coll, ci i64, desc bool, bits *u64, total i64, sk
             sys.release(pool_i as *u8)
             sys.release(cand as *u8)
             sys.release(cnts as *u8)
+            // ตรวจอีกครั้งหลังเรียง (ช่วงเล็กอาจไม่ถึงจุดตรวจใน loop)
+            query.expired(pl)
+        } else if query.expired(pl) {
+            cnt = 0
         } else {
             sort_keys(k, rows, 0, m)
             for i in 0..m { idx[i] = i }
@@ -1418,19 +1426,19 @@ fn add_terms(c *store.Coll, tp *u8, toks *vec.V64, from i64, to i64, wide bool, 
 // ค้นข้อความ: คืนแถวที่ดีที่สุดเรียงตามคะแนน [skip, skip+take)
 // *total = จำนวนที่ match ทั้งหมด, scores_out = คะแนน (f64 bits) ของแต่ละแถวที่คืน
 fn search(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *f64, estimate *i64) *vec.V64 {
-    unsafe { return search_p(0, c, q, qn, filter, skip, take, total, scores_out, estimate) }
+    unsafe { return search_p(0, 0, c, q, qn, filter, skip, take, total, scores_out, estimate) }
 }
 
-fn search_p(pool i64, c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *f64, estimate *i64) *vec.V64 {
+fn search_p(pool i64, pl i64, c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *f64, estimate *i64) *vec.V64 {
     unsafe {
         // รอบแรกตรวจซ้ำเฉพาะผลลัพธ์อันดับต้น (เร็ว) — ถ้าไม่พอค่อยตรวจทุกแถว
-        let r = search_pass(pool, c, q, qn, filter, skip, take, total, scores_out, estimate, false)
+        let r = search_pass(pool, pl, c, q, qn, filter, skip, take, total, scores_out, estimate, false)
         if r != null { return r }
-        return search_pass(pool, c, q, qn, filter, skip, take, total, scores_out, estimate, true)
+        return search_pass(pool, pl, c, q, qn, filter, skip, take, total, scores_out, estimate, true)
     }
 }
 
-fn search_pass(pool i64, c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *f64, estimate *i64, full bool) *vec.V64 {
+fn search_pass(pool i64, pl i64, c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, total *i64, scores_out *f64, estimate *i64, full bool) *vec.V64 {
     unsafe {
         *estimate = 0
         let n = (*c).n
@@ -1499,6 +1507,7 @@ fn search_pass(pool i64, c *store.Coll, q *u8, qn i64, filter *u64, skip i64, ta
         sa[8] = qn
         if wide_q { sa[9] = 1 }
         sa[11] = nw
+        sa[14] = pl
         let sparts = search_parts(pool, nw, posts_total)
         par_run_parts(pool, sj, sparts)
         sys.release(tmp as *u8)

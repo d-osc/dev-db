@@ -82,17 +82,31 @@ fn S_COL() i64 { return 10 }
 fn S_RES() i64 { return 11 }
 
 // pool = par.Pool สำหรับ scan แบบขนาน (0 = ทำทีละ thread)
-struct Plan { nodes *vec.V64; arena *buf.Buf; root i64; fv *f64; fcap i64; pool i64 }
+// deadline = เวลา (µs) ที่ query อ่านต้องหยุด (0 = ไม่จำกัด) · stop = เกินเวลาแล้ว (loop ใหญ่ตรวจแล้วหยุด)
+struct Plan { nodes *vec.V64; arena *buf.Buf; root i64; fv *f64; fcap i64; pool i64; deadline i64; stop i64 }
 
 struct Cmd { kind i64; cp *u8; cn i64; plan *Plan; ofoff i64; ofn i64; desc i64; limit i64; offset i64; fields *vec.V64; jp *u8; jn i64; ids *vec.V64; qoff i64; qn i64; byoff i64; byn i64; err *buf.Buf; errpos i64; text *u8; tlen i64; setp *u8; setn i64; mode i64; hc i64; jcp *u8; jcn i64; jloff i64; jln i64; jroff i64; jrn i64; jaoff i64; jan i64; groups *vec.V64; aggs *vec.V64; having *Plan; joins *vec.V64; txc i64 }
 // txc = overlay ของ transaction (exec.Tx) ขณะอ่านภายใน transaction — 0 = ไม่มี
 // groups: คู่ (offset,len) ของฟิลด์ใน group by · aggs: ห้าค่าต่อฟังก์ชัน (func, field off, field len, alias off, alias len)
 // having: plan ของเงื่อนไขบนผลลัพธ์ · joins: แปดค่าต่อ join (coll ptr, coll len, local off/len, remote off/len, alias off/len)
 
+// query เกินเวลาหรือยัง (ตั้ง stop ไว้ให้ loop อื่นเห็นด้วย) — p เป็น null ได้
+fn expired(p *Plan) bool {
+    unsafe {
+        if p == null or (*p).deadline == 0 { return false }
+        if (*p).stop != 0 { return true }
+        if sys.now_us() > (*p).deadline {
+            (*p).stop = 1
+            return true
+        }
+        return false
+    }
+}
+
 fn plan_make() *Plan {
     unsafe {
-        let p = sys.alloc(48) as *Plan
-        *p = Plan(vec.new64(NS() * 4), buf.make(64), -1, sys.zalloc(8 * 8) as *f64, 8, 0)
+        let p = sys.alloc(64) as *Plan
+        *p = Plan(vec.new64(NS() * 4), buf.make(64), -1, sys.zalloc(8 * 8) as *f64, 8, 0, 0, 0)
         return p
     }
 }
