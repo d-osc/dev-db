@@ -476,8 +476,8 @@ fn leaf_bits_base(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
                 if id < 0 { return out }
                 let plen = store.posting_len(col, id)
                 if plen * 16 < n {
-                    let post = store.posting_get(col, id)
-                    let d = vec.data32(post)
+                    let one: u32 = 0
+                    let d = store.posting_rows(col, id, &one)
                     for k in 0..plen {
                         let r = d[k] as i64
                         if r < n and tag[r] == (5 as u8) and val[r] == id { vec.bit_set(out, r) }
@@ -665,9 +665,10 @@ fn select(p *query.Plan, c *store.Coll) *u64 {
                 return out
             }
             let col = store.col(c, ci)
-            let post = store.posting_get(col, query.nget(p, bn, query.S_RES()))
-            let d = vec.data32(post)
-            for k in 0..vec.len32(post) {
+            let pid = query.nget(p, bn, query.S_RES())
+            let one: u32 = 0
+            let d = store.posting_rows(col, pid, &one)
+            for k in 0..store.posting_len(col, pid) {
                 let r = d[k] as i64
                 if r < n and vec.bit_get((*c).alive, r) {
                     if eval_row(p, c, root, r) { vec.bit_set(out, r) }
@@ -997,7 +998,7 @@ fn add_terms(c *store.Coll, tp *u8, toks *vec.V64, from i64, to i64, wide bool, 
             for t in from..to {
                 let id = strmap.find((*c).toks, tp + vec.get64(toks, t * 2), vec.get64(toks, t * 2 + 1))
                 if id < 0 { return false }
-                let l = vec.len32(vec.get64((*c).tposts, id) as *vec.V32)
+                let l = vec.slot_len(vec.get64((*c).tposts, id))
                 if b1 < 0 or l < b1len {
                     b2 = b1
                     b2len = b1len
@@ -1118,9 +1119,10 @@ fn search_pass(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, to
                         sys.zero(tmp as *u8, nw * 8)
                         any = true
                     }
-                    let pp = vec.get64((*c).tposts, vec.get64(terms, k)) as *vec.V32
-                    let d = vec.data32(pp)
-                    let m = vec.len32(pp)
+                    let ps = vec.get64((*c).tposts, vec.get64(terms, k))
+                    let one: u32 = 0
+                    let d = vec.slot_rows(ps, &one)
+                    let m = vec.slot_len(ps)
                     for x in 0..m {
                         let r = d[x] as i64
                         tmp[r >> 6] = tmp[r >> 6] | ((1 as u64) << ((r & 63) as u64))
@@ -1168,13 +1170,14 @@ fn search_pass(c *store.Coll, q *u8, qn i64, filter *u64, skip i64, take i64, to
         let live = ((*c).live + 1) as f64
         let k = 0
         while k < vec.len64(terms) {
-            let pp = vec.get64((*c).tposts, vec.get64(terms, k)) as *vec.V32
-            let df = vec.len32(pp) as f64
+            let ps = vec.get64((*c).tposts, vec.get64(terms, k))
+            let df = vec.slot_len(ps) as f64
             let idf = log(1.0 + (live - df + 0.5) / (df + 0.5))
             if idf < 0.01 { idf = 0.01 }
             idf = idf * (vec.get64(terms, k + 1) as f64) / 1000.0
-            let d = vec.data32(pp)
-            let m = vec.len32(pp)
+            let one: u32 = 0
+            let d = vec.slot_rows(ps, &one)
+            let m = vec.slot_len(ps)
             for x in 0..m {
                 let r = d[x] as i64
                 let word = result[r >> 6]

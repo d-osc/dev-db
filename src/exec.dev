@@ -694,10 +694,11 @@ fn join_matches(c *store.Coll, lci i64, row i64, jc *store.Coll, rci i64, max i6
         let rcol = store.col(jc, rci)
         if t == json.STR() or t == json.RAW() {
             let id = strmap.find((*rcol).dict, store.str_ptr(c, lci, row), store.str_len(c, lci, row))
-            let post = store.posting_get(rcol, id)
+            let one: u32 = 0
+            let post = store.posting_rows(rcol, id, &one)
             if post != null {
-                for k in 0..vec.len32(post) {
-                    let r = vec.get32(post, k)
+                for k in 0..store.posting_len(rcol, id) {
+                    let r = post[k] as i64
                     if vec.len64(out) < max and store.is_alive(jc, r) and ((*rcol).tag[r] as i64) == t and (*rcol).val[r] == id { vec.push64(out, r) }
                 }
             }
@@ -2036,10 +2037,11 @@ fn cmd_upsert(db *DB, cmd *query.Cmd, out *buf.Buf) {
             let col = store.col(c, ci)
             if kkind == json.STR() or kkind == json.RAW() {
                 let id = strmap.find((*col).dict, buf.ptr(keyv), buf.len(keyv))
-                let post = store.posting_get(col, id)
+                let one: u32 = 0
+                let post = store.posting_rows(col, id, &one)
                 if post != null {
-                    for k in 0..vec.len32(post) {
-                        let r = vec.get32(post, k)
+                    for k in 0..store.posting_len(col, id) {
+                        let r = post[k] as i64
                         if row < 0 and store.is_alive(c, r) and store.tag_at(c, ci, r) == kkind and store.int_at(c, ci, r) == id { row = r }
                     }
                 }

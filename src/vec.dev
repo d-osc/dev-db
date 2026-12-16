@@ -109,6 +109,68 @@ fn last32(v *V32) i64 {
 
 // ---------- bitmap (u64 words) ----------
 
+// ---------- posting slot ----------
+// ช่องเดียวแทน posting list: 0 = ว่าง, เลขคี่ = แถวเดียว (row << 1 | 1), อื่น ๆ = *V32
+// ค่าที่ไม่ซ้ำ (email, token เฉพาะเอกสาร) จึงไม่ต้องจองหน่วยความจำของตัวเองเลย
+
+fn slot_len(s i64) i64 {
+    unsafe {
+        if s == 0 { return 0 }
+        if (s & 1) != 0 { return 1 }
+        return (*(s as *V32)).len
+    }
+}
+
+// pointer ไปยังแถวทั้งหมด (แถวเดียวถูกเขียนลง one) — null ถ้าว่าง
+fn slot_rows(s i64, one *u32) *u32 {
+    unsafe {
+        if s == 0 { return null as *u32 }
+        if (s & 1) != 0 {
+            *one = (s >> 1) as u32
+            return one
+        }
+        return (*(s as *V32)).d
+    }
+}
+
+fn slot_last(s i64) i64 {
+    unsafe {
+        if s == 0 { return -1 }
+        if (s & 1) != 0 { return s >> 1 }
+        return last32(s as *V32)
+    }
+}
+
+// เพิ่มแถว x คืนค่าช่องใหม่
+fn slot_add(s i64, x i64, pg *page.Pager) i64 {
+    unsafe {
+        if s == 0 { return (x << 1) | 1 }
+        if (s & 1) != 0 {
+            let v = new32p(2, pg)
+            push32(v, s >> 1)
+            push32(v, x)
+            return v as i64
+        }
+        push32(s as *V32, x)
+        return s
+    }
+}
+
+// ล้างแถวทั้งหมด (V32 เก็บความจุไว้ใช้ต่อ)
+fn slot_clear(s i64) i64 {
+    unsafe {
+        if s == 0 or (s & 1) != 0 { return 0 }
+        clear32(s as *V32)
+        return s
+    }
+}
+
+fn slot_free(s i64) {
+    unsafe {
+        if s != 0 and (s & 1) == 0 { free32(s as *V32) }
+    }
+}
+
 fn words(n i64) i64 { return (n + 63) / 64 }
 
 fn bits_new(n i64) *u64 { unsafe { return sys.zalloc(words(n) * 8 + 8) as *u64 } }

@@ -77,7 +77,7 @@ fn coll_reset(c *Coll) {
 fn text_reset(c *Coll) {
     unsafe {
         for i in 0..vec.len64((*c).tposts) {
-            vec.free32(vec.get64((*c).tposts, i) as *vec.V32)
+            vec.slot_free(vec.get64((*c).tposts, i))
         }
         vec.clear64((*c).tposts)
         strmap.free((*c).toks)
@@ -110,10 +110,7 @@ fn col_free(col *Col, cap i64) {
         page.free(pg, (*col).val as *u8, cap * 8)
         if (*col).fval != null { page.free(pg, (*col).fval as *u8, (*col).fcap * 8) }
         strmap.free((*col).dict)
-        for i in 0..vec.len64((*col).posts) {
-            let p = vec.get64((*col).posts, i)
-            if p != 0 { vec.free32(p as *vec.V32) }
-        }
+        for i in 0..vec.len64((*col).posts) { vec.slot_free(vec.get64((*col).posts, i)) }
         vec.free64((*col).posts)
         sys.release((*col).cnt as *u8)
         if (*col).kids != null { vec.free64((*col).kids) }
@@ -184,34 +181,27 @@ fn new_row(c *Coll) i64 {
     }
 }
 
-fn posting(col *Col, id i64) *vec.V32 {
+// เพิ่มแถวลง posting list ของ dictionary id (ไม่ซ้ำกับแถวล่าสุด)
+fn posting_add(col *Col, id i64, row i64) {
     unsafe {
         while vec.len64((*col).posts) <= id { vec.push64((*col).posts, 0) }
-        let p = vec.get64((*col).posts, id)
-        if p == 0 {
-            let v = vec.new32p(2, (*col).pg)
-            vec.set64((*col).posts, id, v as i64)
-            return v
-        }
-        return p as *vec.V32
+        let s = vec.get64((*col).posts, id)
+        if vec.slot_last(s) != row { vec.set64((*col).posts, id, vec.slot_add(s, row, (*col).pg)) }
     }
 }
 
 fn posting_len(col *Col, id i64) i64 {
     unsafe {
         if id < 0 or id >= vec.len64((*col).posts) { return 0 }
-        let p = vec.get64((*col).posts, id)
-        if p == 0 { return 0 }
-        return vec.len32(p as *vec.V32)
+        return vec.slot_len(vec.get64((*col).posts, id))
     }
 }
 
-fn posting_get(col *Col, id i64) *vec.V32 {
+// แถวของ posting list (ยาว posting_len) — แถวเดียวถูกเขียนลง one · null ถ้าไม่มี
+fn posting_rows(col *Col, id i64, one *u32) *u32 {
     unsafe {
-        if id < 0 or id >= vec.len64((*col).posts) { return null }
-        let p = vec.get64((*col).posts, id)
-        if p == 0 { return null }
-        return p as *vec.V32
+        if id < 0 or id >= vec.len64((*col).posts) { return null as *u32 }
+        return vec.slot_rows(vec.get64((*col).posts, id), one)
     }
 }
 
@@ -238,8 +228,7 @@ fn set_value(c *Coll, ci i64, row i64, v *json.Val) bool {
         } else if kind == json.STR() or kind == json.RAW() {
             let id = strmap.intern((*col).dict, (*v).sp, (*v).sn)
             (*col).val[row] = id
-            let p = posting(col, id)
-            if vec.last32(p) != row { vec.push32(p, row) }
+            posting_add(col, id, row)
         } else {
             (*col).val[row] = (*v).iv
         }
@@ -480,8 +469,8 @@ fn index_text(c *Coll, row i64) {
             let before = strmap.count((*c).toks)
             let tid = strmap.intern((*c).toks, tp + off, len)
             if tid == before { pfx_add(c, tid, tp + off, len) }
-            while vec.len64((*c).tposts) <= tid { vec.push64((*c).tposts, vec.new32p(2, (*c).pg) as i64) }
-            vec.push32(vec.get64((*c).tposts, tid) as *vec.V32, row)
+            while vec.len64((*c).tposts) <= tid { vec.push64((*c).tposts, 0) }
+            vec.set64((*c).tposts, tid, vec.slot_add(vec.get64((*c).tposts, tid), row, (*c).pg))
             k += 2
         }
         buf.free(out)
@@ -572,10 +561,7 @@ fn restore_cell(c *Coll, ci i64, row i64, t i64, v i64, f f64) {
             } else {
                 (*col).val[row] = v
             }
-            if t == json.STR() or t == json.RAW() {
-                let p = posting(col, v)
-                if vec.last32(p) != row { vec.push32(p, row) }
-            }
+            if t == json.STR() or t == json.RAW() { posting_add(col, v, row) }
             if (*col).idx != null {
                 if t == json.INT() { index.add((*col).idx, v as f64, row) }
                 if t == json.FLOAT() { index.add((*col).idx, f, row) }
@@ -679,8 +665,7 @@ fn reindex(c *Coll) {
         for ci in 0..ncols(c) {
             let col = col(c, ci)
             for i in 0..vec.len64((*col).posts) {
-                let p = vec.get64((*col).posts, i)
-                if p != 0 { vec.clear32(p as *vec.V32) }
+                vec.set64((*col).posts, i, vec.slot_clear(vec.get64((*col).posts, i)))
             }
         }
         for row in 0..(*c).n {
@@ -690,7 +675,7 @@ fn reindex(c *Coll) {
                     let col = col(c, ci)
                     let t = (*col).tag[row] as i64
                     if t == json.STR() or t == json.RAW() {
-                        vec.push32(posting(col, (*col).val[row]), row)
+                        posting_add(col, (*col).val[row], row)
                     }
                 }
                 index_text(c, row)
