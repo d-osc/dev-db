@@ -2951,7 +2951,10 @@ fn write_snapshot(db *DB, fd i32, nc i64, sink *conn.Conn, lines *i64) i64 {
                         written += 1
                     }
                     if buf.len(b) > (1 << 20) - 65536 {
-                        if sink != null { conn.append(sink, buf.ptr(b), buf.len(b)) } else { sys.fwrite_all(fd, buf.ptr(b), buf.len(b)) }
+                        if sink != null { conn.append(sink, buf.ptr(b), buf.len(b)) } else if not sys.fwrite_all(fd, buf.ptr(b), buf.len(b)) {
+                            buf.free(b)
+                            return -1
+                        }
                         buf.clear(b)
                     }
                 }
@@ -2969,7 +2972,9 @@ fn write_snapshot(db *DB, fd i32, nc i64, sink *conn.Conn, lines *i64) i64 {
                 }
             }
         }
-        if sink != null { conn.append(sink, buf.ptr(b), buf.len(b)) } else { sys.fwrite_all(fd, buf.ptr(b), buf.len(b)) }
+        if sink != null { conn.append(sink, buf.ptr(b), buf.len(b)) } else if not sys.fwrite_all(fd, buf.ptr(b), buf.len(b)) {
+            written = -1
+        }
         buf.free(b)
         return written
     }
@@ -3022,7 +3027,14 @@ fn cmd_backup(db *DB, cmd *query.Cmd, out *buf.Buf) {
         buf.byte(dirb, 47)
         buf.bytes(dirb, buf.ptr(name), buf.len(name))
         let target = sys.cstr(buf.ptr(dirb), buf.len(dirb))
-        let fd = sys.fopen_write(target)
+        let name_end = buf.len(dirb)
+        buf.text(dirb, "~tmp")
+        let tmp = sys.cstr(buf.ptr(dirb), buf.len(dirb))
+        (*dirb).len = name_end
+        // backup ทีละไฟล์ และกันการเปลี่ยน snapshot ระหว่างสำรอง replica
+        sys.wlock((*db).cklk)
+        let fd = -1 as i32
+        if (*db).replica == 0 or (*db).diskrole == 1 { fd = sys.fopen_write(tmp) }
         if fd < (0 as i32) {
             fail(out, "cannot create the backup file")
         } else {
@@ -3033,15 +3045,21 @@ fn cmd_backup(db *DB, cmd *query.Cmd, out *buf.Buf) {
             let written = write_snapshot(db, fd, nc, null as *conn.Conn, &lines)
             for i in 0..nc { sys.runlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
             sys.runlock((*db).lock)
-            sys.fsync(fd)
-            let size = sys.fsize(fd)
+            let ok = written >= 0 and sys.fsync(fd)
             sys.fclose(fd)
-            buf.text(out, "{\"ok\":true,\"backup\":")
-            buf.jstr(out, buf.ptr(dirb), buf.len(dirb))
-            buf.text(out, ",\"documents\":")
-            buf.num(out, written)
-            buf.text(out, ",\"restore\":\"stop the server, then: devdb restore <file> --data <dir>\"")
+            if ok and sys.replace_file(tmp, target) {
+                buf.text(out, "{\"ok\":true,\"backup\":")
+                buf.jstr(out, buf.ptr(dirb), buf.len(dirb))
+                buf.text(out, ",\"documents\":")
+                buf.num(out, written)
+                buf.text(out, ",\"restore\":\"stop the server, then: devdb restore <file> --data <dir>\"")
+            } else {
+                sys.unlink(tmp)
+                fail(out, "cannot complete backup; check available disk space")
+            }
         }
+        sys.wunlock((*db).cklk)
+        sys.release(tmp)
         sys.release(dz)
         sys.release(target)
         buf.free(dirb)
@@ -3118,7 +3136,6 @@ fn checkpoint_inner(db *DB) bool {
         if ok {
             let tmp = path(db, ".tmp")
             let main = path(db, "")
-            let old = path(db, ".old")
             let fd = sys.fopen_write(tmp)
             let role = "epoch"
             if (*db).replica != 0 { role = "repl" }
@@ -3129,11 +3146,11 @@ fn checkpoint_inner(db *DB) bool {
             }
             if ok {
                 close_wal(db)
-                if not sys.rename(main, old) { sys.die("devdb: cannot rotate WAL; original retained") }
-                if not sys.rename(tmp, main) { sys.die("devdb: cannot install WAL; previous WAL retained in .old") }
+                ok = sys.replace_file(tmp, main)
                 (*db).wal = sys.fopen_append(main) as i64
-                if (*db).wal < 0 { sys.die("devdb: cannot reopen rotated WAL") }
-                sys.unlink(old)
+                if (*db).wal < 0 { sys.die("devdb: cannot reopen WAL") }
+            }
+            if ok {
                 drop_ckpt(db, (*db).ckid)
                 (*db).ckid = id
                 (*db).walver = 1
@@ -3149,7 +3166,6 @@ fn checkpoint_inner(db *DB) bool {
             }
             sys.release(tmp)
             sys.release(main)
-            sys.release(old)
         }
         // เลิกติดตาม (ถือ read lock อยู่: ผู้เขียนซึ่งต้องใช้ write lock แตะ ckt ไม่ได้ตอนนี้)
         for i in 0..nc { store.ck_end(vec.get64((*db).colls, i) as *store.Coll) }

@@ -247,6 +247,12 @@ fn truncate(path *u8, size i64) bool {
 
 fn unix_time() i64 { unsafe { return sys_time(null as *i64) } }
 
+// MoveFileExA ใช้ MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+extern fn sys_move_file(a str, b str, flags u32) i32
+fn replace_file(a *u8, b *u8) bool {
+    unsafe { return sys_move_file(a as usize as str, b as usize as str, 9 as u32) != (0 as i32) }
+}
+
 // คัดลอกไฟล์ทั้งไฟล์ คืนจำนวนไบต์ หรือ -1
 fn copy_file(src *u8, dst *u8) i64 {
     unsafe {
@@ -261,11 +267,14 @@ fn copy_file(src *u8, dst *u8) i64 {
         let total = 0
         while true {
             let r = fread(a, chunk, 1 << 20)
-            if r <= 0 { break }
-            fwrite_all(b, chunk, r)
+            if r == 0 { break }
+            if r < 0 or not fwrite_all(b, chunk, r) {
+                total = -1
+                break
+            }
             total += r
         }
-        fsync(b)
+        if not fsync(b) { total = -1 }
         fclose(a)
         fclose(b)
         release(chunk)

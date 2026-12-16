@@ -375,8 +375,14 @@ fn cmd_restore(o *Opts) i32 {
                 return 1 as i32
             }
         }
-        let n = sys.copy_file(src, dst)
-        if n < 0 {
+        let dstlen = buf.len(b)
+        buf.text(b, ".restoring")
+        let tmp = sys.cstr(buf.ptr(b), buf.len(b))
+        (*b).len = dstlen
+        if exec.file_exists(tmp) { sys.die("devdb: devdb.wal.restoring exists; inspect it before retrying") }
+        let n = sys.copy_file(src, tmp)
+        if n < 0 or not sys.replace_file(tmp, dst) {
+            sys.unlink(tmp)
             sys.err("devdb: cannot read the backup file or write the data directory\n")
             return 1 as i32
         }

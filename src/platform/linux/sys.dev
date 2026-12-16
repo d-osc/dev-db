@@ -263,6 +263,8 @@ fn truncate(path *u8, size i64) bool {
     }
 }
 
+fn replace_file(a *u8, b *u8) bool { return rename(a, b) }
+
 fn copy_file(src *u8, dst *u8) i64 {
     unsafe {
         let a = fopen_read(src)
@@ -276,11 +278,14 @@ fn copy_file(src *u8, dst *u8) i64 {
         let total = 0
         while true {
             let r = fread(a, chunk, 1 << 20)
-            if r <= 0 { break }
-            fwrite_all(b, chunk, r)
+            if r == 0 { break }
+            if r < 0 or not fwrite_all(b, chunk, r) {
+                total = -1
+                break
+            }
             total += r
         }
-        fsync(b)
+        if not fsync(b) { total = -1 }
         fclose(a)
         fclose(b)
         release(chunk)

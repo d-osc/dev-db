@@ -12,11 +12,11 @@ from test_replication import wait_for
 
 
 @contextmanager
-def node(data, port, source=None):
+def node(data, port, source=None, log=None):
     args = [ts.EXE, "serve", "--data", data, "--port", str(port), "--sync", "always"]
     if source:
         args += ["--replica-of", f"127.0.0.1:{source}"]
-    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=log if log else subprocess.STDOUT)
     try:
         for _ in range(100):
             if p.poll() is not None:
@@ -94,9 +94,9 @@ def main():
             with node(original, a, b) as rejoined:
                 assert wait_for(lambda: rejoined.q("count t").get("count") == 5)
         # เครื่องที่รู้ epoch ใหม่แล้วต้องไม่ย้อนกลับไปรับ snapshot ของ leader เก่า
-        with node(stale, b) as old_leader, node(original, a, b) as follower:
-            assert wait_for(lambda: old_leader.q("ping")["replicas"] == 0)
-            time.sleep(.4)
+        log = Path(d) / "replica.log"
+        with log.open("wb") as f, node(stale, b), node(original, a, b, log=f) as follower:
+            assert wait_for(lambda: b"refusing stale leader" in log.read_bytes())
             assert follower.q("ping")["epoch"] == r["epoch"] and not follower.q("ping")["connected"]
             assert follower.q("count t")["count"] == 5
     print("offline promotion, recovery and epoch checks passed")
