@@ -438,3 +438,7 @@ python tests\run_all.py     # รันทุกชุด
   ส่วน event `delete` ของ watch ที่มาจากการย้ายซ้ำครั้งที่สองขึ้นไปจะแสดง id ตามตำแหน่งชั่วคราว
 - `search` ภาษาที่ไม่เว้นวรรค (ไทย จีน ญี่ปุ่น) อาจคืน `total` เป็นค่าประมาณ (`"total_is_estimate":true`) ส่วนเอกสารที่คืนมาตรวจแล้วว่าตรงจริง
 - WAL เขียนครั้งละหนึ่ง entry ยังไม่ได้รวบหลาย entry เป็น group commit
+
+## License
+
+MIT ดูข้อความเต็มใน [LICENSE](LICENSE)

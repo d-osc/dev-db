@@ -26,6 +26,7 @@ ARG DEVDB_VERSION=0.1.0
 LABEL org.opencontainers.image.source="https://github.com/d-osc/dev-db" \
       org.opencontainers.image.title="DevDB" \
       org.opencontainers.image.description="Realtime document database written in DevLang" \
+      org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${DEVDB_VERSION}"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build --chmod=0755 /work/bin/devdb /usr/local/bin/devdb
