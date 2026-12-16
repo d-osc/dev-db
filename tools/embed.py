@@ -22,7 +22,7 @@ def emit(src, dst, fn, note):
         f"// {dst.split('/')[-1]} — สร้างจาก {src} ด้วย tools/embed.py (อย่าแก้ไฟล์นี้ตรง ๆ)\n"
         f"// {note}\n\n"
         f"fn {fn}() str {{\n    return \"{literal(text)}\"\n}}\n",
-        encoding="utf-8")
+        encoding="utf-8", newline="\n")
     print(f"{src} -> {dst} ({len(text)} bytes)")
 
 

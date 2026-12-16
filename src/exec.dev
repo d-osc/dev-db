@@ -731,6 +731,479 @@ fn cmd_count(db *DB, cmd *query.Cmd, out *buf.Buf) {
     }
 }
 
+// ---------- aggregate ----------
+//
+// aggregate <coll> [where ...] [group by a, b] [compute count(), sum(f) as x, avg(f), min(f), max(f), count_distinct(f)]
+//           [having <cond on results>] [order by <result field> [desc]] [limit n] [offset n]
+// รวมค่าทุกกลุ่มในการ scan รอบเดียว แล้วเขียนผลเป็นเอกสารลง collection ชั่วคราว
+// having / order by / limit จึงใช้ engine เดิมทั้งหมด
+
+fn agg_value_text(c *store.Coll, ci i64, r i64, out *buf.Buf) {
+    unsafe {
+        if ci == -2 {
+            buf.num(out, r + 1)
+        } else if ci >= 0 and store.tag_at(c, ci, r) != 0 {
+            store.render_value(c, ci, r, out)
+        } else {
+            buf.text(out, "null")
+        }
+    }
+}
+
+// ตาราง hash ของกลุ่ม: key = (tag, ค่า) ของทุกฟิลด์ใน group by ไม่ต้องสร้างข้อความ
+// string ใช้ dictionary id ของคอลัมน์ (ค่าเดียวกัน = id เดียวกัน) float เทียบค่า f64 ตรง ๆ
+struct GroupTable { ng i64; slots *i64; cap i64; count i64; tags *i64; vals *i64; fvals *f64; kcap i64 }
+
+fn gt_make(ng i64) *GroupTable {
+    unsafe {
+        let g = sys.alloc(64) as *GroupTable
+        *g = GroupTable(ng, sys.zalloc(64 * 8) as *i64, 64, 0, sys.alloc(16 * ng * 8 + 8) as *i64, sys.alloc(16 * ng * 8 + 8) as *i64, sys.alloc(16 * ng * 8 + 8) as *f64, 16)
+        return g
+    }
+}
+
+fn gt_free(g *GroupTable) {
+    unsafe {
+        sys.release((*g).slots as *u8)
+        sys.release((*g).tags as *u8)
+        sys.release((*g).vals as *u8)
+        sys.release((*g).fvals as *u8)
+        sys.release(g as *u8)
+    }
+}
+
+fn gt_cell(c *store.Coll, ci i64, r i64, t *i64, v *i64, f *f64) {
+    unsafe {
+        *t = 0
+        *v = 0
+        *f = 0.0
+        if ci == -2 {
+            *t = json.INT()
+            *v = r + 1
+        } else if ci >= 0 {
+            let tt = store.tag_at(c, ci, r)
+            if tt > json.NULL() {
+                *t = tt
+                if tt == json.FLOAT() { *f = store.num_at(c, ci, r) } else { *v = store.int_at(c, ci, r) }
+            }
+        }
+    }
+}
+
+fn gt_hash(t i64, v i64, f f64, h i64) i64 {
+    let x = h ^ (t * 1000003)
+    x = x * 1099511628211
+    x = x ^ v
+    x = x * 1099511628211
+    x = x ^ (f * 1000.0) as i64
+    x = x * 1099511628211
+    return x ^ (x >> 29)
+}
+
+// id ของกลุ่มที่แถว r อยู่ (สร้างใหม่ถ้ายังไม่มี — id ใหม่ = จำนวนกลุ่มเดิม)
+fn gt_find(g *GroupTable, c *store.Coll, gci *i64, r i64) i64 {
+    unsafe {
+        let ng = (*g).ng
+        let ts: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let vs: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let fs: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let h = 7
+        for k in 0..ng {
+            let t: i64 = 0
+            let v: i64 = 0
+            let f = 0.0
+            gt_cell(c, gci[k], r, &t, &v, &f)
+            ts[k] = t
+            vs[k] = v
+            fs[k] = f
+            h = gt_hash(t, v, f, h)
+        }
+        if h < 0 { h = 0 - (h + 1) }
+        let mask = (*g).cap - 1
+        let i = h & mask
+        while true {
+            let sl = (*g).slots[i]
+            if sl == 0 { break }
+            let id = sl - 1
+            let same = true
+            for k in 0..ng {
+                let o = id * ng + k
+                if (*g).tags[o] != ts[k] or (*g).vals[o] != vs[k] or (*g).fvals[o] != fs[k] { same = false }
+            }
+            if same { return id }
+            i = (i + 1) & mask
+        }
+        // กลุ่มใหม่
+        let id = (*g).count
+        if id >= (*g).kcap {
+            let nc = (*g).kcap * 2
+            (*g).tags = sys.grow((*g).tags as *u8, nc * ng * 8 + 8) as *i64
+            (*g).vals = sys.grow((*g).vals as *u8, nc * ng * 8 + 8) as *i64
+            (*g).fvals = sys.grow((*g).fvals as *u8, nc * ng * 8 + 8) as *f64
+            (*g).kcap = nc
+        }
+        for k in 0..ng {
+            (*g).tags[id * ng + k] = ts[k]
+            (*g).vals[id * ng + k] = vs[k]
+            (*g).fvals[id * ng + k] = fs[k]
+        }
+        (*g).slots[i] = id + 1
+        (*g).count += 1
+        if (*g).count * 2 > (*g).cap { gt_rehash(g) }
+        return id
+    }
+}
+
+fn gt_rehash(g *GroupTable) {
+    unsafe {
+        let ng = (*g).ng
+        let nc = (*g).cap * 2
+        let slots = sys.zalloc(nc * 8) as *i64
+        let mask = nc - 1
+        for id in 0..(*g).count {
+            let h = 7
+            for k in 0..ng {
+                let o = id * ng + k
+                h = gt_hash((*g).tags[o], (*g).vals[o], (*g).fvals[o], h)
+            }
+            if h < 0 { h = 0 - (h + 1) }
+            let i = h & mask
+            while slots[i] != 0 { i = (i + 1) & mask }
+            slots[i] = id + 1
+        }
+        sys.release((*g).slots as *u8)
+        (*g).slots = slots
+        (*g).cap = nc
+    }
+}
+
+// key แบบ binary ของค่าในกลุ่ม: tag 1 ไบต์ + ค่า 8 ไบต์ (string ใช้ dictionary id) — float ใช้ข้อความ
+fn group_key(c *store.Coll, ci i64, r i64, out *buf.Buf) {
+    unsafe {
+        let t = 0
+        let v = 0
+        if ci == -2 {
+            t = json.INT()
+            v = r + 1
+        } else if ci >= 0 {
+            t = store.tag_at(c, ci, r)
+            if t != 0 and t != json.FLOAT() { v = store.int_at(c, ci, r) }
+        }
+        if t == json.NULL() { t = 0 }
+        buf.byte(out, t)
+        if t == json.FLOAT() {
+            buf.real(out, store.num_at(c, ci, r))
+            buf.byte(out, 0)
+        } else {
+            for k in 0..8 { buf.byte(out, (v >> (k * 8)) & 255) }
+        }
+    }
+}
+
+fn cmd_aggregate(db *DB, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if c == null {
+            buf.text(out, "{\"ok\":true,\"groups\":0,\"count\":0,\"docs\":[]")
+            missing_coll(out, db, cmd)
+            return
+        }
+        let p = (*cmd).plan
+        let ar = query.arena(p)
+        let ng = 0
+        if (*cmd).groups != null { ng = vec.len64((*cmd).groups) / 2 }
+        let na = vec.len64((*cmd).aggs) / 5
+        sys.rlock((*c).lock)
+        engine.bind(p, c)
+        let bits = engine.select(p, c)
+        let n = (*c).n
+        let gci = sys.alloc(ng * 8 + 8) as *i64
+        for g in 0..ng { gci[g] = field_index(cmd, c, vec.get64((*cmd).groups, g * 2), vec.get64((*cmd).groups, g * 2 + 1)) }
+        let afn = sys.alloc(na * 8 + 8) as *i64
+        let aci = sys.alloc(na * 8 + 8) as *i64
+        for a in 0..na {
+            afn[a] = vec.get64((*cmd).aggs, a * 5)
+            aci[a] = -9
+            if vec.get64((*cmd).aggs, a * 5 + 2) > 0 { aci[a] = field_index(cmd, c, vec.get64((*cmd).aggs, a * 5 + 1), vec.get64((*cmd).aggs, a * 5 + 2)) }
+        }
+        // ตัวสะสมต่อ (กลุ่ม, ฟังก์ชัน): ai = cnt, isum, imin, imax, nonint · af = sum, min, max
+        let gt = gt_make(ng)
+        let dkeys = strmap.make()
+        // fast path: group by ฟิลด์ string ฟิลด์เดียว → map จาก dictionary id ไปยังกลุ่มโดยตรง
+        let dmap = null as *i64
+        let missgid = -1
+        let ftag = null as *u8
+        let fval = null as *i64
+        if ng == 1 and gci[0] >= 0 {
+            let gc = store.col(c, gci[0])
+            let cn = (*gc).cnt
+            if cn[json.INT()] == 0 and cn[json.FLOAT()] == 0 and cn[json.BOOL()] == 0 {
+                let dn = strmap.count((*gc).dict)
+                dmap = sys.alloc(dn * 8 + 8) as *i64
+                for k in 0..(dn + 1) { dmap[k] = -1 }
+                ftag = (*gc).tag
+                fval = (*gc).val
+            }
+        }
+        let firsts = vec.new64(16)
+        let tmp = buf.make(64)
+        // ขั้นที่ 1: กลุ่มของทุกแถวที่ผ่าน where
+        let total_rows = engine.bits_count(bits, vec.words(n))
+        let rowv = sys.alloc(total_rows * 8 + 8) as *i64
+        let gidv = sys.alloc(total_rows * 8 + 8) as *i64
+        let m = 0
+        for w in 0..vec.words(n) {
+            let x = bits[w]
+            while x != (0 as u64) {
+                let j = vec.ctz(x)
+                x = x & (x - (1 as u64))
+                let r = w * 64 + j
+                let gid = 0
+                if dmap != null {
+                    let tt = ftag[r]
+                    if tt == (5 as u8) or tt == (6 as u8) {
+                        let id = fval[r]
+                        gid = dmap[id]
+                        if gid < 0 {
+                            gid = gt_find(gt, c, gci, r)
+                            dmap[id] = gid
+                        }
+                    } else {
+                        if missgid < 0 { missgid = gt_find(gt, c, gci, r) }
+                        gid = missgid
+                    }
+                } else if ng > 0 {
+                    gid = gt_find(gt, c, gci, r)
+                }
+                if gid == vec.len64(firsts) { vec.push64(firsts, r) }
+                rowv[m] = r
+                gidv[m] = gid
+                m += 1
+            }
+        }
+        let groups0 = vec.len64(firsts)
+        if groups0 == 0 and ng == 0 {
+            // ไม่มีแถวและไม่มี group by → ผลลัพธ์หนึ่งกลุ่มที่ว่าง
+            vec.push64(firsts, -1)
+        }
+        let gcount = vec.len64(firsts)
+        let ai = sys.zalloc(gcount * na * 5 * 8 + 8) as *i64
+        let af = sys.zalloc(gcount * na * 3 * 8 + 8) as *f64
+        // ขั้นที่ 2: รวมค่าทีละฟังก์ชัน ด้วย loop เฉพาะชนิดของคอลัมน์
+        for a in 0..na {
+            let ci = aci[a]
+            let f = afn[a]
+            if f == query.A_COUNT() and ci == -9 {
+                for i in 0..m { ai[(gidv[i] * na + a) * 5] += 1 }
+            } else if f == query.A_COUNT() {
+                for i in 0..m {
+                    let t = 0
+                    if ci == -2 { t = json.INT() }
+                    if ci >= 0 { t = store.tag_at(c, ci, rowv[i]) }
+                    if t > json.NULL() { ai[(gidv[i] * na + a) * 5] += 1 }
+                }
+            } else if f == query.A_DISTINCT() {
+                for i in 0..m {
+                    let r = rowv[i]
+                    let gid = gidv[i]
+                    let t = 0
+                    if ci == -2 { t = json.INT() }
+                    if ci >= 0 { t = store.tag_at(c, ci, r) }
+                    if t > json.NULL() {
+                        buf.clear(tmp)
+                        buf.num(tmp, a)
+                        buf.byte(tmp, 31)
+                        buf.num(tmp, gid)
+                        buf.byte(tmp, 31)
+                        agg_value_text(c, ci, r, tmp)
+                        let before = strmap.count(dkeys)
+                        strmap.intern(dkeys, buf.ptr(tmp), buf.len(tmp))
+                        if strmap.count(dkeys) > before { ai[(gid * na + a) * 5] += 1 }
+                    }
+                }
+            } else if ci >= 0 and (*store.col(c, ci)).cnt[json.FLOAT()] == 0 {
+                // คอลัมน์ int ล้วน (หรือไม่มีตัวเลข)
+                let col = store.col(c, ci)
+                let tg = (*col).tag
+                let vl = (*col).val
+                for i in 0..m {
+                    let r = rowv[i]
+                    if tg[r] == (3 as u8) {
+                        let base = (gidv[i] * na + a) * 5
+                        let iv = vl[r]
+                        if ai[base] == 0 {
+                            ai[base + 2] = iv
+                            ai[base + 3] = iv
+                        } else {
+                            if iv < ai[base + 2] { ai[base + 2] = iv }
+                            if iv > ai[base + 3] { ai[base + 3] = iv }
+                        }
+                        ai[base] += 1
+                        ai[base + 1] = ai[base + 1] + iv
+                    }
+                }
+                // ค่า float ของตัวสะสม (สำหรับ avg)
+                for g in 0..gcount {
+                    let base = (g * na + a) * 5
+                    let fb = (g * na + a) * 3
+                    af[fb] = ai[base + 1] as f64
+                    af[fb + 1] = ai[base + 2] as f64
+                    af[fb + 2] = ai[base + 3] as f64
+                }
+            } else {
+                for i in 0..m {
+                    let r = rowv[i]
+                    let t = 0
+                    if ci == -2 { t = json.INT() }
+                    if ci >= 0 { t = store.tag_at(c, ci, r) }
+                    if t == json.INT() or t == json.FLOAT() {
+                        let base = (gidv[i] * na + a) * 5
+                        let fb = (gidv[i] * na + a) * 3
+                        let v = 0.0
+                        let iv = 0
+                        if ci == -2 {
+                            iv = r + 1
+                            v = iv as f64
+                        } else if t == json.INT() {
+                            iv = store.int_at(c, ci, r)
+                            v = iv as f64
+                        } else {
+                            v = store.num_at(c, ci, r)
+                            ai[base + 4] = 1
+                        }
+                        if ai[base] == 0 {
+                            af[fb + 1] = v
+                            af[fb + 2] = v
+                            ai[base + 2] = iv
+                            ai[base + 3] = iv
+                        } else {
+                            if v < af[fb + 1] { af[fb + 1] = v }
+                            if v > af[fb + 2] { af[fb + 2] = v }
+                            if iv < ai[base + 2] { ai[base + 2] = iv }
+                            if iv > ai[base + 3] { ai[base + 3] = iv }
+                        }
+                        ai[base] += 1
+                        ai[base + 1] = ai[base + 1] + iv
+                        af[fb] = af[fb] + v
+                    }
+                }
+            }
+        }
+        sys.release(rowv as *u8)
+        sys.release(gidv as *u8)
+        // ผลของแต่ละกลุ่ม → เอกสารใน collection ชั่วคราว
+        let t = store.coll_make(sys.sptr("_aggregate"), 10)
+        let doc = buf.make(256)
+        let groups = vec.len64(firsts)
+        for gid in 0..groups {
+            buf.clear(doc)
+            buf.byte(doc, 123)
+            let first = true
+            for g in 0..ng {
+                if not first { buf.byte(doc, 44) }
+                first = false
+                buf.jstr(doc, ar + vec.get64((*cmd).groups, g * 2), vec.get64((*cmd).groups, g * 2 + 1))
+                buf.byte(doc, 58)
+                agg_value_text(c, gci[g], vec.get64(firsts, gid), doc)
+            }
+            for a in 0..na {
+                let base = (gid * na + a) * 5
+                let fb = (gid * na + a) * 3
+                let f = afn[a]
+                if not first { buf.byte(doc, 44) }
+                first = false
+                buf.jstr(doc, ar + vec.get64((*cmd).aggs, a * 5 + 3), vec.get64((*cmd).aggs, a * 5 + 4))
+                buf.byte(doc, 58)
+                let cnt = ai[base]
+                let allint = ai[base + 4] == 0
+                if f == query.A_COUNT() or f == query.A_DISTINCT() {
+                    buf.num(doc, cnt)
+                } else if cnt == 0 {
+                    buf.text(doc, "null")
+                } else if f == query.A_SUM() {
+                    if allint { buf.num(doc, ai[base + 1]) } else { buf.real(doc, af[fb]) }
+                } else if f == query.A_AVG() {
+                    buf.real(doc, af[fb] / (cnt as f64))
+                } else if f == query.A_MIN() {
+                    if allint { buf.num(doc, ai[base + 2]) } else { buf.real(doc, af[fb + 1]) }
+                } else {
+                    if allint { buf.num(doc, ai[base + 3]) } else { buf.real(doc, af[fb + 2]) }
+                }
+            }
+            buf.byte(doc, 125)
+            let row = store.new_row(t)
+            store.apply_object(t, row, buf.ptr(doc), buf.len(doc), false)
+        }
+        let warn = buf.make(64)
+        warn_fields(warn, p, c)
+        // ฟิลด์ใน group by / compute ที่ไม่มีในข้อมูล
+        let unknown = 0
+        for g in 0..ng {
+            if gci[g] == -1 {
+                if unknown == 0 { buf.text(warn, ",\"unknown_fields\":[") } else { buf.byte(warn, 44) }
+                buf.jstr(warn, ar + vec.get64((*cmd).groups, g * 2), vec.get64((*cmd).groups, g * 2 + 1))
+                unknown += 1
+            }
+        }
+        for a in 0..na {
+            if aci[a] == -1 {
+                if unknown == 0 { buf.text(warn, ",\"unknown_fields\":[") } else { buf.byte(warn, 44) }
+                buf.jstr(warn, ar + vec.get64((*cmd).aggs, a * 5 + 1), vec.get64((*cmd).aggs, a * 5 + 2))
+                unknown += 1
+            }
+        }
+        if unknown > 0 { buf.byte(warn, 93) }
+        sys.runlock((*c).lock)
+        // having / order by / limit บนผลลัพธ์
+        let tb = null as *u64
+        if (*cmd).having != null {
+            engine.bind((*cmd).having, t)
+            tb = engine.select((*cmd).having, t)
+        } else {
+            tb = engine.select(p, t)
+        }
+        let tn = (*t).n
+        let total = engine.bits_count(tb, vec.words(tn))
+        let limit = (*cmd).limit
+        if limit < 0 { limit = 100 }
+        let rows = null as *vec.V64
+        if (*cmd).ofn > 0 {
+            let oci = field_index(cmd, t, (*cmd).ofoff, (*cmd).ofn)
+            rows = engine.sorted(t, oci, (*cmd).desc != 0, tb, total, (*cmd).offset, limit)
+        } else {
+            rows = engine.rows_of(tb, tn, (*cmd).offset, limit)
+        }
+        let fields = vec.new64(8)
+        for ci in 0..store.ncols(t) {
+            if not store.is_hidden(t, ci) { vec.push64(fields, ci) }
+        }
+        buf.text(out, "{\"ok\":true,\"groups\":")
+        buf.num(out, total)
+        buf.text(out, ",\"count\":")
+        buf.num(out, vec.len64(rows))
+        if (*cmd).offset + vec.len64(rows) < total { buf.text(out, ",\"more\":true") }
+        docs(out, t, rows, fields)
+        buf.bytes(out, buf.ptr(warn), buf.len(warn))
+        buf.free(warn)
+        vec.free64(fields)
+        vec.free64(rows)
+        sys.release(tb as *u8)
+        store.coll_free(t)
+        buf.free(doc)
+        buf.free(tmp)
+        gt_free(gt)
+        if dmap != null { sys.release(dmap as *u8) }
+        strmap.free(dkeys)
+        vec.free64(firsts)
+        sys.release(ai as *u8)
+        sys.release(af as *u8)
+        sys.release(gci as *u8)
+        sys.release(afn as *u8)
+        sys.release(aci as *u8)
+        sys.release(bits as *u8)
+    }
+}
+
 // count ... by field → จำนวนต่อค่า เรียงจากมากไปน้อย
 fn groups(out *buf.Buf, cmd *query.Cmd, c *store.Coll, bits *u64) {
     unsafe {
@@ -2091,6 +2564,7 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             if k == query.COMPACT() { cmd_compact(db, out) }
             if k == query.BACKUP() { cmd_backup(db, cmd, out) }
             if k == query.INDEX() { cmd_index(db, cmd, out, true) }
+            if k == query.AGGREGATE() { cmd_aggregate(db, cmd, out) }
             if k == query.UNINDEX() { cmd_index(db, cmd, out, false) }
             if k == query.PING() { cmd_ping(db, out) }
             if k == query.REPLICATE() { cmd_replicate(db, cn, out) }

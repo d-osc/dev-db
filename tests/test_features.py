@@ -152,6 +152,39 @@ def main():
         c.q("index ix s")
         index_model = dict(model)
 
+        print("aggregate")
+        arow = [{"city": rnd.choice(["BKK", "CNX", "HKT"]), "vip": rnd.choice([True, False]),
+                 "age": rnd.randint(18, 70), "spend": round(rnd.uniform(0, 500), 2)} for _ in range(1000)]
+        for d in arow[::17]:
+            del d["spend"]
+        c.q("insert sales " + _json.dumps(arow))
+        from collections import defaultdict
+        groups = defaultdict(list)
+        for d in arow:
+            groups[(d["city"], d["vip"])].append(d)
+        r = c.q("aggregate sales group by city, vip compute count() as n, sum(age), avg(age), min(spend), max(spend), "
+                "count(spend) as with_spend, count_distinct(age) as ages limit 100")
+        ok = r["groups"] == len(groups)
+        for g in r["docs"]:
+            rows = groups[(g["city"], g["vip"])]
+            sp = [d["spend"] for d in rows if "spend" in d]
+            ok = ok and g["n"] == len(rows) and g["sum_age"] == sum(d["age"] for d in rows)
+            ok = ok and abs(g["avg_age"] - sum(d["age"] for d in rows) / len(rows)) < 1e-9
+            ok = ok and g["min_spend"] == min(sp) and g["max_spend"] == max(sp) and g["with_spend"] == len(sp)
+            ok = ok and g["ages"] == len({d["age"] for d in rows})
+        check("group by two fields, six functions", ok, r["docs"][:2])
+        r = c.q("aggregate sales where age >= 40 group by city compute count() as n having n > 100 order by n desc")
+        want = sorted(((sum(1 for d in arow if d["city"] == k and d["age"] >= 40), k) for k in ["BKK", "CNX", "HKT"]), reverse=True)
+        want = [(k, n) for n, k in want if n > 100]
+        check("where + having + order by", [(d["city"], d["n"]) for d in r["docs"]] == want, (r, want))
+        r = c.q("aggregate sales compute avg(spend) as a, count() as n")
+        sp = [d["spend"] for d in arow if "spend" in d]
+        check("aggregate without group by", r["groups"] == 1 and abs(r["docs"][0]["a"] - sum(sp) / len(sp)) < 1e-9, r)
+        r = c.q("aggregate sales group by citty")
+        check("unknown group field is reported", r.get("unknown_fields") == ["citty"], r)
+        r = c.q("aggregate sales group by city compute avg() as x")
+        check("aggregate syntax error has hint", not r["ok"] and "needs a field" in r["detail"], r)
+
         print("transactions")
         c.q('insert accounts [{"owner":"ann","balance":100},{"owner":"bob","balance":50}]')
         w = ts.Client()

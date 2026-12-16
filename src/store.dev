@@ -32,6 +32,24 @@ fn coll_make(name *u8, nlen i64) *Coll {
     }
 }
 
+// คืนหน่วยความจำทั้งหมดของ collection ชั่วคราว (ห้ามใช้กับ collection ใน catalog)
+fn coll_free(c *Coll) {
+    unsafe {
+        coll_reset(c)
+        strmap.free((*c).colmap)
+        strmap.free((*c).toks)
+        vec.free64((*c).tposts)
+        vec.free64((*c).cols)
+        vec.free64((*c).subs)
+        sys.release((*c).alive as *u8)
+        sys.release((*c).tdirty)
+        sys.release((*c).lock)
+        sys.release((*c).name)
+        buf.free((*c).scratch)
+        sys.release(c as *u8)
+    }
+}
+
 // ล้างข้อมูลทั้งหมด (drop) — โครงสร้าง Coll ยังอยู่เพื่อความปลอดภัยของ thread อื่น
 fn coll_reset(c *Coll) {
     unsafe {

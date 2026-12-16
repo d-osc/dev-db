@@ -35,6 +35,15 @@ fn BACKUP() i64 { return 23 }
 fn REPLICATE() i64 { return 24 }
 fn INDEX() i64 { return 25 }
 fn UNINDEX() i64 { return 26 }
+fn AGGREGATE() i64 { return 27 }
+
+// ฟังก์ชันของ aggregate
+fn A_COUNT() i64 { return 1 }
+fn A_SUM() i64 { return 2 }
+fn A_AVG() i64 { return 3 }
+fn A_MIN() i64 { return 4 }
+fn A_MAX() i64 { return 5 }
+fn A_DISTINCT() i64 { return 6 }
 
 // ---- node ของ predicate (แต่ละ node มี 12 ช่อง i64) ----
 fn NS() i64 { return 12 }
@@ -70,7 +79,9 @@ fn S_RES() i64 { return 11 }
 
 struct Plan { nodes *vec.V64; arena *buf.Buf; root i64; fv *f64; fcap i64 }
 
-struct Cmd { kind i64; cp *u8; cn i64; plan *Plan; ofoff i64; ofn i64; desc i64; limit i64; offset i64; fields *vec.V64; jp *u8; jn i64; ids *vec.V64; qoff i64; qn i64; byoff i64; byn i64; err *buf.Buf; errpos i64; text *u8; tlen i64; setp *u8; setn i64; mode i64; hc i64; jcp *u8; jcn i64; jloff i64; jln i64; jroff i64; jrn i64; jaoff i64; jan i64 }
+struct Cmd { kind i64; cp *u8; cn i64; plan *Plan; ofoff i64; ofn i64; desc i64; limit i64; offset i64; fields *vec.V64; jp *u8; jn i64; ids *vec.V64; qoff i64; qn i64; byoff i64; byn i64; err *buf.Buf; errpos i64; text *u8; tlen i64; setp *u8; setn i64; mode i64; hc i64; jcp *u8; jcn i64; jloff i64; jln i64; jroff i64; jrn i64; jaoff i64; jan i64; groups *vec.V64; aggs *vec.V64; having *Plan; joins *vec.V64 }
+// groups: คู่ (offset,len) ของฟิลด์ใน group by · aggs: ห้าค่าต่อฟังก์ชัน (func, field off, field len, alias off, alias len)
+// having: plan ของเงื่อนไขบนผลลัพธ์ · joins: แปดค่าต่อ join (coll ptr, coll len, local off/len, remote off/len, alias off/len)
 
 fn plan_make() *Plan {
     unsafe {
@@ -121,8 +132,8 @@ fn arena(p *Plan) *u8 { unsafe { return buf.ptr((*p).arena) } }
 
 fn cmd_make(text *u8, n i64) *Cmd {
     unsafe {
-        let c = sys.alloc(264) as *Cmd
-        *c = Cmd(0, null, 0, plan_make(), 0, 0, 0, -1, 0, null, null, 0, null, 0, 0, 0, 0, buf.make(64), 0, text, n, null, 0, 0, 0, null, 0, 0, 0, 0, 0, 0, 0)
+        let c = sys.alloc(296) as *Cmd
+        *c = Cmd(0, null, 0, plan_make(), 0, 0, 0, -1, 0, null, null, 0, null, 0, 0, 0, 0, buf.make(64), 0, text, n, null, 0, 0, 0, null, 0, 0, 0, 0, 0, 0, 0, null, null, null, null)
         return c
     }
 }
@@ -132,6 +143,10 @@ fn cmd_free(c *Cmd) {
         plan_free((*c).plan)
         if (*c).fields != null { vec.free64((*c).fields) }
         if (*c).ids != null { vec.free64((*c).ids) }
+        if (*c).groups != null { vec.free64((*c).groups) }
+        if (*c).aggs != null { vec.free64((*c).aggs) }
+        if (*c).having != null { plan_free((*c).having) }
+        if (*c).joins != null { vec.free64((*c).joins) }
         buf.free((*c).err)
         sys.release(c as *u8)
     }
@@ -595,6 +610,21 @@ fn parse_clauses(c *Cmd, l *json.Lex) bool {
                 (*c).offset = v
             } else if kw(l, "fields") or kw(l, "select") {
                 if not parse_fields(c, l) { return false }
+            } else if (*c).kind == AGGREGATE() and (kw(l, "by") or kw(l, "group")) {
+                kw(l, "by")
+                if not parse_groups(c, l) { return false }
+            } else if (*c).kind == AGGREGATE() and (kw(l, "compute") or kw(l, "calc")) {
+                if not parse_aggs(c, l) { return false }
+            } else if (*c).kind == AGGREGATE() and kw(l, "having") {
+                if (*c).having != null { return error(c, l, "duplicate 'having'") }
+                // แยก plan ของ having (ประเมินบนผลลัพธ์ของแต่ละกลุ่ม)
+                let main = (*c).plan
+                (*c).having = plan_make()
+                (*c).plan = (*c).having
+                let r = expr(c, l, 0)
+                (*c).plan = main
+                if r < 0 { return false }
+                (*(*c).having).root = r
             } else if kw(l, "by") or kw(l, "group") {
                 kw(l, "by")
                 let fs: i64 = 0
@@ -624,6 +654,84 @@ fn index_target(c *Cmd, l *json.Lex) bool {
         (*c).ofn = fl
         buf.bytes((*(*c).plan).arena, (*l).p + fs, fl)
         sym(l, ")")
+        return true
+    }
+}
+
+fn parse_groups(c *Cmd, l *json.Lex) bool {
+    unsafe {
+        let p = (*c).plan
+        if (*c).groups == null { (*c).groups = vec.new64(4) }
+        while true {
+            let fs: i64 = 0
+            let fl = ident(l, &fs)
+            if fl == 0 { return error(c, l, "expected a field after 'group by'") }
+            vec.push64((*c).groups, buf.len((*p).arena))
+            vec.push64((*c).groups, fl)
+            buf.bytes((*p).arena, (*l).p + fs, fl)
+            if not sym(l, ",") { break }
+        }
+        return true
+    }
+}
+
+// compute count() [as n], sum(f) [as x], avg(f), min(f), max(f), count_distinct(f)
+fn parse_aggs(c *Cmd, l *json.Lex) bool {
+    unsafe {
+        let p = (*c).plan
+        if (*c).aggs == null { (*c).aggs = vec.new64(10) }
+        while true {
+            let f = 0
+            if kw(l, "count_distinct") or kw(l, "distinct") { f = A_DISTINCT() }
+            if f == 0 and kw(l, "count") { f = A_COUNT() }
+            if f == 0 and kw(l, "sum") { f = A_SUM() }
+            if f == 0 and (kw(l, "avg") or kw(l, "mean")) { f = A_AVG() }
+            if f == 0 and kw(l, "min") { f = A_MIN() }
+            if f == 0 and kw(l, "max") { f = A_MAX() }
+            if f == 0 { return error(c, l, "expected count(), sum(f), avg(f), min(f), max(f) or count_distinct(f)") }
+            if not sym(l, "(") { return error(c, l, "expected '(' after the function name") }
+            let foff = 0
+            let fl = 0
+            if not sym(l, "*") {
+                let fs: i64 = 0
+                fl = ident(l, &fs)
+                if fl > 0 {
+                    foff = buf.len((*p).arena)
+                    buf.bytes((*p).arena, (*l).p + fs, fl)
+                }
+            }
+            if not sym(l, ")") { return error(c, l, "expected ')'") }
+            if fl == 0 and f != A_COUNT() { return error(c, l, "this function needs a field, e.g. avg(age)") }
+            // ชื่อผลลัพธ์: as alias หรือ <func>_<field>
+            let aoff = buf.len((*p).arena)
+            if kw(l, "as") {
+                let as_: i64 = 0
+                let al = ident(l, &as_)
+                if al == 0 { return error(c, l, "expected a name after 'as'") }
+                buf.bytes((*p).arena, (*l).p + as_, al)
+            } else {
+                if f == A_COUNT() { buf.text((*p).arena, "count") }
+                if f == A_SUM() { buf.text((*p).arena, "sum") }
+                if f == A_AVG() { buf.text((*p).arena, "avg") }
+                if f == A_MIN() { buf.text((*p).arena, "min") }
+                if f == A_MAX() { buf.text((*p).arena, "max") }
+                if f == A_DISTINCT() { buf.text((*p).arena, "distinct") }
+                if fl > 0 {
+                    buf.byte((*p).arena, 95)
+                    let ar = buf.ptr((*p).arena)
+                    for k in 0..fl {
+                        let ch = ar[foff + k] as i64
+                        if ch == 46 { buf.byte((*p).arena, 95) } else { buf.byte((*p).arena, ch) }
+                    }
+                }
+            }
+            vec.push64((*c).aggs, f)
+            vec.push64((*c).aggs, foff)
+            vec.push64((*c).aggs, fl)
+            vec.push64((*c).aggs, aoff)
+            vec.push64((*c).aggs, buf.len((*p).arena) - aoff)
+            if not sym(l, ",") { break }
+        }
         return true
     }
 }
@@ -720,6 +828,23 @@ fn parse_inner(c *Cmd, l *json.Lex) bool {
             (*c).kind = COUNT()
             if not coll_name(c, l) { return false }
             return parse_clauses(c, l)
+        }
+        if kw(l, "aggregate") or kw(l, "agg") {
+            (*c).kind = AGGREGATE()
+            if not coll_name(c, l) { return false }
+            if not parse_clauses(c, l) { return false }
+            if (*c).aggs == null {
+                // ไม่ระบุ compute → นับจำนวน
+                (*c).aggs = vec.new64(5)
+                let p = (*c).plan
+                vec.push64((*c).aggs, A_COUNT())
+                vec.push64((*c).aggs, 0)
+                vec.push64((*c).aggs, 0)
+                vec.push64((*c).aggs, buf.len((*p).arena))
+                vec.push64((*c).aggs, 5)
+                buf.text((*p).arena, "count")
+            }
+            return true
         }
         if kw(l, "stats") {
             (*c).kind = STATS()

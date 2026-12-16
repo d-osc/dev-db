@@ -20,6 +20,9 @@ READ
   count users by city                                           -> group counts (largest first)
   stats users age where city = "BKK"                            -> count/sum/min/max/avg
   search users "fast database" where city = "BKK" limit 5    -> full-text, ranked, any language
+  aggregate users where age >= 18 group by city, vip compute count() as n, avg(age), sum(spend),
+            min(age), max(age), count_distinct(email) having n > 10 order by n desc limit 10
+                                     -> one doc per group; names default to func_field (avg_age)
 
 CONDITIONS (after where)
   =  ==  !=  <>  >  >=  <  <=      age >= 18      name = "Ann"     price < 9.5

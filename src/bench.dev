@@ -272,6 +272,8 @@ fn engine(rows i64, threads i64) i64 {
         timed(db, "count users where name contains \"chai\"", 20, out)
         timed(db, "count users where email prefix \"user99\"", 20, out)
         timed(db, "count users by city", 10, out)
+        timed(db, "aggregate users group by city compute count() as n, avg(age), max(score) order by n desc", 10, out)
+        timed(db, "aggregate users where active = true group by city, age compute count() as n having n > 900 order by n desc limit 5", 5, out)
         timed(db, "stats users score where active = true", 10, out)
         timed(db, "search users \"coffee travel\" limit 10", 20, out)
         timed(db, "search users \"ฐานข้อมูล ทะเล\" limit 10", 20, out)
