@@ -95,6 +95,10 @@ LARGER THAN RAM
   devdb serve --paged DIR      large column arrays live in memory-mapped scratch files in DIR;
                                the OS keeps hot data in RAM and pages the rest to disk. ping shows paged_mb.
 
+PARALLEL QUERIES
+  devdb serve --query-threads 4   threads that split one large scan, dictionary match or order-by top-k
+                                  (0 = one thread per query); a busy pool falls back to one thread
+
 TLS
   server: devdb serve --tls-cert cert.pem --tls-key key.pem          (Linux, OpenSSL)
           devdb serve --tls-pfx server.pfx --tls-pass <password>     (Windows, SChannel)

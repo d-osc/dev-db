@@ -151,8 +151,18 @@ query ที่ต้อง scan ข้อมูลบนดิสก์จะ�
 
 - **ขนาดต่อ shard**: เอกสารแบบใน `devdb bench` ใช้ RAM ราว 460 B ต่อเอกสาร (1 ล้านเอกสาร ≈ 460 MB) เครื่อง RAM 256 GB
   จึงรับได้ราว 400 ล้านเอกสาร ลองวัดกับข้อมูลจริงด้วย `ping` (`docs`) และหน่วยความจำของ process
-- **หลาย shard ต่อเครื่อง**: query หนึ่งคำสั่งใน shard ใช้ CPU core เดียว การรันหลาย shard บนเครื่องที่มีหลาย core
-  (เช่น 1 shard ต่อ 2–4 core) ทำให้ query เดียวใช้ทุก core พร้อมกัน
+- **query ขนานภายใน shard**: `--query-threads N` (ค่าเริ่มต้น 4, `0` = ปิด) แบ่ง scan ขนาดใหญ่ (ตั้งแต่ราว 260,000 แถว),
+  การเทียบ `contains` / `prefix` / ช่วงของสตริงกับ dictionary และการเรียง `order by ... limit` ให้หลาย thread ช่วยกัน
+  ถ้า thread ทุกตัวกำลังช่วย query อื่นอยู่ query ใหม่จะทำเองทั้งหมด จึงไม่เสีย throughput ตอนมีผู้ใช้พร้อมกันมาก
+  ส่วน aggregate และการให้คะแนน search ยังใช้ thread เดียว จึงยังควรรันหลาย shard ต่อเครื่องสำหรับงานเหล่านั้น
+
+  | query (1 ล้านเอกสาร, Windows) | thread เดียว | `--query-threads 8` |
+  | --- | ---: | ---: |
+  | `count users where age > 30` | 0.44 ms | 0.26 ms |
+  | `find users where age > 70 order by score desc limit 10` | 2.3 ms | 1.1 ms |
+  | `count users where name contains "chai"` | 3.9 ms | 2.2 ms |
+  | `count users where email prefix "user99"` | 4.1 ms | 2.4 ms |
+  | query ผสม 8 client พร้อมกัน | 17,200 q/s | 18,600 q/s |
 - **เริ่มระบบเร็ว**: server เขียน checkpoint แบบ binary (`devdb-<id>.ckpt`) เองทุกครั้งที่ WAL โตเกิน `--checkpoint-mb`
   (ค่าเริ่มต้น 256 MB, `0` = ปิด) ตอนเริ่ม server จะโหลด checkpoint ด้วยความเร็วอ่านดิสก์ แล้ว replay เฉพาะคำสั่งหลังจากนั้น
   **checkpoint ไม่หยุดการเขียน**: ข้อมูลถูกคัดลอกทีละก้อนเล็ก ๆ และแถวที่ถูกแก้ระหว่างนั้นถูกบันทึกแยก (copy-on-write ระดับแถว)
@@ -278,7 +288,7 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 python tests\run_all.py     # รันทุกชุด
 ```
 
-ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 386 เคส) และผ่านครบทั้งบน Windows และ Linux:
+ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 410 เคส) และผ่านครบทั้งบน Windows และ Linux:
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
@@ -293,6 +303,7 @@ python tests\run_all.py     # รันทุกชุด
 | `test_paged.py` | 16 | `--paged` ได้ผลเท่ากับแบบ RAM, drop คืนพื้นที่, กู้จาก WAL, ลบไฟล์เมื่อปิด |
 | `test_checkpoint.py` | 53 | compact → restart ได้คำตอบเหมือนเดิม (RAM และ `--paged`), checkpoint หาย, checkpoint อัตโนมัติ, replica ต่อข้าม checkpoint ของ leader |
 | `test_ckpt_live.py` | 36 | checkpoint และ compact ขณะ 4 client เขียนต่อเนื่อง: การเขียนไม่หยุดรอนาน, index ถูกต้องเท่ากับ compact ตอนเงียบ, restart ได้สถานะเดิมทุกอย่าง |
+| `test_parallel.py` | 24 | `--query-threads 8` ได้คำตอบเท่ากับ thread เดียวทุกคำสั่ง (400,000 เอกสาร) รวม 12 client ใช้ pool พร้อมกัน |
 | `test_router.py` | 54 | router 3 shard เทียบกับเครื่องเดียว: find/count/search/stats/aggregate/SQL, id, upsert, watch, auth, shard ล่ม, เพิ่ม shard |
 | `test_mcp.py` | 10 | MCP protocol แบบเดียวกับที่ agent ใช้ |
 
@@ -303,7 +314,8 @@ python tests\run_all.py     # รันทุกชุด
 | `src/main.dev` | CLI: `serve`, `router`, `shell`, `bench`, `load`, `mcp`, `restore` |
 | `src/server.dev` | network: accept, workers (WSAPoll), TCP line protocol, HTTP, SSE |
 | `src/exec.dev` | catalog, รันคำสั่ง, realtime watch, WAL, compact |
-| `src/engine.dev` | filter (bitmap / posting), sort, full-text search |
+| `src/engine.dev` | filter (bitmap / posting), sort, full-text search, scan แบบขนาน |
+| `src/par.dev` | pool ของ thread สำหรับ query ขนานภายใน shard (`--query-threads`) |
 | `src/query.dev` `sql.dev` | parser ของ DQL และตัวแปล SQL → DQL |
 | `src/index.dev` | sorted index ของตัวเลข (main ที่เรียงแล้ว + delta) |
 | `src/page.dev` | หน่วยความจำบนไฟล์ที่ map (`--paged`) |

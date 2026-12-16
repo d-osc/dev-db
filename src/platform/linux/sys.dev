@@ -38,6 +38,10 @@ extern fn ftruncate(fd i32, size i64) i32
 extern fn mmap(addr *void, len usize, prot i32, flags i32, fd i32, off i64) *void
 extern fn munmap(addr *void, len usize) i32
 extern fn posix_fallocate(fd i32, off i64, len i64) i32
+extern fn sem_init(s *void, shared i32, value u32) i32
+extern fn sem_post(s *void) i32
+extern fn sem_wait(s *void) i32
+extern fn sched_yield() i32
 extern fn lseek(fd i32, off i64, whence i32) i64
 extern fn sys_unlink(path *u8) i32
 extern fn sys_mkdir(path *u8, mode u32) i32
@@ -518,3 +522,30 @@ fn map_new(path *u8, n i64, handle *i64) *u8 {
 fn map_free(p *u8, n i64, handle i64) {
     unsafe { munmap(p as *void, n as usize) }
 }
+
+// ---------- semaphore (ปลุก thread ของ query pool) ----------
+// sem_t ของ glibc ขนาด 32 ไบต์ (x86-64 และ ARM64) — จอง 64 ไบต์ที่ align แล้ว
+
+fn sem_make() *u8 {
+    unsafe {
+        let p = zalloc(64)
+        if sem_init(p as *void, 0 as i32, 0 as u32) != (0 as i32) { die("devdb: cannot create a semaphore") }
+        return p
+    }
+}
+
+fn sem_signal(s *u8, count i64) {
+    unsafe {
+        for i in 0..count { sem_post(s as *void) }
+    }
+}
+
+fn sem_block(s *u8) {
+    unsafe {
+        // EINTR: ลองใหม่
+        while sem_wait(s as *void) != (0 as i32) { }
+    }
+}
+
+// ให้ thread อื่นได้ใช้ CPU
+fn yield_now() { unsafe { sched_yield() } }

@@ -20,7 +20,8 @@ use conn
 use help
 use sql
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64; cklk *u8; ckpause i64 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64; cklk *u8; ckpause i64; qpool i64 }
+// qpool = pool ของ thread สำหรับ scan แบบขนาน (engine.pool_start) 0 = ปิด
 // cklk = ให้ checkpoint/compact ทำทีละครั้ง · ckpause = เวลาที่การเขียนต้องรอใน checkpoint ล่าสุด (µs)
 // wbase = lsn ที่ต้นไฟล์ WAL ปัจจุบัน · wbytes = ไบต์ที่เขียนลง WAL หลัง checkpoint ล่าสุด
 // ckmb = ทำ checkpoint อัตโนมัติเมื่อ wbytes เกินกี่ MB (0 = ปิด) · ckid = checkpoint ที่ WAL ปัจจุบันอ้างถึง · cks = จำนวนครั้งที่ทำอัตโนมัติ
@@ -32,8 +33,8 @@ struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; 
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(288) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0, sys.lock_new(), 0)
+        let d = sys.alloc(296) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0, sys.lock_new(), 0, 0)
         return d
     }
 }
@@ -721,7 +722,7 @@ fn cmd_find(db *DB, cmd *query.Cmd, out *buf.Buf) {
         let rows = null as *vec.V64
         if (*cmd).ofn > 0 {
             let ci = field_index(cmd, c, (*cmd).ofoff, (*cmd).ofn)
-            rows = engine.sorted(c, ci, (*cmd).desc != 0, bits, total, (*cmd).offset, limit)
+            rows = engine.sorted_p((*db).qpool, c, ci, (*cmd).desc != 0, bits, total, (*cmd).offset, limit)
         } else {
             rows = engine.rows_of(bits, n, (*cmd).offset, limit)
         }
@@ -3371,7 +3372,9 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             n = buf.len(dql)
         }
         let cmd = query.cmd_make(p, n)
-        if not query.parse(cmd) {
+        let parsed = query.parse(cmd)
+        (*(*cmd).plan).pool = (*db).qpool
+        if not parsed {
             fail(out, "syntax error")
             buf.text(out, ",\"detail\":")
             buf.jstr(out, buf.ptr((*cmd).err), buf.len((*cmd).err))

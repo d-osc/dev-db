@@ -17,6 +17,7 @@ use repl
 use stream
 use page
 use router
+use engine
 use "tls/tls"
 
 fn VERSION() str { return "0.1.0" }
@@ -118,6 +119,7 @@ fn usage() {
         sys.out("  devdb serve  [--port 7070] [--host 127.0.0.1] [--data ./data] [--workers 8]\n")
         sys.out("               [--paged DIR]  keep large column arrays in memory-mapped files in DIR so data can exceed RAM\n")
         sys.out("               [--checkpoint-mb 256]  write a checkpoint when the WAL grows by this much (0 = only on compact)\n")
+        sys.out("               [--query-threads 4]   extra threads that split one large scan (0 = one thread per query)\n")
         sys.out("               [--sync interval|always|off] [--memory] [--token T] [--read-token R]\n")
         sys.out("               [--replica-of host:port] [--leader-token T]   read-only replica\n")
         sys.out("               [--tls-cert cert.pem --tls-key key.pem]  (Windows: --tls-pfx file.pfx --tls-pass pw)\n")
@@ -125,7 +127,7 @@ fn usage() {
         sys.out("  devdb shell  [--port 7070] [--host 127.0.0.1]     interactive / pipe commands\n")
         sys.out("  devdb router --shards host:port,host:port,... [--port 7070] [--shard-token T] [--shard-tls]\n")
         sys.out("               one endpoint over several servers: inserts are spread, reads fan out and merge\n")
-        sys.out("  devdb bench  [--rows 1000000] [--threads 8] [--paged DIR]   in-process engine benchmark\n")
+        sys.out("  devdb bench  [--rows 1000000] [--threads 8] [--paged DIR] [--query-threads 4]   in-process engine benchmark\n")
         sys.out("  devdb load   [--port 7070] [--clients 64] [--seconds 5] [--query \"find ...\"]\n")
         sys.out("  devdb mcp    [--port 7070] [--host 127.0.0.1]     MCP stdio server for AI agents\n")
         sys.out("  devdb restore <backup-file> [--data ./data] [--force]   (server stopped)\n")
@@ -146,6 +148,8 @@ fn cmd_serve(o *Opts) i32 {
         if pgi >= 0 { (*db).pg = page.make(arg_ptr(o, pgi), arg_len(o, pgi)) }
         // checkpoint อัตโนมัติเมื่อ WAL หลัง checkpoint ล่าสุดเกิน N MB (0 = ปิด)
         (*db).ckmb = opt_int(o, "--checkpoint-mb", 256)
+        // thread ที่ช่วยรัน scan ขนาดใหญ่ของ query เดียวพร้อมกัน (0 = ปิด)
+        if not arg_eq(o, 1, "router") { (*db).qpool = engine.pool_start(opt_int(o, "--query-threads", 4)) }
         let si = opt(o, "--sync")
         if si >= 0 {
             if arg_eq(o, si, "always") { (*db).sync = 2 }
@@ -459,7 +463,7 @@ fn main() i32 {
             let bpg = null as *page.Pager
             let bpi = opt(o, "--paged")
             if bpi >= 0 { bpg = page.make(arg_ptr(o, bpi), arg_len(o, bpi)) }
-            return bench.engine(opt_int(o, "--rows", 1000000), opt_int(o, "--threads", 8), bpg) as i32
+            return bench.engine(opt_int(o, "--rows", 1000000), opt_int(o, "--threads", 8), bpg, opt_int(o, "--query-threads", 4)) as i32
         }
         if arg_eq(o, 1, "load") {
             let qi = opt(o, "--query")

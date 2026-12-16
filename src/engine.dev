@@ -14,6 +14,7 @@ use strmap
 use json
 use text
 use store
+use par
 use query
 use index
 
@@ -224,11 +225,11 @@ fn bits_fill(a *u64, n i64) {
 }
 
 // scan: tag == t (หรือ t2) และ val == x
-fn scan_tag_val(tag *u8, val *i64, n i64, t i64, x i64, out *u64) {
+fn scan_tag_val(tag *u8, val *i64, n i64, t i64, x i64, out *u64, w0 i64, w1 i64) {
     unsafe {
         let nw = vec.words(n)
         let tt = t as u8
-        for w in 0..nw {
+        for w in w0..w1 {
             let base = w * 64
             let lim = n - base
             if lim > 64 { lim = 64 }
@@ -244,10 +245,10 @@ fn scan_tag_val(tag *u8, val *i64, n i64, t i64, x i64, out *u64) {
 }
 
 // scan ตาม tag อย่างเดียว: mode 0 = tag==0 (missing), 1 = tag<=1 (null/missing), 2 = tag!=0 (exists)
-fn scan_tag(tag *u8, n i64, mode i64, out *u64) {
+fn scan_tag(tag *u8, n i64, mode i64, out *u64, w0 i64, w1 i64) {
     unsafe {
         let nw = vec.words(n)
-        for w in 0..nw {
+        for w in w0..w1 {
             let base = w * 64
             let lim = n - base
             if lim > 64 { lim = 64 }
@@ -267,7 +268,7 @@ fn scan_tag(tag *u8, n i64, mode i64, out *u64) {
 
 // scan ตัวเลข: ยอมรับผลลัพธ์ตาม mask (lt=1, eq=2, gt=4)
 // แยก loop ตามว่าคอลัมน์มีแต่ int, มีแต่ float หรือปนกัน — loop ที่พบบ่อย (int ล้วน) อ่านแค่ tag + val
-fn scan_num(col *store.Col, n i64, lit_int bool, xi i64, xf f64, mask i64, out *u64) {
+fn scan_num(col *store.Col, n i64, lit_int bool, xi i64, xf f64, mask i64, out *u64, w0 i64, w1 i64) {
     unsafe {
         let tag = (*col).tag
         let val = (*col).val
@@ -283,7 +284,7 @@ fn scan_num(col *store.Col, n i64, lit_int bool, xi i64, xf f64, mask i64, out *
         let tflt = json.FLOAT() as u8
         let xfi = xf
         if lit_int { xfi = xi as f64 }
-        for w in 0..nw {
+        for w in w0..w1 {
             let base = w * 64
             let lim = n - base
             if lim > 64 { lim = 64 }
@@ -332,12 +333,12 @@ fn scan_num(col *store.Col, n i64, lit_int bool, xi i64, xf f64, mask i64, out *
 }
 
 // scan: tag อยู่ใน {t1,t2} และ val (dictionary id) อยู่ใน dict bitmap
-fn scan_dict(tag *u8, val *i64, n i64, t1 i64, t2 i64, dbits *u64, out *u64) {
+fn scan_dict(tag *u8, val *i64, n i64, t1 i64, t2 i64, dbits *u64, out *u64, w0 i64, w1 i64) {
     unsafe {
         let nw = vec.words(n)
         let a = t1 as u8
         let b = t2 as u8
-        for w in 0..nw {
+        for w in w0..w1 {
             let base = w * 64
             let lim = n - base
             if lim > 64 { lim = 64 }
@@ -357,6 +358,167 @@ fn scan_dict(tag *u8, val *i64, n i64, t1 i64, t2 i64, dbits *u64, out *u64) {
     }
 }
 
+// ---------- scan แบบขนาน ----------
+// scan ที่ใหญ่ตั้งแต่ PAR_MIN_WORDS() word (262,144 แถว) แบ่งเป็นช่วง word ให้ thread ใน pool ช่วยกันทำ
+// แต่ละช่วงเขียนเฉพาะ word ของตัวเองใน out จึงไม่ต้อง lock
+
+fn PAR_MIN_WORDS() i64 { return 4096 }
+
+fn K_TAGVAL() i64 { return 1 }
+fn K_TAG() i64 { return 2 }
+fn K_NUM() i64 { return 3 }
+fn K_DICT() i64 { return 4 }
+fn K_DICTBITS() i64 { return 5 }
+fn K_TOPK() i64 { return 6 }
+
+// a: 0 tag 1 val 2 n 3 t/mode/t1 4 x/t2 5 out 6 col 7 lit_int 8 xi 9 mask 10 dbits 11 nw · f: 0 xf
+fn run_part(j *par.Job, k i64) {
+    unsafe {
+        let a = (*j).a
+        let nw = a[11]
+        let w0 = k * nw / (*j).parts
+        let w1 = (k + 1) * nw / (*j).parts
+        let kind = (*j).kind
+        let out = a[5] as *u64
+        if kind == K_TAGVAL() { scan_tag_val(a[0] as *u8, a[1] as *i64, a[2], a[3], a[4], out, w0, w1) }
+        if kind == K_TAG() { scan_tag(a[0] as *u8, a[2], a[3], out, w0, w1) }
+        if kind == K_NUM() { scan_num(a[6] as *store.Col, a[2], a[7] != 0, a[8], (*j).f[0], a[9], out, w0, w1) }
+        if kind == K_DICT() { scan_dict(a[0] as *u8, a[1] as *i64, a[2], a[3], a[4], a[10] as *u64, out, w0, w1) }
+        if kind == K_DICTBITS() { dict_bits_range(a[0] as *query.Plan, a[1], a[6] as *store.Col, out, w0 * 64, w1 * 64) }
+        if kind == K_TOPK() {
+            // part k: ช่วงแถว [i0, i1) → คีย์ + top-k ของตัวเองลง idx + k*want
+            let m = a[2]
+            let i0 = k * m / (*j).parts
+            let i1 = (k + 1) * m / (*j).parts
+            let ks = a[6] as *SortKeys
+            sort_keys(ks, a[1] as *i64, i0, i1)
+            let want = a[3]
+            let idx = (a[10] as *i64) + k * want
+            (a[5] as *i64)[k] = topk(ks, a[1] as *i64, i0, i1, want, idx)
+        }
+    }
+}
+
+fn pool_worker(pp i64) i64 {
+    unsafe {
+        let pl = pp as *par.Pool
+        while true {
+            let jp: i64 = 0
+            let k = par.next_any(pl, &jp)
+            run_part(jp as *par.Job, k)
+            par.done(pl, jp as *par.Job)
+        }
+        return 0
+    }
+}
+
+// สร้าง pool ของ thread n ตัว (คืน 0 ถ้า n < 1)
+fn pool_start(n i64) i64 {
+    unsafe {
+        if n < 1 { return 0 }
+        let pl = par.make(n)
+        let pp = pl as i64
+        for i in 0..n {
+            let t = spawn(fn() i64 { return pool_worker(pp) })
+        }
+        return pp
+    }
+}
+
+// รันงาน: ถ้าไม่มี pool หรือเล็กกว่า minw word ทำเองทั้งก้อน
+fn par_run(pool i64, j *par.Job, minw i64) {
+    unsafe {
+        let nw = (*j).a[11]
+        let pl = pool as *par.Pool
+        if pl == null or nw < minw or par.busy(pl) {
+            (*j).parts = 1
+            run_part(j, 0)
+            return
+        }
+        // ราว minw/4 word ต่อ part แต่ไม่เกินสองเท่าของจำนวน thread ที่ช่วยได้
+        let parts = nw / (minw / 4)
+        if parts < 2 { parts = 2 }
+        let mx = (par.threads(pl) + 1) * 2
+        if parts > mx { parts = mx }
+        // ไม่เกิน 64 part (buffer ของ top-k จองไว้ 64 ช่วง)
+        if parts > 64 { parts = 64 }
+        (*j).parts = parts
+        (*j).left = parts
+        par.submit(pl, j)
+        while true {
+            let k = par.take(pl, j)
+            if k < 0 { break }
+            run_part(j, k)
+            par.done(pl, j)
+        }
+        par.wait(pl, j)
+    }
+}
+
+fn pscan_tag_val(p *query.Plan, tag *u8, val *i64, n i64, t i64, x i64, out *u64) {
+    unsafe {
+        let j = par.job_make(K_TAGVAL(), 1)
+        let a = (*j).a
+        a[0] = tag as i64
+        a[1] = val as i64
+        a[2] = n
+        a[3] = t
+        a[4] = x
+        a[5] = out as i64
+        a[11] = vec.words(n)
+        par_run((*p).pool, j, PAR_MIN_WORDS())
+        par.job_free(j)
+    }
+}
+
+fn pscan_tag(p *query.Plan, tag *u8, n i64, mode i64, out *u64) {
+    unsafe {
+        let j = par.job_make(K_TAG(), 1)
+        let a = (*j).a
+        a[0] = tag as i64
+        a[2] = n
+        a[3] = mode
+        a[5] = out as i64
+        a[11] = vec.words(n)
+        par_run((*p).pool, j, PAR_MIN_WORDS())
+        par.job_free(j)
+    }
+}
+
+fn pscan_num(p *query.Plan, col *store.Col, n i64, lit_int bool, xi i64, xf f64, mask i64, out *u64) {
+    unsafe {
+        let j = par.job_make(K_NUM(), 1)
+        let a = (*j).a
+        a[2] = n
+        a[5] = out as i64
+        a[6] = col as i64
+        if lit_int { a[7] = 1 }
+        a[8] = xi
+        a[9] = mask
+        a[11] = vec.words(n)
+        (*j).f[0] = xf
+        par_run((*p).pool, j, PAR_MIN_WORDS())
+        par.job_free(j)
+    }
+}
+
+fn pscan_dict(p *query.Plan, tag *u8, val *i64, n i64, t1 i64, t2 i64, dbits *u64, out *u64) {
+    unsafe {
+        let j = par.job_make(K_DICT(), 1)
+        let a = (*j).a
+        a[0] = tag as i64
+        a[1] = val as i64
+        a[2] = n
+        a[3] = t1
+        a[4] = t2
+        a[5] = out as i64
+        a[10] = dbits as i64
+        a[11] = vec.words(n)
+        par_run((*p).pool, j, PAR_MIN_WORDS())
+        par.job_free(j)
+    }
+}
+
 fn op_mask(op i64) i64 {
     unsafe {
         if op == query.EQ() { return 2 }
@@ -369,32 +531,53 @@ fn op_mask(op i64) i64 {
 }
 
 // ทดสอบทุกค่าใน dictionary ของคอลัมน์ ได้ bitmap ของ id ที่ผ่าน
-fn dict_bits(p *query.Plan, nd i64, col *store.Col) *u64 {
+// ทดสอบค่าใน dictionary ช่วง id [a, b) ลง bitmap out (แต่ละช่วงเขียน word ของตัวเองเท่านั้น)
+fn dict_bits_range(p *query.Plan, nd i64, col *store.Col, out *u64, a i64, b i64) {
     unsafe {
         let d = (*col).dict
         let cnt = strmap.count(d)
-        let out = vec.bits_new(cnt)
+        let e = b
+        if e > cnt { e = cnt }
         let op = query.nget(p, nd, query.S_CMP())
         let sp = query.arena(p) + query.nget(p, nd, query.S_SOFF())
         let sn = query.nget(p, nd, query.S_SLEN())
-        for id in 0..cnt {
-            let a = strmap.at(d, id)
-            let an = strmap.size(d, id)
+        let id = a
+        while id < e {
+            let s1 = strmap.at(d, id)
+            let n1 = strmap.size(d, id)
             let hit = false
             if op == query.CONTAINS() {
-                hit = text.contains_ci(a, an, sp, sn)
+                hit = text.contains_ci(s1, n1, sp, sn)
             } else if op == query.PREFIX() {
-                hit = text.prefix_ci(a, an, sp, sn)
+                hit = text.prefix_ci(s1, n1, sp, sn)
             } else {
-                hit = accept(op, text.compare(a, an, sp, sn))
+                hit = accept(op, text.compare(s1, n1, sp, sn))
             }
             if hit { vec.bit_set(out, id) }
+            id += 1
         }
+    }
+}
+
+// ทดสอบทุกค่าใน dictionary ของคอลัมน์ ได้ bitmap ของ id ที่ผ่าน (dictionary ใหญ่ทำแบบขนาน)
+fn dict_bits(p *query.Plan, nd i64, col *store.Col) *u64 {
+    unsafe {
+        let cnt = strmap.count((*col).dict)
+        let out = vec.bits_new(cnt)
+        let j = par.job_make(K_DICTBITS(), 1)
+        let a = (*j).a
+        a[0] = p as i64
+        a[1] = nd
+        a[5] = out as i64
+        a[6] = col as i64
+        a[11] = vec.words(cnt)
+        // การเทียบสตริงแพงกว่า scan ตัวเลข จึงเริ่มขนานที่ 16,384 ค่า
+        par_run((*p).pool, j, 256)
+        par.job_free(j)
         return out
     }
 }
 
-// leaf + สมาชิกของ array: field = value ตรงกับแถวที่ field เป็น array ที่มี value ด้วย
 fn leaf_bits(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
     unsafe {
         let out = leaf_bits_base(p, c, nd, n)
@@ -410,7 +593,7 @@ fn leaf_bits(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
             if array_has(p, nd, strmap.at(d, id), strmap.size(d, id)) { vec.bit_set(db, id) }
         }
         let tmp = vec.bits_new(n)
-        scan_dict((*col).tag, (*col).val, n, json.RAW(), json.RAW(), db, tmp)
+        pscan_dict(p, (*col).tag, (*col).val, n, json.RAW(), json.RAW(), db, tmp)
         bits_or(out, tmp, vec.words(n))
         sys.release(tmp as *u8)
         sys.release(db as *u8)
@@ -450,11 +633,11 @@ fn leaf_bits_base(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
             let tag = (*col).tag
             let val = (*col).val
             if op == query.EXISTS() {
-                scan_tag(tag, n, 2, out)
+                pscan_tag(p, tag, n, 2, out)
                 return out
             }
             if op == query.MISSINGOP() {
-                scan_tag(tag, n, 0, out)
+                pscan_tag(p, tag, n, 0, out)
                 return out
             }
             let cop = query.nget(p, nd, query.S_CMP())
@@ -462,9 +645,9 @@ fn leaf_bits_base(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
             if cop == query.CONTAINS() or cop == query.PREFIX() or (kind == json.STR() and cop != query.EQ()) {
                 let db = dict_bits(p, nd, col)
                 if cop == query.CONTAINS() {
-                    scan_dict(tag, val, n, json.STR(), json.RAW(), db, out)
+                    pscan_dict(p, tag, val, n, json.STR(), json.RAW(), db, out)
                 } else {
-                    scan_dict(tag, val, n, json.STR(), json.STR(), db, out)
+                    pscan_dict(p, tag, val, n, json.STR(), json.STR(), db, out)
                 }
                 sys.release(db as *u8)
                 return out
@@ -483,16 +666,16 @@ fn leaf_bits_base(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
                         if r < n and tag[r] == (5 as u8) and val[r] == id { vec.bit_set(out, r) }
                     }
                 } else {
-                    scan_tag_val(tag, val, n, json.STR(), id, out)
+                    pscan_tag_val(p, tag, val, n, json.STR(), id, out)
                 }
                 return out
             }
             if kind == json.NULL() {
-                if cop == query.EQ() { scan_tag(tag, n, 1, out) }
+                if cop == query.EQ() { pscan_tag(p, tag, n, 1, out) }
                 return out
             }
             if kind == json.BOOL() {
-                if cop == query.EQ() { scan_tag_val(tag, val, n, json.BOOL(), query.nget(p, nd, query.S_IV()), out) }
+                if cop == query.EQ() { pscan_tag_val(p, tag, val, n, json.BOOL(), query.nget(p, nd, query.S_IV()), out) }
                 return out
             }
             let est = idx_estimate(p, c, nd)
@@ -501,7 +684,7 @@ fn leaf_bits_base(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
                 return out
             }
             let lit_int = kind == json.INT()
-            scan_num(col, n, lit_int, query.nget(p, nd, query.S_IV()), query.lit_float(p, nd), op_mask(cop), out)
+            pscan_num(p, col, n, lit_int, query.nget(p, nd, query.S_IV()), query.lit_float(p, nd), op_mask(cop), out)
             return out
         }
     }
@@ -811,19 +994,12 @@ fn msort(k *SortKeys, rows *i64, idx *i64, tmp *i64, lo i64, hi i64) {
 
 // เรียงแถวตามคอลัมน์ ci แล้วคืนช่วง [skip, skip+take)
 // ถ้า skip+take เล็ก ใช้ top-k (insertion ลง buffer ขนาด k) แทนการเรียงทั้งหมด
-fn sorted(c *store.Coll, ci i64, desc bool, bits *u64, total i64, skip i64, take i64) *vec.V64 {
+// คีย์เรียงของแถว rows[i0..i1)
+fn sort_keys(k *SortKeys, rows *i64, i0 i64, i1 i64) {
     unsafe {
-        if ci >= 0 and store.has_index(c, ci) and total >= 256 and (skip + take) * 8 <= total {
-            let via = sorted_by_index(c, ci, desc, bits, skip, take)
-            if via != null { return via }
-        }
-        let n = (*c).n
-        let all = rows_of(bits, n, 0, total)
-        let m = vec.len64(all)
-        let rows = vec.data64(all)
-        let k = sys.alloc(48) as *SortKeys
-        *k = SortKeys(sys.alloc(m * 8 + 8) as *i64, sys.alloc(m * 8 + 8) as *f64, sys.alloc(m * 8 + 8) as *i64, c, ci, desc)
-        for i in 0..m {
+        let c = (*k).c
+        let ci = (*k).ci
+        for i in i0..i1 {
             let r = rows[i]
             let t = 0
             if ci == -2 {
@@ -837,31 +1013,106 @@ fn sorted(c *store.Coll, ci i64, desc bool, bits *u64, total i64, skip i64, take
             }
             (*k).cls[i] = sort_class(t)
         }
+    }
+}
+
+// top-want ของ i ใน [i0, i1) เรียงแล้วลง idx คืนจำนวน
+fn topk(k *SortKeys, rows *i64, i0 i64, i1 i64, want i64, idx *i64) i64 {
+    unsafe {
+        let cnt = 0
+        for i in i0..i1 {
+            if cnt < want {
+                let j = cnt - 1
+                while j >= 0 and key_cmp(k, rows, idx[j], i) > 0 {
+                    idx[j + 1] = idx[j]
+                    j -= 1
+                }
+                idx[j + 1] = i
+                cnt += 1
+            } else if want > 0 and key_cmp(k, rows, idx[cnt - 1], i) > 0 {
+                let j = cnt - 2
+                while j >= 0 and key_cmp(k, rows, idx[j], i) > 0 {
+                    idx[j + 1] = idx[j]
+                    j -= 1
+                }
+                idx[j + 1] = i
+            }
+        }
+        return cnt
+    }
+}
+
+fn sorted(c *store.Coll, ci i64, desc bool, bits *u64, total i64, skip i64, take i64) *vec.V64 {
+    unsafe { return sorted_p(0, c, ci, desc, bits, total, skip, take) }
+}
+
+// pool != 0: top-k ของผลลัพธ์จำนวนมากแบ่งทำแบบขนาน (แต่ละช่วงหา top-k ของตัวเอง แล้วรวม)
+fn sorted_p(pool i64, c *store.Coll, ci i64, desc bool, bits *u64, total i64, skip i64, take i64) *vec.V64 {
+    unsafe {
+        if ci >= 0 and store.has_index(c, ci) and total >= 256 and (skip + take) * 8 <= total {
+            let via = sorted_by_index(c, ci, desc, bits, skip, take)
+            if via != null { return via }
+        }
+        let n = (*c).n
+        let all = rows_of(bits, n, 0, total)
+        let m = vec.len64(all)
+        let rows = vec.data64(all)
+        let k = sys.alloc(48) as *SortKeys
+        *k = SortKeys(sys.alloc(m * 8 + 8) as *i64, sys.alloc(m * 8 + 8) as *f64, sys.alloc(m * 8 + 8) as *i64, c, ci, desc)
         let want = skip + take
         if want > m { want = m }
         let idx = sys.alloc(m * 8 + 8) as *i64
         let cnt = 0
         if want <= 256 and m > want * 4 {
-            // top-k
-            for i in 0..m {
-                if cnt < want {
-                    let j = cnt - 1
-                    while j >= 0 and key_cmp(k, rows, idx[j], i) > 0 {
-                        idx[j + 1] = idx[j]
-                        j -= 1
-                    }
-                    idx[j + 1] = i
-                    cnt += 1
-                } else if key_cmp(k, rows, idx[cnt - 1], i) > 0 {
-                    let j = cnt - 2
-                    while j >= 0 and key_cmp(k, rows, idx[j], i) > 0 {
-                        idx[j + 1] = idx[j]
-                        j -= 1
-                    }
-                    idx[j + 1] = i
+            // top-k: ช่วงละ thread แล้วรวมผู้ชนะของทุกช่วง
+            let j = par.job_make(K_TOPK(), 1)
+            let a = (*j).a
+            let maxparts = 64
+            let cand = sys.alloc(maxparts * want * 8 + 8) as *i64
+            let cnts = sys.zalloc(maxparts * 8 + 8) as *i64
+            a[1] = rows as i64
+            a[2] = m
+            a[3] = want
+            a[5] = cnts as i64
+            a[6] = k as i64
+            a[10] = cand as i64
+            a[11] = vec.words(m)
+            par_run(pool, j, 1024)
+            let parts = (*j).parts
+            par.job_free(j)
+            // รวม: เรียงผู้ชนะทุกช่วงด้วย top-k อีกรอบ (ผู้สมัครไม่เกิน parts × want)
+            let pool_i = sys.alloc(parts * want * 8 + 8) as *i64
+            let np = 0
+            for q in 0..parts {
+                for x in 0..cnts[q] {
+                    pool_i[np] = cand[q * want + x]
+                    np += 1
                 }
             }
+            for x in 0..np {
+                let i = pool_i[x]
+                if cnt < want {
+                    let jj = cnt - 1
+                    while jj >= 0 and key_cmp(k, rows, idx[jj], i) > 0 {
+                        idx[jj + 1] = idx[jj]
+                        jj -= 1
+                    }
+                    idx[jj + 1] = i
+                    cnt += 1
+                } else if key_cmp(k, rows, idx[cnt - 1], i) > 0 {
+                    let jj = cnt - 2
+                    while jj >= 0 and key_cmp(k, rows, idx[jj], i) > 0 {
+                        idx[jj + 1] = idx[jj]
+                        jj -= 1
+                    }
+                    idx[jj + 1] = i
+                }
+            }
+            sys.release(pool_i as *u8)
+            sys.release(cand as *u8)
+            sys.release(cnts as *u8)
         } else {
+            sort_keys(k, rows, 0, m)
             for i in 0..m { idx[i] = i }
             let tmp = sys.alloc(m * 8 + 8) as *i64
             msort(k, rows, idx, tmp, 0, m)

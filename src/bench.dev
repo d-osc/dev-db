@@ -6,6 +6,7 @@ use exec
 use conn
 use stream
 use page
+use engine
 
 fn rnd(state *i64) i64 {
     unsafe {
@@ -221,16 +222,19 @@ fn reader_thread(db *exec.DB, ms i64, seed i64) i64 {
     }
 }
 
-fn engine(rows i64, threads i64, pg *page.Pager) i64 {
+fn engine(rows i64, threads i64, pg *page.Pager, qthreads i64) i64 {
     unsafe {
         let db = exec.db_make()
         (*db).pg = pg
+        (*db).qpool = engine.pool_start(qthreads)
         let out = buf.make(4096)
         let st: i64 = 88172645463325252
         buf.text(out, "DevDB engine benchmark — ")
         buf.num(out, rows)
         buf.text(out, " documents (in-process, no network, no WAL")
         if pg != null { buf.text(out, ", --paged: columns in memory-mapped files") }
+        buf.text(out, ", query threads: ")
+        buf.num(out, qthreads)
         buf.text(out, ")\n\n")
         sys.stdout_write(buf.ptr(out), buf.len(out))
         buf.clear(out)

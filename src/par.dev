@@ -1,0 +1,132 @@
+// par.dev — pool ของ thread สำหรับรัน query หนึ่งคำสั่งแบบขนาน (--query-threads)
+//
+// งานหนึ่งชิ้น (Job) ถูกแบ่งเป็น parts ช่วงที่ไม่ทับกัน ผู้เรียกใส่งานลงคิวแล้วปลุก thread ใน pool
+// จากนั้นผู้เรียกเองก็หยิบ part มาทำด้วย (จึงไม่มีใครรอเปล่า ถ้า pool ไม่ว่างผู้เรียกจะทำเองทั้งหมด)
+// แล้วรอเฉพาะ part ที่ thread อื่นกำลังทำอยู่ — ตัวงานจริงอยู่ใน engine (run_part) โมดูลนี้ดูแลแค่คิวและการรอ
+use "os/sys"
+use vec
+
+struct Pool { n i64; lock *u8; sem *u8; jobs *vec.V64 }
+
+// a/f = อาร์กิวเมนต์ของงาน (ความหมายขึ้นกับ kind) · next = part ถัดไปที่ยังไม่มีใครหยิบ · left = part ที่ยังไม่เสร็จ
+struct Job { kind i64; parts i64; next i64; left i64; a *i64; f *f64 }
+
+fn make(n i64) *Pool {
+    unsafe {
+        let pl = sys.alloc(32) as *Pool
+        *pl = Pool(n, sys.lock_new(), sys.sem_make(), vec.new64(16))
+        return pl
+    }
+}
+
+fn threads(pl *Pool) i64 { unsafe { return (*pl).n } }
+
+// มีงานรออยู่ในคิวแล้ว (pool ไม่ว่าง): query ใหม่ทำเองทั้งหมดดีกว่าแย่ง thread กัน
+fn busy(pl *Pool) bool {
+    unsafe {
+        sys.rlock((*pl).lock)
+        let b = vec.len64((*pl).jobs) > 0
+        sys.runlock((*pl).lock)
+        return b
+    }
+}
+
+fn job_make(kind i64, parts i64) *Job {
+    unsafe {
+        let j = sys.alloc(48) as *Job
+        *j = Job(kind, parts, 0, parts, sys.zalloc(16 * 8) as *i64, sys.zalloc(4 * 8) as *f64)
+        return j
+    }
+}
+
+fn job_free(j *Job) {
+    unsafe {
+        sys.release((*j).a as *u8)
+        sys.release((*j).f as *u8)
+        sys.release(j as *u8)
+    }
+}
+
+fn unqueue(pl *Pool, j *Job) {
+    unsafe {
+        let jobs = (*pl).jobs
+        for i in 0..vec.len64(jobs) {
+            if vec.get64(jobs, i) == (j as i64) {
+                vec.swap_remove64(jobs, i)
+                return
+            }
+        }
+    }
+}
+
+// ใส่งานลงคิวและปลุก thread ให้ช่วย (ผู้เรียกทำ part เองด้วย จึงปลุกไม่เกิน parts - 1)
+fn submit(pl *Pool, j *Job) {
+    unsafe {
+        sys.wlock((*pl).lock)
+        vec.push64((*pl).jobs, j as i64)
+        sys.wunlock((*pl).lock)
+        let k = (*j).parts - 1
+        if k > (*pl).n { k = (*pl).n }
+        sys.sem_signal((*pl).sem, k)
+    }
+}
+
+// หยิบ part ถัดไปของงาน j (-1 = หมดแล้ว)
+fn take(pl *Pool, j *Job) i64 {
+    unsafe {
+        sys.wlock((*pl).lock)
+        let k = -1
+        if (*j).next < (*j).parts {
+            k = (*j).next
+            (*j).next += 1
+            if (*j).next == (*j).parts { unqueue(pl, j) }
+        }
+        sys.wunlock((*pl).lock)
+        return k
+    }
+}
+
+// thread ใน pool: รอจนมีงาน แล้วหยิบ part หนึ่งชิ้น (งานเขียนลง *jp)
+fn next_any(pl *Pool, jp *i64) i64 {
+    unsafe {
+        while true {
+            sys.sem_block((*pl).sem)
+            sys.wlock((*pl).lock)
+            let jobs = (*pl).jobs
+            let k = -1
+            if vec.len64(jobs) > 0 {
+                let j = vec.get64(jobs, 0) as *Job
+                k = (*j).next
+                (*j).next += 1
+                if (*j).next == (*j).parts { unqueue(pl, j) }
+                *jp = j as i64
+            }
+            sys.wunlock((*pl).lock)
+            if k >= 0 { return k }
+        }
+        return -1
+    }
+}
+
+fn done(pl *Pool, j *Job) {
+    unsafe {
+        sys.wlock((*pl).lock)
+        (*j).left -= 1
+        sys.wunlock((*pl).lock)
+    }
+}
+
+// รอ part ที่ thread อื่นกำลังทำ (สั้น: part ทุกชิ้นขนาดใกล้กัน)
+fn wait(pl *Pool, j *Job) {
+    unsafe {
+        let spins = 0
+        while true {
+            sys.rlock((*pl).lock)
+            let left = (*j).left
+            sys.runlock((*pl).lock)
+            if left <= 0 { return }
+            spins += 1
+            if spins > 64 { sys.yield_now() }
+        }
+    }
+}

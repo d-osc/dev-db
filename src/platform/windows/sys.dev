@@ -28,6 +28,10 @@ extern fn NtCreateSection(h *i64, access u32, attrs *void, size *i64, prot u32, 
 extern fn NtMapViewOfSection(sec i64, proc i64, base *i64, zero u64, commit u64, off *i64, view *u64, inherit i32, atype u32, prot u32) i32
 extern fn NtUnmapViewOfSection(proc i64, base *void) i32
 extern fn NtClose(h i64) i32
+extern fn NtYieldExecution() i32
+extern fn NtCreateSemaphore(h *i64, access u32, attrs *void, initial i32, max i32) i32
+extern fn NtReleaseSemaphore(h i64, count i32, prev *i32) i32
+extern fn NtWaitForSingleObject(h i64, alertable u8, timeout *i64) i32
 extern fn sys_osfhandle(fd i32) i64
 
 extern fn sys_open(path *u8, flags i32, ...) i32
@@ -564,3 +568,29 @@ fn map_free(p *u8, n i64, handle i64) {
         sys_close(handle as i32)
     }
 }
+
+// ---------- semaphore (ปลุก thread ของ query pool) ----------
+
+fn sem_make() *u8 {
+    unsafe {
+        let p = zalloc(16)
+        let h: i64 = 0
+        // SEMAPHORE_ALL_ACCESS
+        if NtCreateSemaphore(&h, 2031619 as u32, null as *void, 0 as i32, 1000000000 as i32) != (0 as i32) { die("devdb: cannot create a semaphore") }
+        (p as *i64)[0] = h
+        return p
+    }
+}
+
+fn sem_signal(s *u8, count i64) {
+    unsafe {
+        if count > 0 { NtReleaseSemaphore((s as *i64)[0], count as i32, null as *i32) }
+    }
+}
+
+fn sem_block(s *u8) {
+    unsafe { NtWaitForSingleObject((s as *i64)[0], 0 as u8, null as *i64) }
+}
+
+// ให้ thread อื่นได้ใช้ CPU
+fn yield_now() { unsafe { NtYieldExecution() } }

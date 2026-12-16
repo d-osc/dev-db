@@ -169,6 +169,12 @@ float ล้วน อ่าน `tag` + `fval`, ส่วนคอลัมน�
   จึงไม่เกิด deadlock
 - **pipelining**: client ส่งหลายคำสั่งติดกันได้โดยไม่ต้องรอคำตอบ worker รันทีละคำสั่งแล้วส่งคำตอบรวดเดียว
 - **ป้องกันทรัพยากร**: คำสั่งยาวได้ไม่เกิน 64 MB, HTTP header ไม่เกิน 64 KB และ client ที่รับ event ช้าเกินไปจะถูกตัด
+- **query ขนานภายใน shard** (`--query-threads`, ค่าเริ่มต้น 4): pool ของ thread ที่สร้างครั้งเดียว (`par.dev`) ปลุกด้วย semaphore
+  (Windows `NtCreateSemaphore`, Linux `sem_t`) งานหนึ่งชิ้นแบ่งเป็นช่วงที่ไม่ทับกัน: kernel ของ scan (`scan_tag_val`,
+  `scan_tag`, `scan_num`, `scan_dict`) รับช่วง word ของ bitmap, การเทียบ dictionary แบ่งตามช่วง id และการเรียง top-k
+  ให้แต่ละช่วงหา top-k ของตัวเองแล้วผู้เรียกรวม แต่ละช่วงเขียนเฉพาะ word/ช่องของตัวเองจึงไม่ต้อง lock ผู้เรียกหยิบช่วงมาทำเองด้วย
+  และรอเฉพาะช่วงที่ thread อื่นกำลังทำ ถ้าคิวของ pool ยังมีงานค้าง (ผู้ใช้พร้อมกันมาก) query ใหม่ทำเองทั้งหมด ไม่แย่ง thread
+  plan ถือ pool (`Plan.pool`) ที่ exec.run ใส่ให้ plan อื่น (having, collection ชั่วคราว) จึงทำทีละ thread เสมอ
 
 ## ความสามารถด้านข้อมูล
 
@@ -252,6 +258,6 @@ thread ของ router ถาม `ping` ทุก shard ทุก 2 วิน�
 | macOS / musl | เพิ่ม `src/platform/<os>/sys.dev` (kqueue หรือ poll, layout ของ rwlock ต่างจาก glibc) |
 | epoll | Linux ใช้ `poll` ตอนนี้ ซึ่งเป็น O(จำนวน connection) ต่อรอบ เปลี่ยนเป็น epoll เมื่อมีหลักหมื่น connection |
 | rebalance shard | ย้ายเอกสารเก่าไป shard ใหม่ (ต้องแยก id ออกจากตำแหน่งแถวก่อน เพราะ id ใน shard = ลำดับแถว) |
-| query ขนานภายใน shard | ตอนนี้แต่ละ query ใช้ core เดียว ใช้หลาย shard ต่อเครื่องแทนได้ |
+| aggregate / search แบบขนาน | scan, dictionary และ top-k ขนานแล้ว ส่วน group by ของ aggregate และการให้คะแนน search ยังใช้ thread เดียว |
 | IOCP | WSAPoll เป็น O(จำนวน connection) ต่อรอบ เมื่อมีหลักหมื่น connection ต่อ worker ควรเปลี่ยนเป็น IOCP |
 | group commit | รวบหลาย entry ต่อหนึ่งครั้งที่เขียน WAL เพื่อเพิ่ม throughput ของการเขียนแบบ durable |
