@@ -699,6 +699,261 @@ fn index_drop(c *Coll, ci i64) {
 
 fn has_index(c *Coll, ci i64) bool { unsafe { return ci >= 0 and (*col(c, ci)).idx != null } }
 
+// ---------- สร้าง index ใหม่โดยไม่หยุดการเขียน (compact) ----------
+//
+// ผู้เรียกเปิดการติดตามแถว (ck_begin) ไว้ก่อน แล้ว:
+//   rx_build: สร้าง posting list ของค่า, full-text index และ sorted index ชุดใหม่แบบส่วนตัว
+//             โดยอ่านคอลัมน์ทีละช่วงภายใต้ read lock สั้น ๆ (ผู้เขียนทำงานต่อได้ระหว่างช่วง)
+//   rx_swap:  (ผู้เรียกถือ write lock) เติมแถวที่ถูกแตะระหว่างนั้นลงชุดใหม่ แล้วสลับเข้าแทนชุดเดิม
+//   rx_clear_dirty: ล้าง tdirty ของแถวที่ไม่ถูกแตะทีละช่วง (full-text ชุดใหม่ถูกต้องสำหรับแถวเหล่านั้นแล้ว)
+//   rx_free
+
+// posts = ต่อคอลัมน์: posting list ชุดใหม่ (0 = ไม่สร้าง) · idx = ต่อคอลัมน์: sorted index ชุดใหม่ (0 = ไม่มี)
+// sh = collection เงาที่ใช้คอลัมน์ร่วมกับตัวจริง เพื่อสร้าง full-text index ด้วย index_text · own = cols เดิมของ sh
+struct RX { sh *Coll; own *vec.V64; posts *vec.V64; idx *vec.V64; n0 i64; ncols0 i64; bad i64 }
+
+fn rx_ok(c *Coll) bool { unsafe { return (*c).ckreset == 0 and (*c).dropped == 0 } }
+
+fn rx_build(c *Coll) *RX {
+    unsafe {
+        sys.rlock((*c).lock)
+        if not rx_ok(c) {
+            sys.runlock((*c).lock)
+            return null as *RX
+        }
+        let n0 = (*c).n
+        let ncols0 = ncols(c)
+        let sh = coll_make_p((*c).name, (*c).nlen, (*c).pg)
+        let rx = sys.alloc(56) as *RX
+        *rx = RX(sh, (*sh).cols, vec.new64(ncols0 + 1), vec.new64(ncols0 + 1), n0, ncols0, 0)
+        (*sh).cols = (*c).cols
+        for ci in 0..ncols0 {
+            let col = col(c, ci)
+            if vec.len64((*col).posts) > 0 { vec.push64((*rx).posts, vec.new64p(16, (*c).pg) as i64) } else { vec.push64((*rx).posts, 0) }
+            if (*col).idx != null { vec.push64((*rx).idx, 1) } else { vec.push64((*rx).idx, 0) }
+        }
+        sys.runlock((*c).lock)
+        // posting list ของค่า
+        for ci in 0..ncols0 {
+            let np = vec.get64((*rx).posts, ci) as *vec.V64
+            if np != null {
+                let a = 0
+                while a < n0 and (*rx).bad == 0 {
+                    let e = a + 262144
+                    if e > n0 { e = n0 }
+                    sys.rlock((*c).lock)
+                    if rx_ok(c) {
+                        let col = col(c, ci)
+                        let tag = (*col).tag
+                        let val = (*col).val
+                        for r in a..e {
+                            let t = tag[r] as i64
+                            if (t == 5 or t == 6) and vec.bit_get((*c).alive, r) {
+                                let id = val[r]
+                                while vec.len64(np) <= id { vec.push64(np, 0) }
+                                let s = vec.get64(np, id)
+                                if vec.slot_last(s) != r { vec.set64(np, id, vec.slot_add(s, r, (*c).pg)) }
+                            }
+                        }
+                    } else {
+                        (*rx).bad = 1
+                    }
+                    sys.runlock((*c).lock)
+                    a = e
+                }
+            }
+        }
+        // full-text: ทีละ 4096 แถว (tokenize ใช้ CPU มากกว่า จึงถือ lock สั้นกว่า)
+        let a = 0
+        while a < n0 and (*rx).bad == 0 {
+            let e = a + 4096
+            if e > n0 { e = n0 }
+            sys.rlock((*c).lock)
+            if rx_ok(c) {
+                for r in a..e {
+                    if vec.bit_get((*c).alive, r) { index_text(sh, r) }
+                }
+            } else {
+                (*rx).bad = 1
+            }
+            sys.runlock((*c).lock)
+            a = e
+        }
+        // sorted index: เก็บคู่ (ค่า, แถว) ทีละช่วง แล้วเรียงนอก lock
+        for ci in 0..ncols0 {
+            if vec.get64((*rx).idx, ci) != 0 and (*rx).bad == 0 {
+                let x = index.make((*c).pg)
+                let keys = index.alloc_keys(x, n0)
+                let rows = index.alloc_rows(x, n0)
+                let m = 0
+                let b = 0
+                while b < n0 and (*rx).bad == 0 {
+                    let e = b + 262144
+                    if e > n0 { e = n0 }
+                    sys.rlock((*c).lock)
+                    if rx_ok(c) {
+                        let col = col(c, ci)
+                        for r in b..e {
+                            let t = (*col).tag[r] as i64
+                            if (t == json.INT() or t == json.FLOAT()) and vec.bit_get((*c).alive, r) {
+                                if t == json.INT() { keys[m] = (*col).val[r] as f64 } else { keys[m] = (*col).fval[r] }
+                                rows[m] = r as u32
+                                m += 1
+                            }
+                        }
+                    } else {
+                        (*rx).bad = 1
+                    }
+                    sys.runlock((*c).lock)
+                    b = e
+                }
+                index.rebuild(x, keys, rows, m, n0)
+                vec.set64((*rx).idx, ci, x as i64)
+            } else {
+                vec.set64((*rx).idx, ci, 0)
+            }
+        }
+        return rx
+    }
+}
+
+// แถวที่ถูกแตะระหว่าง rx_build หรือเพิ่มหลังเริ่ม (ไล่ bitmap ทีละ word)
+fn rx_rows(c *Coll, n0 i64) *vec.V64 {
+    unsafe {
+        let rows = vec.new64(64)
+        let n = (*c).n
+        let m0 = n0
+        if m0 > n { m0 = n }
+        let t = (*c).ckt
+        if t != null {
+            for wi in 0..vec.words(m0) {
+                let x = t[wi]
+                if x != (0 as u64) {
+                    for b in 0..64 {
+                        let r = wi * 64 + b
+                        if r < m0 and (x & ((1 as u64) << (b as u64))) != (0 as u64) { vec.push64(rows, r) }
+                    }
+                }
+            }
+        }
+        for r in m0..n { vec.push64(rows, r) }
+        return rows
+    }
+}
+
+// ผู้เรียกถือ write lock ของ c
+fn rx_swap(c *Coll, rx *RX) {
+    unsafe {
+        if (*rx).bad != 0 or not rx_ok(c) { return }
+        let rows = rx_rows(c, (*rx).n0)
+        let k = vec.len64(rows)
+        // posting list ของค่า
+        for ci in 0..(*rx).ncols0 {
+            let np = vec.get64((*rx).posts, ci) as *vec.V64
+            if np != null {
+                let col = col(c, ci)
+                for j in 0..k {
+                    let r = vec.get64(rows, j)
+                    let t = (*col).tag[r] as i64
+                    if (t == 5 or t == 6) and vec.bit_get((*c).alive, r) {
+                        let id = (*col).val[r]
+                        while vec.len64(np) <= id { vec.push64(np, 0) }
+                        let s = vec.get64(np, id)
+                        if vec.slot_last(s) != r { vec.set64(np, id, vec.slot_add(s, r, (*c).pg)) }
+                    }
+                }
+                for i in 0..vec.len64((*col).posts) { vec.slot_free(vec.get64((*col).posts, i)) }
+                vec.free64((*col).posts)
+                (*col).posts = np
+                vec.set64((*rx).posts, ci, 0)
+            }
+        }
+        // full-text: ใส่แถวที่ถูกแตะ แล้วย้ายชุดใหม่เข้ามา
+        let sh = (*rx).sh
+        for j in 0..k {
+            let r = vec.get64(rows, j)
+            if vec.bit_get((*c).alive, r) { index_text(sh, r) }
+        }
+        text_reset(c)
+        vec.free64((*c).tposts)
+        strmap.free((*c).toks)
+        (*c).tposts = (*sh).tposts
+        (*c).toks = (*sh).toks
+        (*c).pfx = (*sh).pfx
+        (*sh).tposts = vec.new64(4)
+        (*sh).toks = strmap.make()
+        (*sh).pfx = null as *vec.V64
+        // sorted index
+        for ci in 0..(*rx).ncols0 {
+            let x = vec.get64((*rx).idx, ci) as *index.Idx
+            if x != null {
+                let col = col(c, ci)
+                if (*col).idx != null {
+                    index.free((*col).idx)
+                    (*col).idx = x
+                    for j in 0..k {
+                        let r = vec.get64(rows, j)
+                        let t = (*col).tag[r] as i64
+                        if vec.bit_get((*c).alive, r) {
+                            if t == json.INT() { index.add(x, (*col).val[r] as f64, r) }
+                            if t == json.FLOAT() { index.add(x, (*col).fval[r], r) }
+                        }
+                    }
+                } else {
+                    index.free(x)
+                }
+                vec.set64((*rx).idx, ci, 0)
+            }
+        }
+        vec.free64(rows)
+    }
+}
+
+// หลัง rx_swap: full-text ชุดใหม่ถูกต้องสำหรับแถวที่ไม่ถูกแตะ จึงล้าง tdirty ของแถวเหล่านั้น (ทีละช่วงภายใต้ write lock)
+fn rx_clear_dirty(c *Coll, rx *RX) {
+    unsafe {
+        if (*rx).bad != 0 { return }
+        let n0 = (*rx).n0
+        let a = 0
+        while a < n0 {
+            let e = a + 1048576
+            if e > n0 { e = n0 }
+            sys.wlock((*c).lock)
+            if not rx_ok(c) {
+                sys.wunlock((*c).lock)
+                return
+            }
+            for r in a..e {
+                if not touched(c, r) { (*c).tdirty[r] = 0 as u8 }
+            }
+            sys.wunlock((*c).lock)
+            a = e
+        }
+    }
+}
+
+fn rx_free(rx *RX) {
+    unsafe {
+        let sh = (*rx).sh
+        (*sh).cols = (*rx).own
+        coll_free(sh)
+        for ci in 0..vec.len64((*rx).posts) {
+            let np = vec.get64((*rx).posts, ci) as *vec.V64
+            if np != null {
+                for i in 0..vec.len64(np) { vec.slot_free(vec.get64(np, i)) }
+                vec.free64(np)
+            }
+        }
+        vec.free64((*rx).posts)
+        for ci in 0..vec.len64((*rx).idx) {
+            let x = vec.get64((*rx).idx, ci)
+            if x != 0 and x != 1 { index.free(x as *index.Idx) }
+        }
+        vec.free64((*rx).idx)
+        sys.release(rx as *u8)
+    }
+}
+
 fn reindex(c *Coll) {
     unsafe {
         for ci in 0..ncols(c) {

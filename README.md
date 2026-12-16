@@ -101,7 +101,7 @@ devdb serve --port 7071 --replica-of 127.0.0.1:7070 --data replica   # replica �
 ```
 
 replica จำตำแหน่งสุดท้ายใน log ที่ใช้แล้ว ต่อใหม่ (หรือ restart ด้วย `--data`) จึงรับเฉพาะส่วนที่ขาด
-และรับ snapshot ทั้งหมดเฉพาะเมื่อ leader ทำ `compact` ไปแล้ว (เริ่ม epoch ใหม่)
+และรับ snapshot ทั้งหมดเฉพาะเมื่อตำแหน่งที่ขาดเก่ากว่า checkpoint ล่าสุดของ leader แล้ว
 
 ### ข้อมูลใหญ่กว่า RAM
 
@@ -158,7 +158,8 @@ query ที่ต้อง scan ข้อมูลบนดิสก์จะ�
   **checkpoint ไม่หยุดการเขียน**: ข้อมูลถูกคัดลอกทีละก้อนเล็ก ๆ และแถวที่ถูกแก้ระหว่างนั้นถูกบันทึกแยก (copy-on-write ระดับแถว)
   การเขียนรอแค่ช่วงปิดท้ายสั้น ๆ (วัดได้ 18 ms กับ 2 ล้านเอกสารขณะมี 4 client เขียนต่อเนื่อง ทั้ง checkpoint ใช้ 320 ms)
   สั่งเองได้ด้วยคำสั่ง `checkpoint` replica ต่อได้ตามปกติ (epoch ไม่เปลี่ยน) และทำ checkpoint ของตัวเองด้วย
-  `compact` ยังใช้ได้เมื่ออยากล้างข้อมูลที่ถูกลบออกจาก index (compact หยุดการเขียนระหว่างทำ)
+  `compact` สร้าง index ใหม่ (ล้างแถวที่ถูกลบและ entry ที่ค้าง) แล้วเขียน checkpoint โดยไม่หยุดการเขียนเช่นกัน
+  (2 ล้านเอกสารขณะมี 4 client เขียน: compact 1.45 วินาที การเขียนรอสูงสุด 21 ms) และ epoch ไม่เปลี่ยน replica จึงไม่ต้อง resync
 - **ทนเครื่องเสีย**: ให้แต่ละ shard มี replica (`--replica-of`) ของตัวเอง
 
 ผลวัดบนเครื่องเดียว (Windows, 18 cores) ทุก shard รันบนเครื่องเดียวกันจึงแย่งกันใช้ CPU บนเครื่องแยกจะดีกว่านี้:
@@ -277,7 +278,7 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 python tests\run_all.py     # รันทุกชุด
 ```
 
-ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 368 เคส) และผ่านครบทั้งบน Windows และ Linux:
+ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 386 เคส) และผ่านครบทั้งบน Windows และ Linux:
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
@@ -291,7 +292,7 @@ python tests\run_all.py     # รันทุกชุด
 | `test_tls.py` | 12 | TLS ของ line protocol, HTTPS, SSE, shell, MCP, load, replica และ client Python |
 | `test_paged.py` | 16 | `--paged` ได้ผลเท่ากับแบบ RAM, drop คืนพื้นที่, กู้จาก WAL, ลบไฟล์เมื่อปิด |
 | `test_checkpoint.py` | 53 | compact → restart ได้คำตอบเหมือนเดิม (RAM และ `--paged`), checkpoint หาย, checkpoint อัตโนมัติ, replica ต่อข้าม checkpoint ของ leader |
-| `test_ckpt_live.py` | 18 | checkpoint ขณะ 4 client เขียนต่อเนื่อง: การเขียนไม่หยุดรอนาน และ restart ได้สถานะสุดท้ายเหมือนเดิมทุกอย่าง |
+| `test_ckpt_live.py` | 36 | checkpoint และ compact ขณะ 4 client เขียนต่อเนื่อง: การเขียนไม่หยุดรอนาน, index ถูกต้องเท่ากับ compact ตอนเงียบ, restart ได้สถานะเดิมทุกอย่าง |
 | `test_router.py` | 54 | router 3 shard เทียบกับเครื่องเดียว: find/count/search/stats/aggregate/SQL, id, upsert, watch, auth, shard ล่ม, เพิ่ม shard |
 | `test_mcp.py` | 10 | MCP protocol แบบเดียวกับที่ agent ใช้ |
 
@@ -307,7 +308,7 @@ python tests\run_all.py     # รันทุกชุด
 | `src/index.dev` | sorted index ของตัวเลข (main ที่เรียงแล้ว + delta) |
 | `src/page.dev` | หน่วยความจำบนไฟล์ที่ map (`--paged`) |
 | `src/router.dev` | sharding: กระจายคำสั่งและรวมผลจากหลาย shard |
-| `src/ckpt.dev` | checkpoint แบบ binary (เขียนตอน `compact` อ่านตอนเริ่ม server) |
+| `src/ckpt.dev` | checkpoint แบบ binary ที่ไม่หยุดการเขียน (เขียนตอน checkpoint/compact อ่านตอนเริ่ม server) |
 | `src/stream.dev` | การเชื่อมต่อฝั่ง client (TLS หรือไม่ก็ได้) ของ shell, mcp, load, replica และ router |
 | `src/store.dev` | storage แบบ columnar, dictionary, posting list, text index |
 | `src/json.dev` `text.dev` `strmap.dev` `vec.dev` `buf.dev` | JSON, tokenizer, hash dictionary, vector/bitmap, byte buffer |
@@ -324,7 +325,8 @@ python tests\run_all.py     # รันทุกชุด
 ## ข้อจำกัด
 
 - Linux ต้องใช้ glibc (ใช้ layout ของ `pthread_rwlock_t` ของ glibc) ยังไม่รองรับ musl (Alpine) และ macOS
-- `compact` (ไม่ใช่ checkpoint) ยังหยุดการเขียนระหว่างทำ เพราะสร้าง index ใหม่ทั้งหมด ใช้เมื่อจำเป็นเท่านั้น
+- `compact` ระหว่างที่มีการเขียนอาจทิ้งคำจากข้อความระหว่างทางของแถวที่ถูกแก้ซ้ำระหว่าง compact ไว้ใน full-text index เล็กน้อย
+  (ผลค้นหายังถูกต้อง เพราะแถวเหล่านั้นถูกตรวจกับข้อความจริงเสมอ) และ compact ครั้งถัดไปจะล้างออก
 - `--paged` ทำให้ข้อมูลใหญ่กว่า RAM ได้ แต่ query ที่ต้อง scan ข้อมูลที่ไม่อยู่ใน RAM จะช้าตามความเร็วดิสก์
 - transaction ไม่มี isolation ระดับ snapshot: อ่านเห็นข้อมูลที่ commit แล้วรวมกับคิวของตัวเอง แต่ไม่ได้กันการเขียนของ client อื่นระหว่างทาง
 - join ทำงานในเครื่องเดียว (ผ่าน router ใช้ไม่ได้) และฝั่ง "หลายเอกสาร" คืนได้สูงสุด 100 เอกสารต่อแถว

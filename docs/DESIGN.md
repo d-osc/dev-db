@@ -119,17 +119,19 @@ float ล้วน อ่าน `tag` + `fval`, ส่วนคอลัมน�
   ของ collection การ replay จึงได้สถานะเดิมรวมถึง id เดิม เพราะ id ถูกกำหนดตามลำดับแถว
 - `--sync interval` (ค่าเริ่มต้น): เขียนลง OS ทันที ข้อมูลไม่หายถ้า process ล่ม และ fsync ทุก 100ms
   ถ้าไฟดับอาจหายได้ไม่เกินประมาณ 100ms ส่วน `--sync always` จะ fsync ทุกคำสั่ง
-- `compact`: สร้าง index ใหม่ (ตัดแถวที่ถูกลบ) แล้วเขียน **checkpoint แบบ binary** `devdb-<epoch ใหม่>.ckpt`
-  (`.tmp` + fsync + rename) ซึ่งเก็บรูปแบบในหน่วยความจำโดยตรง: tag/val/fval ของทุกคอลัมน์, dictionary ทั้งตาราง hash,
-  alive bitmap และ full-text index จากนั้นเขียน WAL ใหม่ที่มีแค่ `#epoch E` + `#ckpt` แล้วสลับชื่อไฟล์
-  (`wal → .old`, `.tmp → wal`) และลบ checkpoint ของ epoch เก่าเป็นขั้นสุดท้าย ล่มตรงไหนก็ยังมี WAL + checkpoint
-  ที่คู่กันอยู่เสมอ ตอนเริ่มระบบ บรรทัด `#ckpt` โหลด checkpoint ของ epoch นั้น (posting list ของค่าและ sorted index
-  สร้างจากคอลัมน์) แล้ว replay ส่วนท้าย ถ้าเขียน checkpoint ไม่ได้ (เช่นดิสก์เต็ม) จะใช้ snapshot แบบคำสั่ง
-  `_put` ใน WAL เหมือนเดิม ส่วน backup และ snapshot ที่ส่งให้ replica ยังเป็นคำสั่ง DQL ที่อ่านได้
+- **checkpoint แบบ binary** `devdb-<id>.ckpt` (`.tmp` + fsync + rename) เก็บรูปแบบในหน่วยความจำโดยตรง: tag/val/fval
+  ของทุกคอลัมน์, dictionary, alive bitmap และ full-text index จากนั้นเขียน WAL ใหม่ที่มีแค่ `#epoch E L` + `#ckpt <id>`
+  แล้วสลับชื่อไฟล์ (`wal → .old`, `.tmp → wal`) และลบ checkpoint เก่าเป็นขั้นสุดท้าย ล่มตรงไหนก็ยังมี WAL + checkpoint
+  ที่คู่กันอยู่เสมอ ตอนเริ่มระบบ บรรทัด `#ckpt` โหลด checkpoint (posting list ของค่าและ sorted index สร้างจากคอลัมน์)
+  แล้ว replay ส่วนท้าย ส่วน backup และ snapshot ที่ส่งให้ replica ยังเป็นคำสั่ง DQL ที่อ่านได้
+- `compact`: สร้าง posting list ของค่า, full-text และ sorted index ชุดใหม่ (ตัดแถวที่ถูกลบและ entry ที่ค้าง) แบบไม่หยุดการเขียน:
+  เปิดการติดตามแถว แล้ว `store.rx_build` อ่านคอลัมน์ทีละช่วงภายใต้ read lock สั้น ๆ สร้างชุดใหม่แบบส่วนตัว (full-text สร้าง
+  ผ่าน collection เงาที่ใช้คอลัมน์ร่วมกัน) จากนั้น `rx_swap` ภายใต้ write lock เติมแถวที่ถูกแตะระหว่างนั้นแล้วสลับเข้าแทน
+  `rx_clear_dirty` ล้าง `tdirty` ของแถวที่ไม่ถูกแตะทีละช่วง (หลังสลับเท่านั้น ก่อนหน้านั้น index เก่ายังต้องพึ่ง tdirty)
+  แล้วจบด้วย checkpoint แบบไม่หยุดการเขียน epoch และตำแหน่งใน log คงเดิม
 - **checkpoint อัตโนมัติ** (และคำสั่ง `checkpoint`): thread ตรวจทุกวินาที เมื่อ WAL หลัง checkpoint ล่าสุดเกิน
   `--checkpoint-mb` (ค่าเริ่มต้น 256) จะเขียน `devdb-<id>.ckpt` แบบไม่หยุดการเขียน (ดูหัวข้อถัดไป) แล้วเริ่ม WAL ใหม่ด้วย
-  `#epoch E L` (replica ใช้ `#repl E L`) + `#ckpt <id>` ต่างจาก compact ตรงที่ epoch และตำแหน่งใน log คงเดิม และไม่สร้าง
-  index ใหม่ leader จำ `wbase` (ตำแหน่ง log ที่ต้นไฟล์ WAL) replica ที่ต่อด้วยตำแหน่ง ≥ `wbase` จึงได้เฉพาะส่วนที่ขาด
+  `#epoch E L` (replica ใช้ `#repl E L`) + `#ckpt <id>` ต่างจาก compact ตรงที่ไม่สร้าง index ใหม่ leader จำ `wbase` (ตำแหน่ง log ที่ต้นไฟล์ WAL) replica ที่ต่อด้วยตำแหน่ง ≥ `wbase` จึงได้เฉพาะส่วนที่ขาด
   ส่วนตำแหน่งที่เก่ากว่า (อยู่ใน checkpoint แล้ว) จะได้ snapshot ทั้งหมด
 - **copy-on-write ระดับแถว**: ขั้นแรกเปิด bitmap `ckt` ของทุก collection (ภายใต้ write lock สั้น ๆ) ทุกฟังก์ชันใน store ที่แก้แถว
   (`new_row`, `set_value`, `clear_value`, `delete_row`, `restore_cell`, `set_alive`, `retext`, `truncate_rows`) เรียก `touch`
@@ -191,7 +193,7 @@ leader ส่ง snapshot ที่สอดคล้องกัน (ถือ 
 entry ผ่าน `exec.run` และใช้ก้อน transaction ผ่าน `cmd_commit` เหมือน leader ผู้อ่านบน follower จึงเห็น
 transaction ทั้งก้อนพร้อมกัน เมื่อการเชื่อมต่อหลุด follower ยังให้บริการอ่านต่อ และรับ snapshot ใหม่เมื่อต่อได้
 
-replica จำ `epoch` (เปลี่ยนเมื่อ leader `compact`) และ `lsn` ของ entry สุดท้ายที่ใช้ ตอนต่อใหม่ส่ง
+replica จำ `epoch` (กำหนดตอน leader สร้าง WAL ครั้งแรก) และ `lsn` ของ entry สุดท้ายที่ใช้ ตอนต่อใหม่ส่ง
 `_replicate <epoch> <lsn>` ถ้า epoch ตรงกัน leader ส่งเฉพาะ entry ที่ขาดจาก WAL ไม่งั้นส่ง snapshot
 
 ## TLS
@@ -249,7 +251,6 @@ thread ของ router ถาม `ping` ทุก shard ทุก 2 วิน�
 | --- | --- |
 | macOS / musl | เพิ่ม `src/platform/<os>/sys.dev` (kqueue หรือ poll, layout ของ rwlock ต่างจาก glibc) |
 | epoll | Linux ใช้ `poll` ตอนนี้ ซึ่งเป็น O(จำนวน connection) ต่อรอบ เปลี่ยนเป็น epoll เมื่อมีหลักหมื่น connection |
-| compact แบบไม่หยุดการเขียน | compact ยังถือ write lock ระหว่างสร้าง index ใหม่ (checkpoint ไม่หยุดการเขียนแล้ว) |
 | rebalance shard | ย้ายเอกสารเก่าไป shard ใหม่ (ต้องแยก id ออกจากตำแหน่งแถวก่อน เพราะ id ใน shard = ลำดับแถว) |
 | query ขนานภายใน shard | ตอนนี้แต่ละ query ใช้ core เดียว ใช้หลาย shard ต่อเครื่องแทนได้ |
 | IOCP | WSAPoll เป็น O(จำนวน connection) ต่อรอบ เมื่อมีหลักหมื่น connection ต่อ worker ควรเปลี่ยนเป็น IOCP |

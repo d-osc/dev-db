@@ -97,6 +97,28 @@ def answers(c):
     return out
 
 
+def live(c, cmd):
+    """รัน cmd ขณะ 4 client เขียนต่อเนื่อง คืน (คำตอบ, เวลา, จำนวนการเขียนระหว่างนั้น, การเขียนที่ช้าที่สุด, error)"""
+    stop = threading.Event()
+    lats, errors, counter = [[] for _ in range(4)], [], [0]
+    ths = [threading.Thread(target=writer, args=(s + 11, stop, lats[s], errors, counter)) for s in range(4)]
+    for t in ths:
+        t.start()
+    time.sleep(1.0)
+    before = counter[0]
+    mark = [len(x) for x in lats]
+    t0 = time.perf_counter()
+    r = c.q(cmd)
+    took = time.perf_counter() - t0
+    during = counter[0] - before
+    worst = max(max(x[m:] or [0]) for x, m in zip(lats, mark))
+    time.sleep(0.3)
+    stop.set()
+    for t in ths:
+        t.join()
+    return r, took, during, worst, errors
+
+
 def main():
     d = tempfile.mkdtemp(prefix="devdb-live-")
     try:
@@ -144,6 +166,41 @@ def main():
         check("WAL tail after the checkpoint", c.q('count docs where city = "Tail"')["count"] == 1)
         side = [c.q("count side%d" % s)["count"] for s in range(1, 5)]
         check("collections created during the checkpoint", all(x > 0 for x in side), side)
+
+        print("compact while 4 clients write")
+        r, took, during, worst, errors = live(c, "compact")
+        print(f"    compact {took * 1000:.0f} ms, writes during it {during}, slowest write {worst * 1000:.1f} ms,"
+              f" writes paused {r.get('writes_paused_us', 0) / 1000:.1f} ms")
+        check("compact succeeds while writing", r.get("ok") and r.get("compacted"), r)
+        check("no write failed during compact", not errors, errors[:3])
+        check("writes kept going during compact", during > 50, during)
+        check("writes were paused only briefly (< 1/3 of compact)", r["writes_paused_us"] / 1e6 < took / 3, (r, took))
+        live_answers = answers(c)
+        # compact โดยไม่มีการเขียน = index ชุดที่ถูกต้องแน่นอน → ต้องตอบเหมือนกัน
+        c.q("compact")
+        quiet = answers(c)
+        for q, a, b in zip(QUERIES, live_answers, quiet):
+            if a.get("total_is_estimate") and b.get("total_is_estimate"):
+                a, b = dict(a), dict(b)
+                ta, tb = a.pop("total"), b.pop("total")
+                close = abs(ta - tb) <= max(10, tb // 100)
+                check("estimated search total after a live compact: " + q[:30], close and a == b, (a, b))
+                continue
+            if "text_index_terms" in a and "text_index_terms" in b:
+                # คำจากข้อความระหว่างทางของแถวที่ถูกแก้ซ้ำระหว่าง compact ค้างได้ (แถวเหล่านั้นยังถูกตรวจกับข้อความจริงตอนค้นหา)
+                a, b = dict(a), dict(b)
+                extra = a.pop("text_index_terms") - b.pop("text_index_terms")
+                check("leftover terms from rows edited during compact are few", 0 <= extra <= during, (extra, during))
+            diff = a
+            if "fields" in a and "fields" in b:
+                diff = [(x, y) for x, y in zip(a["fields"], b["fields"]) if x != y] + \
+                    [(k, a.get(k), b.get(k)) for k in set(a) | set(b) if k != "fields" and a.get(k) != b.get(k)]
+            check("indexes after a live compact are correct: " + q[:40], a == b, diff)
+        c.close()
+        p.kill()
+        p.wait()
+        p, c = start(d)
+        check("same after restart following compaction", answers(c) == quiet)
         c.close()
         p.kill()
         p.wait()

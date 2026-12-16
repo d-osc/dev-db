@@ -145,10 +145,10 @@ def main():
         log = replica_log()
         check("restart did not need a snapshot", "catching up" in log and "full snapshot" not in log, log)
 
-        print("compaction starts a new epoch")
+        print("compaction keeps the epoch")
         old = lc.q("ping")["epoch"]
         lc.q("compact")
-        check("compact changes the epoch", lc.q("ping")["epoch"] != old)
+        check("compact keeps the epoch", lc.q("ping")["epoch"] == old)
         lc.q('insert users {"name":"AfterCompact"}')
         r = wait_for(lambda: rc.q("count users where name = 'AfterCompact'")["count"] == 1)
         check("live stream continues across compaction", r)
@@ -158,7 +158,7 @@ def main():
         replica = start_replica(("--leader-token", "lead", "--data", rdata))
         rc = ts.Client(RPORT)
         r = wait_for(lambda: rc.q("count users where name = 'AfterCompact'")["count"] == 1 and rc.q("count events")["count"] == 2300, 8)
-        check("old position after compaction -> fresh snapshot, data complete", r and "full snapshot" in replica_log(), replica_log())
+        check("restart after compaction catches up without a snapshot", r and "catching up" in replica_log() and "full snapshot" not in replica_log(), replica_log())
         rc.close()
         lc.close()
         shutil.rmtree(rdata, ignore_errors=True)

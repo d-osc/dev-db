@@ -2475,6 +2475,15 @@ fn checkpoint(db *DB) bool {
     unsafe {
         if (*db).wal < 0 { return false }
         sys.wlock((*db).cklk)
+        let ok = checkpoint_inner(db)
+        sys.wunlock((*db).cklk)
+        return ok
+    }
+}
+
+// ผู้เรียกถือ cklk
+fn checkpoint_inner(db *DB) bool {
+    unsafe {
         let id = sys.unix_time() * 1000 + (sys.now_us() % 1000)
         if id <= (*db).ckid { id = (*db).ckid + 1 }
         // ขั้นที่ 1: เริ่มติดตามแถวที่ถูกแก้ แล้วคัดลอกข้อมูลทีละก้อน (ผู้เขียนทำงานต่อได้ระหว่างก้อน)
@@ -2558,7 +2567,6 @@ fn checkpoint(db *DB) bool {
             j -= 1
         }
         sys.runlock((*db).lock)
-        sys.wunlock((*db).cklk)
         return ok
     }
 }
@@ -2581,81 +2589,70 @@ fn cmd_checkpoint(db *DB, out *buf.Buf) {
     }
 }
 
+// compact: สร้าง posting list, full-text และ sorted index ใหม่ (ตัดแถวที่ถูกลบและ entry ที่ค้าง) แล้วเขียน checkpoint
+// ทั้งหมดไม่หยุดการเขียน: index ชุดใหม่ถูกสร้างจากข้อมูลทีละช่วงภายใต้ read lock สั้น ๆ แถวที่ถูกแก้ระหว่างนั้นถูกติดตาม
+// แล้วเติมและสลับเข้าแทนภายใต้ write lock ช่วงสั้น ๆ ต่อ collection · epoch และตำแหน่ง log คงเดิม (replica ไม่ต้อง resync)
 fn cmd_compact(db *DB, out *buf.Buf) {
     unsafe {
         sys.wlock((*db).cklk)
         sys.rlock((*db).lock)
-        let nc = vec.len64((*db).colls)
-        for i in 0..nc { sys.wlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
-        // ล้าง entry ที่ค้างของแถวที่ถูกลบออกจาก index ก่อน checkpoint จะได้เก็บสถานะเดียวกับที่รันอยู่
-        for i in 0..nc {
+        let list = vec.new64(8)
+        for i in 0..vec.len64((*db).colls) {
             let c = vec.get64((*db).colls, i) as *store.Coll
-            if (*c).dropped == 0 { store.reindex(c) }
+            sys.wlock((*c).lock)
+            store.ck_begin(c)
+            sys.wunlock((*c).lock)
+            vec.push64(list, c as i64)
         }
-        let before = 0
-        let written = 0
-        if (*db).wal >= 0 {
-            sys.wlock((*db).walk)
-            before = (*db).writes
-            let tmp = path(db, ".tmp")
-            let main = path(db, "")
-            let old = path(db, ".old")
-            // ไฟล์ใหม่ = epoch ใหม่ (replica ที่ต่อด้วยตำแหน่งเก่าจะได้ snapshot ใหม่)
-            let epoch = sys.unix_time() * 1000 + (sys.now_us() % 1000)
-            let old_epoch = (*db).epoch
-            // 1) checkpoint แบบ binary ของ epoch ใหม่ (WAL เดิมยังใช้ได้จนกว่าจะสลับไฟล์)
-            let cb = ckpt_path(db, epoch)
-            let use_ckpt = ckpt.write(buf.ptr(cb), buf.len(cb), (*db).colls, nc)
-            buf.free(cb)
-            let fd = sys.fopen_write(tmp)
-            let eb = buf.make(32)
-            mark_line(eb, "epoch", epoch, -1)
-            buf.byte(eb, 10)
-            let lines: i64 = 0
-            if use_ckpt {
-                // 2) WAL ใหม่เริ่มจาก checkpoint: มีแค่ marker แล้วต่อด้วยคำสั่งใหม่
-                buf.text(eb, "#ckpt ")
-                buf.num(eb, epoch)
-                buf.byte(eb, 10)
-                sys.fwrite_all(fd, buf.ptr(eb), buf.len(eb))
-                for i in 0..nc {
-                    let c = vec.get64((*db).colls, i) as *store.Coll
-                    if (*c).dropped == 0 { written += (*c).live }
-                }
-            } else {
-                // เขียน checkpoint ไม่ได้ (เช่นดิสก์เต็ม): ใช้ snapshot แบบข้อความใน WAL เหมือนเดิม
-                sys.fwrite_all(fd, buf.ptr(eb), buf.len(eb))
-                written = write_snapshot(db, fd, nc, null as *conn.Conn, &lines)
+        sys.runlock((*db).lock)
+        sys.rlock((*db).walk)
+        let before = (*db).writes
+        sys.runlock((*db).walk)
+        let pause = 0
+        for i in 0..vec.len64(list) {
+            let c = vec.get64(list, i) as *store.Coll
+            let rx = store.rx_build(c)
+            if rx != null {
+                let t0 = sys.now_us()
+                sys.wlock((*c).lock)
+                store.rx_swap(c, rx)
+                sys.wunlock((*c).lock)
+                let t = sys.now_us() - t0
+                if t > pause { pause = t }
+                store.rx_clear_dirty(c, rx)
+                store.rx_free(rx)
             }
-            buf.free(eb)
-            (*db).epoch = epoch
-            (*db).lsn = lines
-            sys.fsync(fd)
-            sys.fclose(fd)
-            sys.fclose((*db).wal as i32)
-            sys.rename(main, old)
-            sys.rename(tmp, main)
-            sys.unlink(old)
-            // 3) WAL ใหม่อยู่ที่แล้ว: checkpoint ก่อนหน้าไม่ถูกใช้อีก
-            if old_epoch != epoch { drop_ckpt(db, (*db).ckid) }
-            if use_ckpt { (*db).ckid = epoch } else { (*db).ckid = 0 }
-            (*db).wbase = 0
-            (*db).wbytes = 0
-            (*db).wal = sys.fopen_append(main) as i64
-            (*db).writes = 0
-            (*db).dirty = 0
-            sys.release(tmp)
-            sys.release(main)
-            sys.release(old)
-            sys.wunlock((*db).walk)
         }
-        for i in 0..nc { sys.wunlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
+        for i in 0..vec.len64(list) {
+            let c = vec.get64(list, i) as *store.Coll
+            sys.wlock((*c).lock)
+            store.ck_end(c)
+            sys.wunlock((*c).lock)
+        }
+        vec.free64(list)
+        let ok = true
+        if (*db).wal >= 0 {
+            ok = checkpoint_inner(db)
+            if (*db).ckpause > pause { pause = (*db).ckpause }
+        }
+        let written = 0
+        sys.rlock((*db).lock)
+        for i in 0..vec.len64((*db).colls) {
+            let c = vec.get64((*db).colls, i) as *store.Coll
+            if (*c).dropped == 0 { written += (*c).live }
+        }
         sys.runlock((*db).lock)
         sys.wunlock((*db).cklk)
+        if not ok {
+            buf.text(out, "{\"ok\":false,\"error\":\"indexes were rebuilt but the checkpoint could not be written (disk full?)\"")
+            return
+        }
         buf.text(out, "{\"ok\":true,\"compacted\":true,\"log_entries_before\":")
         buf.num(out, before)
         buf.text(out, ",\"documents_written\":")
         buf.num(out, written)
+        buf.text(out, ",\"writes_paused_us\":")
+        buf.num(out, pause)
     }
 }
 
