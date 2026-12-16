@@ -56,7 +56,8 @@ After editing `docs/help.txt` or `web/ui.html`, regenerate `src/help.dev` / `src
 `sql` SQL → DQL · `index` sorted numeric index · `page` file-backed memory for `--paged` · `stream` blocking client
 connection (optional TLS) · `router` sharding (`devdb router`) · `tls/tls` per-platform TLS (SChannel / OpenSSL / none) ·
 Router rebalance keeps ids stable: a moved document stores its original global id in `_gid` on the new shard;
-the router shows `_gid` as `id`, hides the field, and falls back to `where _gid in [...]` when the owner shard misses.
+the router shows `_gid` as `id`, hides the field, routes moved ids through its id → shard table (`where_is` / `remember`,
+reloaded at start by `load_moved`) and falls back to `where _gid in [...]` on every shard when the table does not know.
 `par` thread pool for parallel scans inside one query (`engine.par_run`, `--query-threads`) ·
 `ckpt` binary checkpoint written by `checkpoint`, `compact` and the automatic checkpointer (`--checkpoint-mb`); compact
 rebuilds indexes with `store.rx_build/rx_swap/rx_clear_dirty` while writers keep going; WAL line

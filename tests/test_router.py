@@ -338,6 +338,37 @@ def rebalance_tests():
         check("upsert of a moved document keeps its id", a.get("created") is False and a["id"] == mids[1], a)
         check("a second rebalance moves nothing", r.q("rebalance")["moved"] == 0)
 
+        print("id table")
+        live = [g for g in allids if g != mids[2]]
+
+        def get_all(router):
+            seen = {}
+            for k in range(0, len(live), 500):
+                for d in router.q("get t " + json.dumps(live[k:k + 500]))["docs"]:
+                    seen[d["id"]] = d["n"]
+            return seen
+        pg = r.q("ping")
+        check("router remembers where moved documents went", pg["moved_ids"] >= res["moved"], pg)
+        fb0 = pg["id_fallbacks"]
+        seen = get_all(r)
+        check("reading every id needs no extra lookups", r.q("ping")["id_fallbacks"] == fb0 and len(seen) == len(live), (r.q("ping"), len(seen)))
+        known = pg["moved_ids"]
+        r.close()
+        rp.kill()
+        rp.wait()
+        rp, r = spawn(["router", "--shards", ",".join(f"127.0.0.1:{x}" for x in ports)], BASE)
+        procs.append(rp)
+        loaded = False
+        for _ in range(100):
+            if r.q("ping")["moved_ids"] >= known - 1:
+                loaded = True
+                break
+            time.sleep(0.05)
+        check("a restarted router reloads the table from the shards", loaded, r.q("ping"))
+        seen = get_all(r)
+        check("after a restart moved ids are found directly", r.q("ping")["id_fallbacks"] == 0 and seen == {g: ids[g] for g in live},
+              (r.q("ping"), len(seen)))
+
         print("rebalance while writing")
         p, c = spawn(["serve", "--memory"], BASE + 4)
         procs.append(p)
