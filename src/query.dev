@@ -1003,7 +1003,14 @@ fn parse_inner(c *Cmd, l *json.Lex) bool {
             return true
         }
         if kw(l, "_replicate") {
+            // _replicate [<epoch> <lsn>] — ต่อจากตำแหน่งเดิมถ้า leader ยังมี log ตั้งแต่ตรงนั้น
             (*c).kind = REPLICATE()
+            (*c).ids = vec.new64(2)
+            while true {
+                let v: i64 = 0
+                if not integer(l, &v) { break }
+                vec.push64((*c).ids, v)
+            }
             return true
         }
         if kw(l, "_put") {

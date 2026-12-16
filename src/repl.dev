@@ -57,6 +57,28 @@ fn contains(p *u8, n i64, s str) bool {
     }
 }
 
+// ตัวเลขหลัง key ในข้อความ JSON (เช่น "\"lsn\":")
+fn json_num(p *u8, n i64, key str, out *i64) {
+    unsafe {
+        let k = sys.sptr(key)
+        let kn = sys.slen(key)
+        let i = 0
+        while i + kn <= n {
+            if sys.eq_bytes(p + i, kn, k, kn) {
+                let j = i + kn
+                let v = 0
+                while j < n and p[j] >= (48 as u8) and p[j] <= (57 as u8) {
+                    v = v * 10 + ((p[j] as i64) - 48)
+                    j += 1
+                }
+                *out = v
+                return
+            }
+            i += 1
+        }
+    }
+}
+
 fn follow(db *exec.DB, ip i64, port i64, tok *u8, tokn i64) i64 {
     unsafe {
         let fake = conn.make(sys.INVALID(), 0, sys.INVALID(), -1)
@@ -74,10 +96,22 @@ fn follow(db *exec.DB, ip i64, port i64, tok *u8, tokn i64) i64 {
                 sys.sleep_ms(1000)
                 continue
             }
-            sys.send_all(s, sys.sptr("_replicate\n"), 11)
-            reset_all(db)
-            (*db).rapplied = 0
+            // ต่อจากตำแหน่งเดิมถ้ามี (epoch, lsn) แล้ว — leader ตัดสินว่าจะส่ง catch-up หรือ snapshot
+            let hs = buf.make(64)
+            buf.text(hs, "_replicate")
+            if (*db).epoch > 0 {
+                buf.byte(hs, 32)
+                buf.num(hs, (*db).epoch)
+                buf.byte(hs, 32)
+                buf.num(hs, (*db).lsn)
+            }
+            buf.byte(hs, 10)
+            sys.send_all(s, buf.ptr(hs), buf.len(hs))
+            buf.free(hs)
             (*fake).intx = 0
+            let snap = false
+            let se: i64 = 0
+            let sl: i64 = 0
             buf.clear(rb)
             let fatal = false
             while not fatal {
@@ -105,7 +139,34 @@ fn follow(db *exec.DB, ip i64, port i64, tok *u8, tokn i64) i64 {
                                 } else if contains(lp, ln, "\"replicating\":true") {
                                     (*db).rup = 1
                                     warned = false
-                                    sys.err("devdb replica: connected to the leader, receiving snapshot\n")
+                                    let e: i64 = 0
+                                    let l: i64 = 0
+                                    json_num(lp, ln, "\"epoch\":", &e)
+                                    json_num(lp, ln, "\"lsn\":", &l)
+                                    if contains(lp, ln, "\"mode\":\"snapshot\"") {
+                                        // ข้อมูลเดิมใช้ต่อไม่ได้: ล้างแล้วรับ snapshot
+                                        (*db).logging = 0
+                                        reset_all(db)
+                                        exec.wal_reset(db)
+                                        (*db).logging = 1
+                                        snap = true
+                                        se = e
+                                        sl = l
+                                        sys.err("devdb replica: connected to the leader, receiving a full snapshot\n")
+                                    } else {
+                                        sys.err("devdb replica: connected to the leader, catching up from the log\n")
+                                    }
+                                }
+                            } else if lp[0] == (35 as u8) {
+                                // "#snapshot-end": ตั้งตำแหน่งใน log ของ leader แล้วบันทึกลง WAL ของตัวเอง
+                                if snap and starts_with(lp, ln, "#snapshot-end") {
+                                    snap = false
+                                    (*db).epoch = se
+                                    (*db).lsn = sl
+                                    let mb = buf.make(48)
+                                    exec.mark_line(mb, "repl", se, sl)
+                                    exec.wal_mark(db, buf.ptr(mb), buf.len(mb))
+                                    buf.free(mb)
                                 }
                             } else if ln == 5 and starts_with(lp, ln, "begin") {
                                 exec.cmd_begin(fake, out)

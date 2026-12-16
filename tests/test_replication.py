@@ -24,9 +24,14 @@ def check(name, cond, detail=""):
     print(("  ok   " if cond else "  FAIL ") + name + ("" if cond else f" {detail}"))
 
 
+LOGS = []
+
+
 def start_replica(extra=()):
+    log = tempfile.TemporaryFile()
+    LOGS.append(log)
     p = subprocess.Popen([ts.EXE, "serve", "--port", str(RPORT), "--replica-of", f"127.0.0.1:{ts.PORT}", *extra],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         stdout=subprocess.DEVNULL, stderr=log)
     for _ in range(100):
         try:
             socket.create_connection(("127.0.0.1", RPORT), timeout=0.2).close()
@@ -34,6 +39,12 @@ def start_replica(extra=()):
         except OSError:
             time.sleep(0.05)
     raise RuntimeError("replica did not start")
+
+
+def replica_log():
+    f = LOGS[-1]
+    f.seek(0)
+    return f.read().decode(errors="replace")
 
 
 def wait_for(fn, timeout=5.0):
@@ -103,11 +114,54 @@ def main():
         lc.q("auth lead")
         lc.q('insert users {"name":"After"}')
         r = wait_for(lambda: rc.q("count users where name = 'After'")["count"] == 1, 8)
-        check("replica resyncs after the leader comes back", r, rc.q("ping"))
+        check("replica reconnects after the leader comes back", r, rc.q("ping"))
         r = rc.q("count events")
-        check("resynced data is complete", r["count"] == 2000, r)
+        check("data is complete after reconnect", r["count"] == 2000, r)
+        log = replica_log()
+        check("reconnect continues from the log (no second snapshot)", log.count("full snapshot") == 1 and "catching up" in log, log)
+        lp, rp = lc.q("ping"), rc.q("ping")
+        check("replica position equals the leader's", (rp["epoch"], rp["lsn"]) == (lp["epoch"], lp["lsn"]), (lp, rp))
+        rc.close()
+        replica.kill()
+        replica.wait()
+
+        print("replica with --data restarts from its own log")
+        rdata = tempfile.mkdtemp(prefix="devdb-replica-")
+        replica = start_replica(("--leader-token", "lead", "--data", rdata))
+        rc = ts.Client(RPORT)
+        r = wait_for(lambda: rc.q("count events")["count"] == 2000)
+        check("persistent replica receives the data", r, rc.q("ping"))
+        rc.close()
+        replica.kill()
+        replica.wait()
+        for i in range(300):
+            lc.send(f'insert events {{"i":{2000 + i}}}')
+        for i in range(300):
+            lc.recv()
+        replica = start_replica(("--leader-token", "lead", "--data", rdata))
+        rc = ts.Client(RPORT)
+        r = wait_for(lambda: rc.q("count events")["count"] == 2300, 8)
+        check("restart catches up with writes made while it was down", r, rc.q("count events"))
+        log = replica_log()
+        check("restart did not need a snapshot", "catching up" in log and "full snapshot" not in log, log)
+
+        print("compaction starts a new epoch")
+        old = lc.q("ping")["epoch"]
+        lc.q("compact")
+        check("compact changes the epoch", lc.q("ping")["epoch"] != old)
+        lc.q('insert users {"name":"AfterCompact"}')
+        r = wait_for(lambda: rc.q("count users where name = 'AfterCompact'")["count"] == 1)
+        check("live stream continues across compaction", r)
+        rc.close()
+        replica.kill()
+        replica.wait()
+        replica = start_replica(("--leader-token", "lead", "--data", rdata))
+        rc = ts.Client(RPORT)
+        r = wait_for(lambda: rc.q("count users where name = 'AfterCompact'")["count"] == 1 and rc.q("count events")["count"] == 2300, 8)
+        check("old position after compaction -> fresh snapshot, data complete", r and "full snapshot" in replica_log(), replica_log())
         rc.close()
         lc.close()
+        shutil.rmtree(rdata, ignore_errors=True)
     finally:
         if replica:
             replica.kill()

@@ -18,14 +18,16 @@ use conn
 use help
 use sql
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64 }
+// epoch: เลขประจำไฟล์ WAL (เปลี่ยนเมื่อ compact) · lsn: จำนวน record ใน WAL ของ epoch นี้
+// บน replica ทั้งสองค่าคือตำแหน่งใน log ของ leader ที่ใช้แล้ว
 
 struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; fields *vec.V64 }
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(192) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0)
+        let d = sys.alloc(208) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0)
         return d
     }
 }
@@ -218,7 +220,12 @@ fn log_cmd(db *DB, p *u8, n i64) { log_entry(db, p, n, true) }
 fn log_entry(db *DB, p *u8, n i64, flatten bool) {
     unsafe {
         if (*db).logging == 0 { return }
-        if (*db).wal < 0 and vec.len64((*db).replicas) == 0 { return }
+        if (*db).wal < 0 and vec.len64((*db).replicas) == 0 {
+            sys.wlock((*db).walk)
+            (*db).lsn += 1
+            sys.wunlock((*db).walk)
+            return
+        }
         let line = sys.alloc(n + 1)
         for i in 0..n {
             let ch = p[i]
@@ -228,6 +235,7 @@ fn log_entry(db *DB, p *u8, n i64, flatten bool) {
         sys.wlock((*db).walk)
         // replication: ส่งตามลำดับเดียวกับ WAL (ถือ walk lock อยู่)
         for i in 0..vec.len64((*db).replicas) { conn.push_line(vec.get64((*db).replicas, i) as *conn.Conn, line, n + 1) }
+        (*db).lsn += 1
         if (*db).wal >= 0 {
             sys.fwrite_all((*db).wal as i32, line, n + 1)
             (*db).dirty = 1
@@ -239,6 +247,67 @@ fn log_entry(db *DB, p *u8, n i64, flatten bool) {
         }
         sys.wunlock((*db).walk)
         sys.release(line)
+    }
+}
+
+// เขียนบรรทัด comment (#...) ลง WAL: ไม่ใช่ record ไม่ถูกส่งให้ replica
+fn wal_mark(db *DB, p *u8, n i64) {
+    unsafe {
+        if (*db).wal < 0 { return }
+        sys.wlock((*db).walk)
+        sys.fwrite_all((*db).wal as i32, p, n)
+        sys.fwrite_all((*db).wal as i32, sys.sptr("\n"), 1)
+        sys.fsync((*db).wal as i32)
+        sys.wunlock((*db).walk)
+    }
+}
+
+fn mark_line(b *buf.Buf, kind str, epoch i64, lsn i64) {
+    buf.clear(b)
+    buf.byte(b, 35)
+    buf.text(b, kind)
+    buf.byte(b, 32)
+    buf.num(b, epoch)
+    if lsn >= 0 {
+        buf.byte(b, 32)
+        buf.num(b, lsn)
+    }
+}
+
+// ตัวเลขหลังคำนำหน้าในบรรทัด comment: "#epoch 123" / "#repl 123 45"
+fn mark_nums(p *u8, n i64, skip i64, a *i64, b *i64) {
+    unsafe {
+        let i = skip
+        let k = 0
+        *a = 0
+        *b = 0
+        while i < n and k < 2 {
+            while i < n and (p[i] < (48 as u8) or p[i] > (57 as u8)) { i += 1 }
+            let v = 0
+            let seen = false
+            while i < n and p[i] >= (48 as u8) and p[i] <= (57 as u8) {
+                v = v * 10 + ((p[i] as i64) - 48)
+                i += 1
+                seen = true
+            }
+            if seen {
+                if k == 0 { *a = v } else { *b = v }
+                k += 1
+            }
+        }
+    }
+}
+
+// replica ที่ได้ snapshot ใหม่: ล้าง WAL ของตัวเอง (ข้อมูลเก่าถูกแทนด้วย snapshot)
+fn wal_reset(db *DB) {
+    unsafe {
+        if (*db).wal < 0 { return }
+        sys.wlock((*db).walk)
+        sys.fclose((*db).wal as i32)
+        let main = path(db, "")
+        (*db).wal = sys.fopen_write(main) as i64
+        sys.release(main)
+        sys.wunlock((*db).walk)
     }
 }
 
@@ -313,7 +382,21 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                 if data[i] == (10 as u8) {
                     if i > s {
                         let len = i - s
-                        if len == 5 and sys.eq_bytes(data + s, 5, sys.sptr("begin"), 5) {
+                        if data[s] == (35 as u8) {
+                            // "#epoch E" (leader) / "#repl E L" (replica: ตำแหน่งใน log ของ leader)
+                            let a: i64 = 0
+                            let b: i64 = 0
+                            if len > 6 and sys.eq_bytes(data + s, 6, sys.sptr("#epoch"), 6) {
+                                mark_nums(data + s, len, 6, &a, &b)
+                                (*db).epoch = a
+                                (*db).lsn = 0
+                            }
+                            if len > 5 and sys.eq_bytes(data + s, 5, sys.sptr("#repl"), 5) {
+                                mark_nums(data + s, len, 5, &a, &b)
+                                (*db).epoch = a
+                                (*db).lsn = b
+                            }
+                        } else if len == 5 and sys.eq_bytes(data + s, 5, sys.sptr("begin"), 5) {
                             txstart = s
                             vec.clear64(txlines)
                         } else if len == 6 and txstart >= 0 and sys.eq_bytes(data + s, 6, sys.sptr("commit"), 6) {
@@ -324,6 +407,7 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                                 k += 2
                             }
                             replayed += 1
+                            (*db).lsn += 1
                             txstart = -1
                         } else if txstart >= 0 {
                             vec.push64(txlines, s)
@@ -332,6 +416,7 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                             buf.clear(out)
                             run(db, null as *conn.Conn, data + s, len, out)
                             replayed += 1
+                            (*db).lsn += 1
                         }
                     }
                     s = i + 1
@@ -349,8 +434,21 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                 (*db).torn = got - s
             }
         }
+        let fresh = not file_exists(main)
         (*db).wal = sys.fopen_append(main) as i64
         if (*db).wal < 0 { sys.die("devdb: cannot open WAL file (does the data directory exist?)") }
+        if (*db).replica == 0 and (*db).epoch == 0 {
+            if fresh or sys.fsize((*db).wal as i32) == 0 {
+                // ไฟล์ใหม่: epoch = เวลาที่สร้าง
+                (*db).epoch = sys.unix_time() * 1000 + (sys.now_us() % 1000)
+                let b = buf.make(32)
+                mark_line(b, "epoch", (*db).epoch, -1)
+                wal_mark(db, buf.ptr(b), buf.len(b))
+                buf.free(b)
+            } else {
+                (*db).epoch = 1   // WAL รุ่นก่อนที่ยังไม่มี #epoch
+            }
+        }
         sys.release(main)
         sys.release(tmp)
         sys.release(old)
@@ -2155,9 +2253,10 @@ fn cmd_index(db *DB, cmd *query.Cmd, out *buf.Buf, create bool) {
 }
 
 // เขียนสถานะปัจจุบันของทุก collection เป็นคำสั่ง _put (ผู้เรียกต้องถือ lock ของทุก collection แล้ว)
-fn write_snapshot(db *DB, fd i32, nc i64, sink *conn.Conn) i64 {
+fn write_snapshot(db *DB, fd i32, nc i64, sink *conn.Conn, lines *i64) i64 {
     unsafe {
         let written = 0
+        *lines = 0
         let b = buf.make(1 << 20)
         for i in 0..nc {
             let c = vec.get64((*db).colls, i) as *store.Coll
@@ -2172,6 +2271,8 @@ fn write_snapshot(db *DB, fd i32, nc i64, sink *conn.Conn) i64 {
                         buf.byte(b, 32)
                         if alive { render_body(c, row, b) } else { buf.text(b, "{}") }
                         buf.byte(b, 10)
+                        *lines += 1
+                        if not alive { *lines += 1 }
                         if not alive {
                             buf.text(b, "delete ")
                             buf.bytes(b, (*c).name, (*c).nlen)
@@ -2195,6 +2296,7 @@ fn write_snapshot(db *DB, fd i32, nc i64, sink *conn.Conn) i64 {
                         buf.text(b, "` `")
                         buf.bytes(b, (*col).name, (*col).nlen)
                         buf.text(b, "`\n")
+                        *lines += 1
                     }
                 }
             }
@@ -2259,7 +2361,8 @@ fn cmd_backup(db *DB, cmd *query.Cmd, out *buf.Buf) {
             sys.rlock((*db).lock)
             let nc = vec.len64((*db).colls)
             for i in 0..nc { sys.rlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
-            let written = write_snapshot(db, fd, nc, null as *conn.Conn)
+            let lines: i64 = 0
+            let written = write_snapshot(db, fd, nc, null as *conn.Conn, &lines)
             for i in 0..nc { sys.runlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
             sys.runlock((*db).lock)
             sys.fsync(fd)
@@ -2293,7 +2396,17 @@ fn cmd_compact(db *DB, out *buf.Buf) {
             let main = path(db, "")
             let old = path(db, ".old")
             let fd = sys.fopen_write(tmp)
-            written = write_snapshot(db, fd, nc, null as *conn.Conn)
+            // ไฟล์ใหม่ = epoch ใหม่ (replica ที่ต่อด้วยตำแหน่งเก่าจะได้ snapshot ใหม่)
+            let epoch = sys.unix_time() * 1000 + (sys.now_us() % 1000)
+            let eb = buf.make(32)
+            mark_line(eb, "epoch", epoch, -1)
+            buf.byte(eb, 10)
+            sys.fwrite_all(fd, buf.ptr(eb), buf.len(eb))
+            buf.free(eb)
+            let lines: i64 = 0
+            written = write_snapshot(db, fd, nc, null as *conn.Conn, &lines)
+            (*db).epoch = epoch
+            (*db).lsn = lines
             sys.fsync(fd)
             sys.fclose(fd)
             sys.fclose((*db).wal as i32)
@@ -2790,7 +2903,7 @@ fn cmd_commit(db *DB, cn *conn.Conn, out *buf.Buf) {
 // follower ส่ง "_replicate" แล้วได้: snapshot ของทุก collection (คำสั่ง _put) ตามด้วย
 // ทุก entry ที่เขียน WAL หลังจากนั้นแบบ realtime ในลำดับเดียวกัน (ก้อน transaction ส่งทั้งก้อน)
 
-fn cmd_replicate(db *DB, cn *conn.Conn, out *buf.Buf) {
+fn cmd_replicate(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
     unsafe {
         if cn == null or (*cn).mode != conn.LINE() {
             fail(out, "replication needs a TCP line-protocol connection")
@@ -2800,19 +2913,101 @@ fn cmd_replicate(db *DB, cn *conn.Conn, out *buf.Buf) {
             fail(out, "this server is itself a replica; replicate from the leader")
             return
         }
-        let hello = "{\"ok\":true,\"replicating\":true}\n"
+        let ids = (*cmd).ids
+        let want_e = -1
+        let want_l = -1
+        if ids != null and vec.len64(ids) == 2 {
+            want_e = vec.get64(ids, 0)
+            want_l = vec.get64(ids, 1)
+        }
+        let hello = buf.make(128)
+        // ---- ต่อจากตำแหน่งเดิม: ส่ง record ใน WAL ตั้งแต่ตำแหน่ง want_l ----
+        sys.wlock((*db).walk)
+        if (*db).wal >= 0 and want_e == (*db).epoch and want_l >= 0 and want_l <= (*db).lsn {
+            let main = path(db, "")
+            let fd = sys.fopen_read(main)
+            sys.release(main)
+            if fd >= (0 as i32) {
+                let size = sys.fsize(fd)
+                let data = sys.alloc(size + 1)
+                let got = 0
+                while got < size {
+                    let r = sys.fread(fd, data + got, size - got)
+                    if r <= 0 { break }
+                    got += r
+                }
+                sys.fclose(fd)
+                // หาไบต์เริ่มของ record ลำดับที่ want_l (ข้าม comment, ก้อน transaction = 1 record)
+                let rec = 0
+                let s0 = 0
+                let from = got
+                let intx = false
+                let i = 0
+                while i < got {
+                    if data[i] == (10 as u8) {
+                        let len = i - s0
+                        if rec == want_l and not intx and len > 0 and data[s0] != (35 as u8) and from == got { from = s0 }
+                        if len > 0 and data[s0] != (35 as u8) {
+                            if len == 5 and sys.eq_bytes(data + s0, 5, sys.sptr("begin"), 5) {
+                                intx = true
+                            } else if len == 6 and intx and sys.eq_bytes(data + s0, 6, sys.sptr("commit"), 6) {
+                                intx = false
+                                rec += 1
+                            } else if not intx {
+                                rec += 1
+                            }
+                        }
+                        s0 = i + 1
+                    }
+                    i += 1
+                }
+                buf.text(hello, "{\"ok\":true,\"replicating\":true,\"mode\":\"catchup\",\"epoch\":")
+                buf.num(hello, (*db).epoch)
+                buf.text(hello, ",\"lsn\":")
+                buf.num(hello, want_l)
+                buf.text(hello, "}\n")
+                conn.append(cn, buf.ptr(hello), buf.len(hello))
+                // เฉพาะ record ที่ไม่ใช่ comment
+                let j = from
+                let ls = from
+                while j < got {
+                    if data[j] == (10 as u8) {
+                        if j > ls and data[ls] != (35 as u8) { conn.append(cn, data + ls, j - ls + 1) }
+                        ls = j + 1
+                    }
+                    j += 1
+                }
+                sys.release(data)
+                vec.push64((*db).replicas, cn as i64)
+                sys.wunlock((*db).walk)
+                buf.text(out, "{\"ok\":true,\"mode\":\"catchup\",\"records\":")
+                buf.num(out, (*db).lsn - want_l)
+                buf.free(hello)
+                return
+            }
+        }
+        sys.wunlock((*db).walk)
+        // ---- snapshot ทั้งหมด: read lock ทุก collection แล้ว walk lock (ไม่มี record ไหนหลุด) ----
         sys.rlock((*db).lock)
         let nc = vec.len64((*db).colls)
         for i in 0..nc { sys.rlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
-        conn.append(cn, sys.sptr(hello), sys.slen(hello))
-        let written = write_snapshot(db, -1 as i32, nc, cn)
         sys.wlock((*db).walk)
+        buf.text(hello, "{\"ok\":true,\"replicating\":true,\"mode\":\"snapshot\",\"epoch\":")
+        buf.num(hello, (*db).epoch)
+        buf.text(hello, ",\"lsn\":")
+        buf.num(hello, (*db).lsn)
+        buf.text(hello, "}\n")
+        conn.append(cn, buf.ptr(hello), buf.len(hello))
+        let lines: i64 = 0
+        let written = write_snapshot(db, -1 as i32, nc, cn, &lines)
+        conn.append(cn, sys.sptr("#snapshot-end\n"), 14)
         vec.push64((*db).replicas, cn as i64)
         sys.wunlock((*db).walk)
         for i in 0..nc { sys.runlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
         sys.runlock((*db).lock)
-        buf.text(out, "{\"ok\":true,\"snapshot_documents\":")
+        buf.text(out, "{\"ok\":true,\"mode\":\"snapshot\",\"snapshot_documents\":")
         buf.num(out, written)
+        buf.free(hello)
     }
 }
 
@@ -2844,6 +3039,10 @@ fn cmd_ping(db *DB, out *buf.Buf) {
             buf.num(out, vec.len64((*db).replicas))
             sys.runlock((*db).walk)
         }
+        buf.text(out, ",\"epoch\":")
+        buf.num(out, (*db).epoch)
+        buf.text(out, ",\"lsn\":")
+        buf.num(out, (*db).lsn)
     }
 }
 
@@ -3008,7 +3207,7 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             if k == query.AGGREGATE() { cmd_aggregate(db, cmd, out) }
             if k == query.UNINDEX() { cmd_index(db, cmd, out, false) }
             if k == query.PING() { cmd_ping(db, out) }
-            if k == query.REPLICATE() { cmd_replicate(db, cn, out) }
+            if k == query.REPLICATE() { cmd_replicate(db, cn, cmd, out) }
             if k == query.HELP() {
                 buf.text(out, "{\"ok\":true,\"help\":")
                 let h = help.text()

@@ -17,7 +17,7 @@ use repl
 
 fn VERSION() str { return "0.1.0" }
 
-struct Opts { argv *i64; argc i64 }
+struct Opts { argv *i64; argc i64; follow_ip i64; follow_port i64; ltp *u8; ltn i64 }
 
 fn arg_eq(o *Opts, i i64, s str) bool {
     unsafe {
@@ -172,11 +172,16 @@ fn cmd_serve(o *Opts) i32 {
                 ltp = arg_ptr(o, lti)
                 ltn = arg_len(o, lti)
             }
-            repl.start(db, lip, lport, ltp, ltn)
-            buf.text(info, "storage: read-only replica of ")
+            (*db).logging = 1
+            buf.text(info, "role: read-only replica of ")
             buf.bytes(info, lp, ln)
-            buf.text(info, " (memory; full resync from the leader on every connect)\n")
-        } else if flag(o, "--memory") {
+            buf.text(info, " (reconnects continue from the last applied log position)\n")
+            (*o).follow_ip = lip
+            (*o).follow_port = lport
+            (*o).ltp = ltp
+            (*o).ltn = ltn
+        }
+        if flag(o, "--memory") or (rpi >= 0 and opt(o, "--data") < 0) {
             buf.text(info, "storage: memory only (no WAL)\n")
         } else {
             let di = opt(o, "--data")
@@ -209,6 +214,8 @@ fn cmd_serve(o *Opts) i32 {
             if (*db).sync == 2 { buf.text(info, "always") }
             buf.text(info, ")\n")
         }
+        if (*db).epoch == 0 and (*db).replica == 0 { (*db).epoch = sys.unix_time() * 1000 + (sys.now_us() % 1000) }
+        if (*o).follow_ip >= 0 { repl.start(db, (*o).follow_ip, (*o).follow_port, (*o).ltp, (*o).ltn) }
         buf.text(info, "DevDB ")
         buf.text(info, VERSION())
         buf.text(info, " listening on ")
@@ -332,8 +339,8 @@ fn main() i32 {
     unsafe {
         let argv = sys.alloc(64 * 16) as *i64
         let argc = sys.args(argv, 64)
-        let o = sys.alloc(16) as *Opts
-        *o = Opts(argv, argc)
+        let o = sys.alloc(48) as *Opts
+        *o = Opts(argv, argc, -1, 0, null, 0)
         if argc < 2 or arg_eq(o, 1, "serve") or arg_eq(o, 1, "--port") or arg_eq(o, 1, "--data") { return cmd_serve(o) }
         if arg_eq(o, 1, "shell") or arg_eq(o, 1, "cli") { return cmd_shell(o) }
         if arg_eq(o, 1, "restore") { return cmd_restore(o) }

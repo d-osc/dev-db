@@ -75,7 +75,9 @@ SCHEMA / ADMIN
 REPLICATION
   devdb serve --port 7071 --replica-of 127.0.0.1:7070 [--leader-token T]
   A replica receives a snapshot, then every write in order. Reads, search and watch work on it;
-  writes return an error with the leader's address. ping shows role, connection and progress.
+  writes return an error with the leader's address. ping shows role, connection, epoch and lsn.
+  Reconnects continue from the last applied log position; with --data the replica also keeps its
+  own copy on disk and catches up after a restart. A leader compact starts a new epoch (one snapshot).
 
 AUTH (only when the server runs with --token / --read-token)
   auth <token>                      full token: everything; read token: reads and watch only
