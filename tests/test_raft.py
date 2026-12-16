@@ -94,6 +94,10 @@ def exercise(n):
             return None
 
         if n == 3:
+            args = cmd(0)
+            missing = args[:args.index("--raft-pins")] + args[args.index("--raft-pins")+2:]
+            bad = subprocess.run(missing, capture_output=True, timeout=5)
+            assert bad.returncode and b"Raft requires TLS" in bad.stderr
             # A syntactically valid but wrong fingerprint must prevent election.
             pins = secure[-1]
             secure[-1] = ",".join(["0" * 64] * n)
@@ -145,6 +149,21 @@ def exercise(n):
         assert not c.q("checkpoint")["ok"]
         assert not c.q("_replicate")["ok"]
         previous = c.q("ping")
+        if n == 3:
+            # Block journal replacement after the snapshot is written.
+            # The active file must remain byte-for-byte intact for a retry.
+            path = root / str(primary) / "devdb.raft"
+            blocked = path.with_suffix(".raft.tmp")
+            before = path.read_bytes()
+            blocked.mkdir()
+            try:
+                assert not c.q("compact")["ok"]
+                assert path.read_bytes() == before
+                assert not list(path.parent.glob("devdb-*.ckpt"))
+                assert c.q("ping")["snapshot_index"] == 0
+                assert c.q("count t")["count"] == 2
+            finally:
+                blocked.rmdir()
         mark = c.q("compact")
         assert mark["ok"] and mark["snapshot_index"] == previous["commit_index"], mark
         assert c.q("ping")["journal_bytes"] < previous["journal_bytes"]

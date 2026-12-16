@@ -107,6 +107,21 @@ fn metric(b *buf.Buf, key str, kind str, value i64) {
     }
 }
 
+// Keep a small number of connections available for diagnostics under pressure.
+fn can_accept(m *Monitor) bool {
+    unsafe {
+        if not exec.global_limits() or exec.dbmem_available() >= 262144 { return true }
+        let active = 0
+        for i in 0..vec.len64((*m).workers) {
+            let s = at(m, i)
+            sys.rlock((*s).lock)
+            active += (*s).active
+            sys.runlock((*s).lock)
+        }
+        return active < 8
+    }
+}
+
 fn render(m *Monitor, db *exec.DB, b *buf.Buf) {
     unsafe {
         let t = Stats(null, 0, 0, 0, 0, 0, 0)
@@ -129,6 +144,10 @@ fn render(m *Monitor, db *exec.DB, b *buf.Buf) {
         metric(b, "query_duration_microseconds_total", "counter", t.us)
         metric(b, "result_bytes_total", "counter", t.bytes)
         if exec.limits_on(db) { metric(b, "heap_bytes", "gauge", exec.dbmem_used()) }
+        metric(b, "process_resident_bytes", "gauge", exec.dbmem_rss())
+        metric(b, "rss_limit_bytes", "gauge", exec.dbmem_rss_limit())
+        metric(b, "write_reserved_bytes", "gauge", exec.dbmem_reserved())
+        metric(b, "heap_overruns_total", "counter", exec.dbmem_overruns())
         metric(b, "heap_limit_bytes", "gauge", exec.dbmem_limit())
         metric(b, "query_memory_limit_bytes", "gauge", (*db).qmemory)
         metric(b, "memory_rejections_total", "counter", exec.dbmem_rejected())

@@ -158,21 +158,29 @@ fn snapshot(r *Node) bool {
         let old = (*l).base
         if x == old { return true }
         if x != (*r).applied or x != raftlog.last(l) { return false }
+        let credit = exec.dbmem_claim(0, 6291456)
+        if credit < 0 {
+            exec.dbmem_reject()
+            (*r).failures += 1
+            return false
+        }
         let pb = exec.ckpt_path(db, x)
         let path = sys.cstr(buf.ptr(pb), buf.len(pb))
         let sum: i64 = 0
-        let ok = ckpt.write(buf.ptr(pb), buf.len(pb), (*db).colls, vec.len64((*db).colls))
-        ok = ok and sys.sync_directory((*db).dir) and raftlog.footer(path, &sum)
+        let written = ckpt.write(buf.ptr(pb), buf.len(pb), (*db).colls, vec.len64((*db).colls))
+        let ok = written and sys.sync_directory((*db).dir) and raftlog.footer(path, &sum)
         if ok { ok = raftlog.rotate(l, (*db).dir, (*db).dirn, (*r).id, (*r).config, (*r).confign, sum) }
         if ok {
             (*r).round += 1
             exec.drop_ckpt(db, old)
         } else {
+            if written { sys.unlink(path) }
             (*r).failures += 1
             sys.err("devdb: snapshot failed, keeping previous Raft journal\n")
         }
         buf.free(pb)
         sys.release(path)
+        exec.dbmem_return(credit)
         return ok
     }
 }
@@ -604,7 +612,8 @@ fn submit(r *Node, data *buf.Buf, out *buf.Buf) bool {
 fn run(r *Node, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
     unsafe {
         let db = (*r).db
-        let k = exec.inspect_kind(db, c, p, n)
+        let growth: i64 = 0
+        let k = exec.inspect_kind(db, c, p, n, &growth)
         if k < 0 { return exec.memory_error(out) }
         if k == 0 or (exec.auth_enabled(db) and (*c).auth < exec.required(k)) {
             return exec.run(db, c, p, n, out)
@@ -634,7 +643,8 @@ fn run(r *Node, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
         if commit or (not tx and (exec.is_write(k) or k == query.INDEX() or k == query.UNINDEX() or k == query.DROP())) {
             let size = n
             if commit { size = buf.len((*c).txq) }
-            if not exec.admit_write(size) { return exec.memory_error(out) }
+            let credit = exec.dbmem_claim(size, growth)
+            if credit < 0 { return exec.memory_error(out) }
             let data = buf.make(128)
             if commit {
                 buf.byte(data, 2)
@@ -652,6 +662,7 @@ fn run(r *Node, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
                 buf.text(out, "{\"ok\":false,\"error\":\"Raft entry exceeds 64 MiB\"}")
             }
             buf.free(data)
+            exec.dbmem_return(credit)
             return ok
         }
         if not submit(r, null as *buf.Buf, out) { return false }

@@ -127,7 +127,7 @@ fn usage() {
         sys.out("               [--query-threads 4]   extra threads that split one large scan (0 = one thread per query)\n")
         sys.out("               [--repair]  start even if the WAL is damaged, dropping the log from the damaged line on\n")
         sys.out("               [--query-timeout-ms 30000] [--max-rows 100000] [--max-result-mb 256]  limits per read query (0 = none)\n")
-        sys.out("               [--query-memory-mb N] [--max-memory-mb N]   read workspace and total DevDB heap (0 = unlimited)\n")
+        sys.out("               [--query-memory-mb N] [--max-memory-mb N] [--max-rss-mb N]   read budget, heap and resident admission limits (0 = unlimited)\n")
         sys.out("               [--log-json] [--slow-query-ms 1000]   errors and slow queries to stderr; GET /metrics\n")
         sys.out("               [--sync interval|always|off] [--memory] [--token T] [--read-token R]\n")
         sys.out("               [--replica-of host:port] [--leader-token T]   read-only replica\n")
@@ -235,7 +235,9 @@ fn cmd_serve(o *Opts) i32 {
         let qmem = memory_bytes(o, "--query-memory-mb")
         let total = memory_bytes(o, "--max-memory-mb")
         if qmem > 0 and arg_eq(o, 1, "router") { sys.die("devdb: configure --query-memory-mb on each shard") }
-        exec.dbmem_setup(total, qmem)
+        let rss = memory_bytes(o, "--max-rss-mb")
+        exec.dbmem_setup(total, qmem, rss)
+        if rss > 0 and exec.dbmem_rss() < 0 { sys.die("devdb: cannot read process RSS") }
         let db = exec.db_make()
         (*db).qmemory = qmem
         let pgi = opt(o, "--paged")
@@ -267,7 +269,7 @@ fn cmd_serve(o *Opts) i32 {
         let info = buf.make(256)
         // devdb router --shards a:7071,b:7072 — ไม่มีข้อมูลของตัวเอง กระจายคำสั่งไปยัง shard
         let router_mode = arg_eq(o, 1, "router")
-        let cluster = flag(o, "--raft-compact-mb") or flag(o, "--raft-pins") or flag(o, "--raft-tls-cert") or flag(o, "--raft-tls-pfx") or flag(o, "--raft-id") or flag(o, "--raft-peers") or flag(o, "--raft-token")
+        let cluster = flag(o, "--raft-tls-key") or flag(o, "--raft-tls-pass") or flag(o, "--raft-compact-mb") or flag(o, "--raft-pins") or flag(o, "--raft-tls-cert") or flag(o, "--raft-tls-pfx") or flag(o, "--raft-id") or flag(o, "--raft-peers") or flag(o, "--raft-token")
         if cluster and (router_mode or flag(o, "--memory") or flag(o, "--replica-of")) { sys.die("devdb: incompatible storage modes for Raft") }
         if router_mode {
             let shi = opt(o, "--shards")

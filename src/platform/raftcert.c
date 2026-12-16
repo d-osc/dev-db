@@ -9,6 +9,14 @@
 #include <schannel.h>
 #include <wincrypt.h>
 static int fingerprint(void *handle, unsigned char *sum) {
+    SecPkgContext_ConnectionInfo info;
+    if (QueryContextAttributesA((PCtxtHandle)handle, SECPKG_ATTR_CONNECTION_INFO,
+                                &info) != SEC_E_OK) return 0;
+    DWORD allowed = SP_PROT_TLS1_2_CLIENT;
+#ifdef SP_PROT_TLS1_3_CLIENT
+    allowed |= SP_PROT_TLS1_3_CLIENT;
+#endif
+    if (!(info.dwProtocol & allowed)) return 0;
     PCCERT_CONTEXT cert = NULL;
     DWORD n = 32;
     if (QueryContextAttributesA((PCtxtHandle)handle, SECPKG_ATTR_REMOTE_CERT_CONTEXT,

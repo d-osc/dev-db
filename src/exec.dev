@@ -3992,7 +3992,14 @@ fn cmd_auth(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
 
 // ---------- dispatcher ----------
 
-extern fn dbmem_setup(total i64, query_bytes i64)
+extern fn dbmem_setup(total i64, query_bytes i64, rss i64)
+extern fn dbmem_rss() i64
+extern fn dbmem_rss_limit() i64
+extern fn dbmem_available() i64
+extern fn dbmem_reserved() i64
+extern fn dbmem_overruns() i64
+extern fn dbmem_claim(bytes i64, extra i64) i64
+extern fn dbmem_return(bytes i64)
 extern fn dbmem_limit() i64
 extern fn dbmem_used() i64
 extern fn dbmem_rejected() i64
@@ -4000,7 +4007,7 @@ extern fn dbmem_reject()
 extern fn dbmem_read(cb *void, arg i64, budget i64) i64
 extern fn dbmem_pop_lock() *void
 
-struct ReadScope { db *DB; cn *conn.Conn; p *u8; n i64; result *buf.Buf; kind i64; inspect i64 }
+struct ReadScope { db *DB; cn *conn.Conn; p *u8; n i64; result *buf.Buf; kind i64; inspect i64; growth i64 }
 
 // ตัว callback ต้องอยู่ใน worker เดียว ห้ามเปลี่ยน catalog, connection หรือสร้างงานให้ thread อื่น
 fn bounded_read(arg i64) i64 {
@@ -4017,7 +4024,7 @@ fn bounded_read(arg i64) i64 {
 fn memory_error(out *buf.Buf) bool {
     unsafe {
         dbmem_reject()
-        buf.text(out, "{\"ok\":false,\"error\":\"memory limit exceeded\",\"hint\":\"narrow the query or check --query-memory-mb and --max-memory-mb\"}")
+        buf.text(out, "{\"ok\":false,\"error\":\"memory limit exceeded\",\"hint\":\"narrow the query or check --query-memory-mb, --max-memory-mb and --max-rss-mb\"}")
         return false
     }
 }
@@ -4025,10 +4032,10 @@ fn memory_error(out *buf.Buf) bool {
 fn budget(s *ReadScope) i64 {
     unsafe {
         let cap = (*(*s).db).qmemory
-        let total = dbmem_limit()
-        if total > 0 {
+        if global_limits() {
             // เว้นพื้นที่ให้ response queue และ worker อื่น
-            let avail = (total - dbmem_used()) / 4
+            let avail = dbmem_available() / 4
+            if avail < 65536 { avail = 65536 }
             if cap == 0 or cap > avail { cap = avail }
         }
         if (*s).n >= cap { return -1 }
@@ -4045,29 +4052,21 @@ fn budget(s *ReadScope) i64 {
     }
 }
 
-fn limits_on(db *DB) bool { unsafe { return (*db).qmemory > 0 or dbmem_limit() > 0 } }
+fn global_limits() bool { unsafe { return dbmem_limit() > 0 or dbmem_rss_limit() > 0 } }
+fn limits_on(db *DB) bool { unsafe { return (*db).qmemory > 0 or global_limits() } }
 
 // ให้ Raft ใช้ parser เดียวกับ execution ทั้ง DQL และ SQL ก่อนตัดสินว่าจะ replicate หรือไม่
-fn inspect_kind(db *DB, cn *conn.Conn, p *u8, n i64) i64 {
+fn inspect_kind(db *DB, cn *conn.Conn, p *u8, n i64, growth *i64) i64 {
     unsafe {
-        let s = ReadScope(db, cn, p, n, null, 0, 1)
+        let s = ReadScope(db, cn, p, n, null, 0, 1, 0)
         if limits_on(db) {
             if budget(&s) < 0 { return -1 }
         } else {
             bounded_read((&s) as i64)
         }
         buf.free(s.result)
+        *growth = s.growth
         return s.kind
-    }
-}
-
-fn admit_write(n i64) bool {
-    unsafe {
-        let cap = dbmem_limit()
-        if cap == 0 { return true }
-        let spare = cap / 8
-        if spare < 524288 { spare = 524288 }
-        return n <= (cap - dbmem_used() - spare) / 12
     }
 }
 
@@ -4075,7 +4074,7 @@ fn admit_write(n i64) bool {
 fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
     unsafe {
         if cn != null and limits_on(db) {
-            let s = ReadScope(db, cn, p, n, null, 0, 0)
+            let s = ReadScope(db, cn, p, n, null, 0, 0, 0)
             let rc = budget(&s)
             if rc < 0 { return memory_error(out) }
             if rc != 2 { buf.bytes(out, buf.ptr(s.result), buf.len(s.result)) }
@@ -4083,7 +4082,15 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             if rc != 2 { return rc == 1 }
             let bytes = n
             if s.kind == query.COMMIT() and (*cn).txq != null { bytes += buf.len((*cn).txq) }
-            if required(s.kind) == 2 and s.kind != query.ROLLBACK() and not admit_write(bytes) { return memory_error(out) }
+            if required(s.kind) == 2 and s.kind != query.ROLLBACK() {
+                let extra = s.growth
+                if s.kind == query.COMPACT() or s.kind == query.CHECKPOINT() { extra = 6291456 }
+                let credit = dbmem_claim(bytes, extra)
+                if credit < 0 { return memory_error(out) }
+                let result = run_cmd(db, cn, p, n, out, null as *ReadScope)
+                dbmem_return(credit)
+                return result
+            }
         }
         let pl = (*db).qpool as *par.Pool
         if pl == null { return run_cmd(db, cn, p, n, out, null as *ReadScope) }
@@ -4091,6 +4098,39 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
         let ok = run_cmd(db, cn, p, n, out, null as *ReadScope)
         par.leave(pl)
         return ok
+    }
+}
+
+// A small insert can double all existing column arrays. Include that step
+// in admission, independent of the size of the incoming JSON.
+fn growth_estimate(db *DB, cmd *query.Cmd) i64 {
+    unsafe {
+        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if c == null { return 0 }
+        let rows = 0
+        let quoted = false
+        let escaped = false
+        for i in 0..(*cmd).jn {
+            let ch = (*cmd).jp[i] as i64
+            if escaped { escaped = false } else if quoted and ch == 92 { escaped = true } else if ch == 34 {
+                quoted = not quoted
+            } else if not quoted and ch == 123 { rows += 1 }
+        }
+        sys.rlock((*c).lock)
+        let cap = (*c).cap
+        let needed = (*c).n + rows
+        let next = cap
+        while next < needed { next *= 2 }
+        let bytes = 0
+        if next > cap {
+            let width = 2 + store.ncols(c) * 9
+            for i in 0..store.ncols(c) {
+                if (*store.col(c, i)).fval != null { width += 8 }
+            }
+            bytes = (next - cap) * width
+        }
+        sys.runlock((*c).lock)
+        return bytes
     }
 }
 
@@ -4128,6 +4168,9 @@ fn run_cmd(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf, scope *ReadScope) 
         let reading = rk == query.FIND() or rk == query.GET() or rk == query.COUNT() or rk == query.SEARCH() or rk == query.STATS() or rk == query.AGGREGATE()
         if scope != null and parsed {
             (*scope).kind = rk
+            if global_limits() and (rk == query.INSERT() or rk == query.UPSERT()) {
+                (*scope).growth = growth_estimate(db, cmd)
+            }
             if (*scope).inspect != 0 or not (tx_read(rk) or rk == query.COLLECTIONS() or rk == query.HELP()) {
                 (*scope).inspect = 1
                 query.cmd_free(cmd)

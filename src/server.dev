@@ -30,7 +30,13 @@ fn dispatch(w *Worker, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
         let offset = buf.len(out)
         let ok = false
         if (*db).rt != 0 {
-            ok = router.run((*db).rt as *router.Router, db, c, p, n, out)
+            let credit = exec.dbmem_claim(n, 0)
+            if credit < 0 {
+                ok = exec.memory_error(out)
+            } else {
+                ok = router.run((*db).rt as *router.Router, db, c, p, n, out)
+                exec.dbmem_return(credit)
+            }
         } else if (*db).raft != 0 {
             ok = raft.run((*db).raft as *raft.Node, c, p, n, out)
         } else {
@@ -550,8 +556,7 @@ fn read_conn(c *conn.Conn) {
         }
         while true {
             // การจอง input buffer มาก่อน parser กันพื้นที่สำหรับตอบ error และ worker อื่น
-            let cap = exec.dbmem_limit()
-            if cap > 0 and buf.len(ib) + 65536 > (cap - exec.dbmem_used()) / 3 {
+            if buf.len(ib) >= 65536 and exec.global_limits() and buf.len(ib) + 65536 > exec.dbmem_available() / 3 {
                 exec.dbmem_reject()
                 (*c).closing = 1
                 break
@@ -715,8 +720,8 @@ fn serve(db *exec.DB, ip i64, port i64, nworkers i64, log_json bool, slow_ms i64
         while true {
             let s = sys.sock_accept(ls)
             if s != sys.INVALID() {
-                let cap = exec.dbmem_limit()
-                if cap > 0 and cap - exec.dbmem_used() < 262144 {
+                if not monitor.can_accept(mon) {
+                    exec.dbmem_reject()
                     sys.sock_close(s)
                     continue
                 }

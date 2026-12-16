@@ -9,8 +9,12 @@ struct Log { fd i64; reader i64; pos i64; term i64; vote i64; committed i64; ter
 
 fn max_payload() i64 { return 67108864 }
 fn last(l *Log) i64 { unsafe { return (*l).base + vec.len64((*l).terms) - 1 } }
-fn term_at(l *Log, i i64) i64 { unsafe { if i < (*l).base or i > last(l) { return -1 }
-        return vec.get64((*l).terms, i - (*l).base) } }
+fn term_at(l *Log, i i64) i64 {
+    unsafe {
+        if i < (*l).base or i > last(l) { return -1 }
+        return vec.get64((*l).terms, i - (*l).base)
+    }
+}
 
 fn filename(dir *u8, n i64, suffix str) *u8 {
     unsafe {

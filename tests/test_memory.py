@@ -85,12 +85,63 @@ def heap_limit(d):
         ts.stop(p)
 
 
+def rss_pressure(d):
+    # Below the process baseline. Status/metrics must still work, and no
+    # proposal or collection should be created when a write is refused.
+    p = ts.start(d, ("--max-rss-mb", "1"))
+    try:
+        c = ts.Client()
+        before = metrics()
+        assert before["devdb_process_resident_bytes"] > before["devdb_rss_limit_bytes"] == 1 << 20
+        for _ in range(8):
+            denied(c.q('insert pressure {"v":1}'))
+        assert c.q("ping")["ok"]
+        assert c.q("count pressure")["count"] == 0
+        assert metrics()["devdb_write_reserved_bytes"] == 0
+        c.close()
+    finally:
+        ts.stop(p)
+
+
+def growth_pressure(d):
+    p = ts.start(d, ("--max-memory-mb", "8", "--workers", "2"))
+    try:
+        c = ts.Client()
+        accepted = 0
+        for i in range(550):
+            payload = {f"f{j}": i for j in range(70)}
+            r = c.q("insert wide " + json.dumps([payload] * 25))
+            if not r["ok"]:
+                denied(r)
+                break
+            accepted += r["count"]
+        assert 0 < accepted <= 8192, (accepted, metrics())
+        assert metrics()["devdb_heap_overruns_total"] == 0
+        assert c.q("count wide")["count"] == accepted
+        assert c.q("ping")["ok"]
+        assert metrics()["devdb_write_reserved_bytes"] == 0
+        c.close()
+    finally:
+        ts.stop(p)
+    p = ts.start(d, ("--max-memory-mb", "64"))
+    try:
+        c = ts.Client()
+        assert c.q("count wide")["count"] == accepted
+        assert c.q('insert wide {"v":1}')["ok"]
+        c.close()
+    finally:
+        ts.stop(p)
+
+
 if __name__ == "__main__":
-    for flag in ("--query-memory-mb", "--max-memory-mb"):
+    for flag in ("--query-memory-mb", "--max-memory-mb", "--max-rss-mb"):
         result = subprocess.run([ts.EXE, "serve", "--memory", flag, "-1"], capture_output=True, timeout=5)
         assert result.returncode and b"memory limits" in result.stderr
     with tempfile.TemporaryDirectory() as d:
         query_limits(d)
     with tempfile.TemporaryDirectory() as d:
         heap_limit(d)
-    print("query memory cleanup, concurrent readers and heap admission passed")
+    for run in (rss_pressure, growth_pressure):
+        with tempfile.TemporaryDirectory() as d:
+            run(d)
+    print("query cleanup, concurrent readers, RSS and write admission, restart passed")
