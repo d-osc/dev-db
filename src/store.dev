@@ -540,6 +540,92 @@ fn row_has_text(c *Coll, row i64, p *u8, n i64) bool {
 }
 
 // สร้าง index ใหม่ทั้งหมดจากข้อมูลปัจจุบัน (ใช้ตอน compact)
+// ---------- undo (overlay ของ transaction) ----------
+
+// เขียนค่าดิบของช่อง t = 0 คือไม่มีค่า
+fn restore_cell(c *Coll, ci i64, row i64, t i64, v i64, f f64) {
+    unsafe {
+        let col = col(c, ci)
+        let cur = (*col).tag[row] as i64
+        if cur != 0 {
+            (*col).cnt[cur] -= 1
+            if (*col).idx != null and (cur == json.INT() or cur == json.FLOAT()) { index.mark_stale((*col).idx) }
+        }
+        (*col).tag[row] = t as u8
+        if t != 0 {
+            (*col).cnt[t] += 1
+            if t == json.FLOAT() {
+                if (*col).fval == null {
+                    (*col).fval = sys.zalloc((*c).cap * 8) as *f64
+                    (*col).fcap = (*c).cap
+                }
+                (*col).fval[row] = f
+            } else {
+                (*col).val[row] = v
+            }
+            if t == json.STR() or t == json.RAW() {
+                let p = posting(col, v)
+                if vec.last32(p) != row { vec.push32(p, row) }
+            }
+            if (*col).idx != null {
+                if t == json.INT() { index.add((*col).idx, v as f64, row) }
+                if t == json.FLOAT() { index.add((*col).idx, f, row) }
+            }
+        }
+    }
+}
+
+fn cell_tag(c *Coll, ci i64, row i64) i64 { unsafe { return (*col(c, ci)).tag[row] as i64 } }
+fn cell_val(c *Coll, ci i64, row i64) i64 {
+    unsafe {
+        let col = col(c, ci)
+        let t = (*col).tag[row] as i64
+        if t == 0 or t == json.NULL() or t == json.FLOAT() { return 0 }
+        return (*col).val[row]
+    }
+}
+fn cell_f(c *Coll, ci i64, row i64) f64 {
+    unsafe {
+        let col = col(c, ci)
+        if ((*col).tag[row] as i64) == json.FLOAT() { return (*col).fval[row] }
+        return 0.0
+    }
+}
+
+fn set_alive(c *Coll, row i64, alive bool) {
+    unsafe {
+        let now = is_alive(c, row)
+        if alive and not now {
+            vec.bit_set((*c).alive, row)
+            (*c).live += 1
+        }
+        if not alive and now {
+            vec.bit_clear((*c).alive, row)
+            (*c).live -= 1
+        }
+    }
+}
+
+fn retext(c *Coll, row i64) {
+    unsafe {
+        (*c).tdirty[row] = 1 as u8
+        index_text(c, row)
+    }
+}
+
+// ตัดแถวที่เพิ่มหลัง n0 ทิ้ง (แถวต้องถูกลบแล้ว) — posting/index ที่ค้างจะถูกตรวจกับค่าจริงเสมอ
+// และ text index ของแถวเหล่านี้ถูกตรวจซ้ำด้วย substring (tdirty) เมื่อมีแถวใหม่มาใช้ตำแหน่งเดิม
+fn truncate_rows(c *Coll, n0 i64) {
+    unsafe {
+        let r = n0
+        while r < (*c).n {
+            (*c).tdirty[r] = 1 as u8
+            r += 1
+        }
+        if n0 < (*c).n { (*c).n = n0 }
+    }
+}
+
 // ---------- sorted index ----------
 
 // สร้าง (หรือสร้างใหม่) sorted index ของคอลัมน์จากค่าตัวเลขของแถวที่ยังอยู่

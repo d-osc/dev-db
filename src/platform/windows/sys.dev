@@ -18,6 +18,8 @@ extern fn RtlAcquireSRWLockShared(l *void)
 extern fn RtlReleaseSRWLockShared(l *void)
 extern fn RtlAcquireSRWLockExclusive(l *void)
 extern fn RtlReleaseSRWLockExclusive(l *void)
+extern fn RtlTryAcquireSRWLockExclusive(l *void) u8
+extern fn RtlTryAcquireSRWLockShared(l *void) u8
 extern fn RtlQueryPerformanceCounter(c *i64) i32
 extern fn RtlQueryPerformanceFrequency(c *i64) i32
 extern fn NtDelayExecution(alertable u8, interval *i64) i32
@@ -152,6 +154,8 @@ fn rlock(l *u8) { unsafe { RtlAcquireSRWLockShared(l as *void) } }
 fn runlock(l *u8) { unsafe { RtlReleaseSRWLockShared(l as *void) } }
 fn wlock(l *u8) { unsafe { RtlAcquireSRWLockExclusive(l as *void) } }
 fn wunlock(l *u8) { unsafe { RtlReleaseSRWLockExclusive(l as *void) } }
+fn try_wlock(l *u8) bool { unsafe { return RtlTryAcquireSRWLockExclusive(l as *void) != (0 as u8) } }
+fn try_rlock(l *u8) bool { unsafe { return RtlTryAcquireSRWLockShared(l as *void) != (0 as u8) } }
 
 // ---------- time ----------
 

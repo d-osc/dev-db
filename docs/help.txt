@@ -45,7 +45,9 @@ JOIN (after find ... where ...)
 TRANSACTIONS (one connection)
   begin                     then insert/upsert/update/delete are checked and queued ("queued":true)
   commit                    applies all queued writes atomically -> {"committed":N,"results":[...]}
-  rollback                  discards the queue. Reads inside a transaction see committed data only.
+  rollback                  discards the queue.
+  reads inside a transaction include its queued writes ("includes_uncommitted":N); other clients
+  only see them after commit. Ids of documents inserted in the queue are provisional until commit.
 
 SQL (translated to DQL; the reply includes "dql" so you can see the translation)
   SELECT * | cols | COUNT(*), SUM/AVG/MIN/MAX(col), COUNT(DISTINCT col) FROM t [alias]

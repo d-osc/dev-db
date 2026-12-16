@@ -535,14 +535,14 @@ fn empty_result(out *buf.Buf, db *DB, cmd *query.Cmd, with_docs bool) {
 
 fn cmd_find(db *DB, cmd *query.Cmd, out *buf.Buf) {
     unsafe {
-        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        let c = coll_for(db, cmd, false)
         if c == null {
             empty_result(out, db, cmd, true)
             return
         }
         let p = (*cmd).plan
         let jn = joins_make(db, cmd)
-        let held = lock_reads(db, c, jn)
+        let held = lock_reads(db, cmd, c, jn)
         joins_bind(cmd, c, jn)
         engine.bind(p, c)
         let bits = engine.select(p, c)
@@ -631,7 +631,7 @@ fn joins_make(db *DB, cmd *query.Cmd) *Joins {
         let j = sys.alloc(56) as *Joins
         *j = Joins(n, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64)
         for k in 0..n {
-            (*j).colls[k] = find_coll(db, jget(cmd, k, 0) as *u8, jget(cmd, k, 1)) as i64
+            (*j).colls[k] = lookup(db, cmd, jget(cmd, k, 0) as *u8, jget(cmd, k, 1)) as i64
         }
         return j
     }
@@ -650,13 +650,13 @@ fn joins_free(j *Joins) {
 }
 
 // read lock ของ c และทุก collection ปลายทาง ตามลำดับใน catalog (กัน deadlock) — คืนรายการที่ lock ไว้
-fn lock_reads(db *DB, c *store.Coll, j *Joins) *vec.V64 {
+fn lock_reads(db *DB, cmd *query.Cmd, c *store.Coll, j *Joins) *vec.V64 {
     unsafe {
         let set = vec.new64(4)
-        vec.push64(set, c as i64)
+        if not held(cmd, c) { vec.push64(set, c as i64) }
         for k in 0..(*j).n {
             let jc = (*j).colls[k]
-            if jc != 0 {
+            if jc != 0 and not held(cmd, jc as *store.Coll) {
                 let seen = false
                 for q in 0..vec.len64(set) {
                     if vec.get64(set, q) == jc { seen = true }
@@ -665,6 +665,7 @@ fn lock_reads(db *DB, c *store.Coll, j *Joins) *vec.V64 {
             }
         }
         let m = vec.len64(set)
+        if m == 0 { return set }
         if m > 1 {
             let ord = vec.new64(m)
             sys.rlock((*db).lock)
@@ -790,13 +791,13 @@ fn joined_docs(out *buf.Buf, cmd *query.Cmd, c *store.Coll, rows *vec.V64, field
 
 fn cmd_get(db *DB, cmd *query.Cmd, out *buf.Buf) {
     unsafe {
-        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        let c = coll_for(db, cmd, false)
         if c == null {
             empty_result(out, db, cmd, true)
             return
         }
         let jn = joins_make(db, cmd)
-        let held = lock_reads(db, c, jn)
+        let held = lock_reads(db, cmd, c, jn)
         joins_bind(cmd, c, jn)
         let fields = resolve_fields(cmd, c)
         let ids = (*cmd).ids
@@ -827,14 +828,14 @@ fn cmd_get(db *DB, cmd *query.Cmd, out *buf.Buf) {
 
 fn cmd_count(db *DB, cmd *query.Cmd, out *buf.Buf) {
     unsafe {
-        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        let c = coll_for(db, cmd, false)
         if c == null {
             buf.text(out, "{\"ok\":true,\"count\":0")
             missing_coll(out, db, cmd)
             return
         }
         let p = (*cmd).plan
-        sys.rlock((*c).lock)
+        rl(cmd, c)
         engine.bind(p, c)
         let bits = engine.select(p, c)
         let n = (*c).n
@@ -843,7 +844,7 @@ fn cmd_count(db *DB, cmd *query.Cmd, out *buf.Buf) {
         buf.num(out, total)
         if (*cmd).byn > 0 { groups(out, cmd, c, bits) }
         warn_fields(out, p, c)
-        sys.runlock((*c).lock)
+        ru(cmd, c)
         sys.release(bits as *u8)
     }
 }
@@ -1019,7 +1020,7 @@ fn group_key(c *store.Coll, ci i64, r i64, out *buf.Buf) {
 
 fn cmd_aggregate(db *DB, cmd *query.Cmd, out *buf.Buf) {
     unsafe {
-        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        let c = coll_for(db, cmd, false)
         if c == null {
             buf.text(out, "{\"ok\":true,\"groups\":0,\"count\":0,\"docs\":[]")
             missing_coll(out, db, cmd)
@@ -1030,7 +1031,7 @@ fn cmd_aggregate(db *DB, cmd *query.Cmd, out *buf.Buf) {
         let ng = 0
         if (*cmd).groups != null { ng = vec.len64((*cmd).groups) / 2 }
         let na = vec.len64((*cmd).aggs) / 5
-        sys.rlock((*c).lock)
+        rl(cmd, c)
         engine.bind(p, c)
         let bits = engine.select(p, c)
         let n = (*c).n
@@ -1270,7 +1271,7 @@ fn cmd_aggregate(db *DB, cmd *query.Cmd, out *buf.Buf) {
             }
         }
         if unknown > 0 { buf.byte(warn, 93) }
-        sys.runlock((*c).lock)
+        ru(cmd, c)
         // having / order by / limit บนผลลัพธ์
         // having ใช้ plan ของตัวเอง (plan ของ where ผูกกับคอลัมน์ของ collection หลัก ห้ามใช้กับผลลัพธ์)
         let hp = (*cmd).having
@@ -1420,14 +1421,14 @@ fn groups(out *buf.Buf, cmd *query.Cmd, c *store.Coll, bits *u64) {
 
 fn cmd_stats(db *DB, cmd *query.Cmd, out *buf.Buf) {
     unsafe {
-        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        let c = coll_for(db, cmd, false)
         if c == null {
             buf.text(out, "{\"ok\":true,\"count\":0")
             missing_coll(out, db, cmd)
             return
         }
         let p = (*cmd).plan
-        sys.rlock((*c).lock)
+        rl(cmd, c)
         engine.bind(p, c)
         let bits = engine.select(p, c)
         let ci = field_index(cmd, c, (*cmd).ofoff, (*cmd).ofn)
@@ -1478,21 +1479,21 @@ fn cmd_stats(db *DB, cmd *query.Cmd, out *buf.Buf) {
             buf.real(out, sum / (cnt as f64))
         }
         warn_fields(out, p, c)
-        sys.runlock((*c).lock)
+        ru(cmd, c)
         sys.release(bits as *u8)
     }
 }
 
 fn cmd_search(db *DB, cmd *query.Cmd, out *buf.Buf) {
     unsafe {
-        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        let c = coll_for(db, cmd, false)
         if c == null {
             empty_result(out, db, cmd, true)
             return
         }
         let p = (*cmd).plan
         let jn = joins_make(db, cmd)
-        let held = lock_reads(db, c, jn)
+        let held = lock_reads(db, cmd, c, jn)
         joins_bind(cmd, c, jn)
         engine.bind(p, c)
         let n = (*c).n
@@ -1563,13 +1564,13 @@ fn cmd_collections(db *DB, out *buf.Buf) {
 
 fn cmd_describe(db *DB, cmd *query.Cmd, out *buf.Buf) {
     unsafe {
-        let c = find_coll(db, (*cmd).cp, (*cmd).cn)
+        let c = coll_for(db, cmd, false)
         if c == null {
             fail(out, "collection not found")
             missing_coll(out, db, cmd)
             return
         }
-        sys.rlock((*c).lock)
+        rl(cmd, c)
         buf.text(out, "{\"ok\":true,\"collection\":")
         buf.jstr(out, (*c).name, (*c).nlen)
         buf.text(out, ",\"count\":")
@@ -1624,7 +1625,7 @@ fn cmd_describe(db *DB, cmd *query.Cmd, out *buf.Buf) {
         buf.num(out, strmap.count((*c).toks))
         buf.text(out, ",\"watchers\":")
         buf.num(out, vec.len64((*c).subs))
-        sys.runlock((*c).lock)
+        ru(cmd, c)
     }
 }
 
@@ -1714,7 +1715,7 @@ fn cmd_insert(db *DB, cmd *query.Cmd, out *buf.Buf) {
             let row = store.new_row(c)
             if first < 0 { first = row }
             store.apply_object(c, row, p + vec.get64(spans, k), vec.get64(spans, k + 1), false)
-            if nsubs(c) > 0 { notify_insert(c, row) }
+            if (*cmd).txc != 0 { tx_touch(cmd, c, row) } else if nsubs(c) > 0 { notify_insert(c, row) }
             count += 1
             k += 2
         }
@@ -1738,8 +1739,13 @@ fn cmd_insert(db *DB, cmd *query.Cmd, out *buf.Buf) {
 }
 
 // แก้แถวที่กำหนดด้วย JSON object (เรียกขณะถือ write lock)
-fn update_row(c *store.Coll, row i64, p *u8, n i64) {
+fn update_row(cmd *query.Cmd, c *store.Coll, row i64, p *u8, n i64) {
     unsafe {
+        if (*cmd).txc != 0 {
+            tx_touch(cmd, c, row)
+            store.apply_object(c, row, p, n, true)
+            return
+        }
         if nsubs(c) > 0 {
             let flags = before(c, row)
             store.apply_object(c, row, p, n, true)
@@ -1750,8 +1756,13 @@ fn update_row(c *store.Coll, row i64, p *u8, n i64) {
     }
 }
 
-fn delete_one(c *store.Coll, row i64) {
+fn delete_one(cmd *query.Cmd, c *store.Coll, row i64) {
     unsafe {
+        if (*cmd).txc != 0 {
+            tx_touch(cmd, c, row)
+            store.delete_row(c, row)
+            return
+        }
         if nsubs(c) > 0 {
             let flags = before(c, row)
             store.delete_row(c, row)
@@ -1808,7 +1819,7 @@ fn cmd_update(db *DB, cmd *query.Cmd, out *buf.Buf) {
         }
         wl(cmd, c)
         let rows = targets(cmd, c)
-        for i in 0..vec.len64(rows) { update_row(c, vec.get64(rows, i), (*cmd).jp, (*cmd).jn) }
+        for i in 0..vec.len64(rows) { update_row(cmd, c, vec.get64(rows, i), (*cmd).jp, (*cmd).jn) }
         let count = vec.len64(rows)
         if count > 0 { log_w(db, cmd) }
         buf.text(out, "{\"ok\":true,\"updated\":")
@@ -1837,7 +1848,7 @@ fn cmd_delete(db *DB, cmd *query.Cmd, out *buf.Buf) {
         }
         wl(cmd, c)
         let rows = targets(cmd, c)
-        for i in 0..vec.len64(rows) { delete_one(c, vec.get64(rows, i)) }
+        for i in 0..vec.len64(rows) { delete_one(cmd, c, vec.get64(rows, i)) }
         let count = vec.len64(rows)
         if count > 0 { log_w(db, cmd) }
         buf.text(out, "{\"ok\":true,\"deleted\":")
@@ -1948,9 +1959,9 @@ fn cmd_upsert(db *DB, cmd *query.Cmd, out *buf.Buf) {
         if created {
             row = store.new_row(c)
             store.apply_object(c, row, (*cmd).jp, (*cmd).jn, false)
-            if nsubs(c) > 0 { notify_insert(c, row) }
+            if (*cmd).txc != 0 { tx_touch(cmd, c, row) } else if nsubs(c) > 0 { notify_insert(c, row) }
         } else {
-            update_row(c, row, (*cmd).jp, (*cmd).jn)
+            update_row(cmd, c, row, (*cmd).jp, (*cmd).jn)
         }
         log_w(db, cmd)
         wu(cmd, c)
@@ -2319,7 +2330,7 @@ fn cmd_compact(db *DB, out *buf.Buf) {
 
 fn coll_for(db *DB, cmd *query.Cmd, create bool) *store.Coll {
     unsafe {
-        if (*cmd).mode == 2 { return (*cmd).hc as *store.Coll }
+        if (*cmd).mode == 2 or (*cmd).txc != 0 { return (*cmd).hc as *store.Coll }
         if create { return ensure_coll(db, (*cmd).cp, (*cmd).cn) }
         return find_coll(db, (*cmd).cp, (*cmd).cn)
     }
@@ -2341,6 +2352,291 @@ fn tx_forbidden(k i64) bool {
     }
 }
 
+// ---------- overlay: อ่านภายใน transaction ให้เห็นการเขียนในคิวของตัวเอง ----------
+//
+// ภายในคำสั่งอ่านเดียว: lock ทุก collection ที่เกี่ยวข้อง (ตามลำดับใน catalog) → ใส่คำสั่งในคิวลงไป
+// โดยเก็บ undo ทุกแถวที่แตะ → อ่าน → ย้อนคืนทั้งหมด → ปล่อย lock
+// ไม่มี lock ค้างข้าม round trip (worker thread หนึ่งตัวดูแลหลาย connection) และคนอื่นไม่เห็นข้อมูลที่ยังไม่ commit
+// id ของเอกสารที่ insert ในคิวเป็นค่าชั่วคราว (ค่าจริงกำหนดตอน commit)
+
+struct Tx { held *vec.V64; ints *vec.V64; fl *f64; fn_ i64; fcap i64; touched *strmap.SMap; recs *vec.V64 }
+
+fn tx_make() *Tx {
+    unsafe {
+        let t = sys.alloc(56) as *Tx
+        *t = Tx(vec.new64(8), vec.new64(64), sys.alloc(64 * 8) as *f64, 0, 64, strmap.make(), vec.new64(16))
+        return t
+    }
+}
+
+fn tx_free(t *Tx) {
+    unsafe {
+        vec.free64((*t).held)
+        vec.free64((*t).ints)
+        vec.free64((*t).recs)
+        sys.release((*t).fl as *u8)
+        strmap.free((*t).touched)
+        sys.release(t as *u8)
+    }
+}
+
+fn tx_holds(t *Tx, c *store.Coll) bool {
+    unsafe {
+        let h = (*t).held
+        let k = 0
+        while k < vec.len64(h) {
+            if vec.get64(h, k) == (c as i64) { return true }
+            k += 2
+        }
+        return false
+    }
+}
+
+fn held(cmd *query.Cmd, c *store.Coll) bool {
+    unsafe {
+        if (*cmd).txc == 0 or c == null { return false }
+        return tx_holds((*cmd).txc as *Tx, c)
+    }
+}
+
+fn rl(cmd *query.Cmd, c *store.Coll) { unsafe { if not held(cmd, c) { sys.rlock((*c).lock) } } }
+fn ru(cmd *query.Cmd, c *store.Coll) { unsafe { if not held(cmd, c) { sys.runlock((*c).lock) } } }
+
+fn tx_n0(t *Tx, c *store.Coll) i64 {
+    unsafe {
+        let h = (*t).held
+        let k = 0
+        while k < vec.len64(h) {
+            if vec.get64(h, k) == (c as i64) { return vec.get64(h, k + 1) }
+            k += 2
+        }
+        return 0
+    }
+}
+
+// catalog lookup ระหว่าง overlay: ไม่ต้อง lock catalog ซ้ำ ใช้ collection ที่ถืออยู่ก่อน
+fn lookup(db *DB, cmd *query.Cmd, p *u8, n i64) *store.Coll {
+    unsafe {
+        if (*cmd).txc != 0 {
+            let h = (*((*cmd).txc as *Tx)).held
+            let k = 0
+            while k < vec.len64(h) {
+                let c = vec.get64(h, k) as *store.Coll
+                if (*c).nlen == n and sys.eq_bytes((*c).name, n, p, n) { return c }
+                k += 2
+            }
+            return null as *store.Coll
+        }
+        return find_coll(db, p, n)
+    }
+}
+
+fn tx_key(c *store.Coll, row i64, out *buf.Buf) {
+    unsafe {
+        let a = c as i64
+        for k in 0..8 { buf.byte(out, (a >> (k * 8)) & 255) }
+        for k in 0..8 { buf.byte(out, (row >> (k * 8)) & 255) }
+    }
+}
+
+// เก็บสำเนาของแถวก่อนแก้ครั้งแรกใน overlay
+fn tx_touch(cmd *query.Cmd, c *store.Coll, row i64) {
+    unsafe {
+        let t = (*cmd).txc as *Tx
+        let k = buf.make(16)
+        tx_key(c, row, k)
+        let before_n = strmap.count((*t).touched)
+        strmap.intern((*t).touched, buf.ptr(k), buf.len(k))
+        buf.free(k)
+        if strmap.count((*t).touched) == before_n { return }
+        let ints = (*t).ints
+        vec.push64((*t).recs, vec.len64(ints))
+        vec.push64(ints, c as i64)
+        vec.push64(ints, row)
+        if row >= tx_n0(t, c) {
+            vec.push64(ints, 1)
+            return
+        }
+        let nc = store.ncols(c)
+        vec.push64(ints, 0)
+        if store.is_alive(c, row) { vec.push64(ints, 1) } else { vec.push64(ints, 0) }
+        vec.push64(ints, nc)
+        if (*t).fn_ + nc > (*t).fcap {
+            let cap = ((*t).fn_ + nc) * 2 + 16
+            (*t).fl = sys.grow((*t).fl as *u8, cap * 8) as *f64
+            (*t).fcap = cap
+        }
+        vec.push64(ints, (*t).fn_)
+        for ci in 0..nc {
+            vec.push64(ints, store.cell_tag(c, ci, row))
+            vec.push64(ints, store.cell_val(c, ci, row))
+            (*t).fl[(*t).fn_ + ci] = store.cell_f(c, ci, row)
+        }
+        (*t).fn_ += nc
+    }
+}
+
+// ย้อนทุกแถวที่ overlay แตะ (ลำดับย้อนกลับ) แล้วตัดแถวที่เพิ่มขึ้น
+fn tx_undo(t *Tx) {
+    unsafe {
+        let ints = (*t).ints
+        let recs = (*t).recs
+        let q = vec.len64(recs) - 1
+        while q >= 0 {
+            let at = vec.get64(recs, q)
+            let c = vec.get64(ints, at) as *store.Coll
+            let row = vec.get64(ints, at + 1)
+            if vec.get64(ints, at + 2) == 1 {
+                store.delete_row(c, row)
+            } else {
+                let was = vec.get64(ints, at + 3) != 0
+                let nc = vec.get64(ints, at + 4)
+                let foff = vec.get64(ints, at + 5)
+                for ci in 0..store.ncols(c) {
+                    let tg = 0
+                    let v = 0
+                    let f = 0.0
+                    if ci < nc {
+                        tg = vec.get64(ints, at + 6 + ci * 2)
+                        v = vec.get64(ints, at + 7 + ci * 2)
+                        f = (*t).fl[foff + ci]
+                    }
+                    if store.cell_tag(c, ci, row) != tg or store.cell_val(c, ci, row) != v or store.cell_f(c, ci, row) != f {
+                        store.restore_cell(c, ci, row, tg, v, f)
+                    }
+                }
+                store.set_alive(c, row, was)
+                if was { store.retext(c, row) }
+            }
+            q -= 1
+        }
+        let h = (*t).held
+        let k = 0
+        while k < vec.len64(h) {
+            store.truncate_rows(vec.get64(h, k) as *store.Coll, vec.get64(h, k + 1))
+            k += 2
+        }
+    }
+}
+
+// รันคำสั่งอ่านภายใน transaction ที่มีการเขียนในคิว
+fn tx_overlay_read(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
+    unsafe {
+        let q = (*cn).txq
+        let qp = buf.ptr(q)
+        let qn = buf.len(q)
+        let cmds = vec.new64(8)
+        let colls = vec.new64(4)
+        let s = 0
+        for i in 0..qn {
+            if qp[i] == (10 as u8) {
+                let w = query.cmd_make(qp + s, i - s)
+                query.parse(w)
+                let k = (*w).kind
+                let c = null as *store.Coll
+                if k == query.INSERT() or k == query.UPSERT() { c = ensure_coll(db, (*w).cp, (*w).cn) } else { c = find_coll(db, (*w).cp, (*w).cn) }
+                (*w).mode = 2
+                (*w).hc = c as i64
+                vec.push64(cmds, w as i64)
+                if c != null { add_unique(colls, c) }
+                s = i + 1
+            }
+        }
+        let main = find_coll(db, (*cmd).cp, (*cmd).cn)
+        if main != null { add_unique(colls, main) }
+        if (*cmd).joins != null {
+            let q2 = 0
+            while q2 < vec.len64((*cmd).joins) {
+                let jc = find_coll(db, vec.get64((*cmd).joins, q2) as *u8, vec.get64((*cmd).joins, q2 + 1))
+                if jc != null { add_unique(colls, jc) }
+                q2 += 8
+            }
+        }
+        sort_by_catalog(db, colls)
+        let t = tx_make()
+        for j in 0..vec.len64(colls) {
+            let c = vec.get64(colls, j) as *store.Coll
+            sys.wlock((*c).lock)
+            vec.push64((*t).held, c as i64)
+            vec.push64((*t).held, (*c).n)
+        }
+        let scratch = buf.make(256)
+        for i in 0..vec.len64(cmds) {
+            let w = vec.get64(cmds, i) as *query.Cmd
+            (*w).txc = t as i64
+            let k = (*w).kind
+            buf.clear(scratch)
+            if k == query.INSERT() { cmd_insert(db, w, scratch) }
+            if k == query.UPSERT() { cmd_upsert(db, w, scratch) }
+            if k == query.UPDATE() { cmd_update(db, w, scratch) }
+            if k == query.DELETE() { cmd_delete(db, w, scratch) }
+        }
+        (*cmd).txc = t as i64
+        (*cmd).hc = main as i64
+        let k = (*cmd).kind
+        if k == query.FIND() { cmd_find(db, cmd, out) }
+        if k == query.GET() { cmd_get(db, cmd, out) }
+        if k == query.COUNT() { cmd_count(db, cmd, out) }
+        if k == query.STATS() { cmd_stats(db, cmd, out) }
+        if k == query.SEARCH() { cmd_search(db, cmd, out) }
+        if k == query.AGGREGATE() { cmd_aggregate(db, cmd, out) }
+        if k == query.DESCRIBE() { cmd_describe(db, cmd, out) }
+        tx_undo(t)
+        let j = vec.len64(colls) - 1
+        while j >= 0 {
+            sys.wunlock((*(vec.get64(colls, j) as *store.Coll)).lock)
+            j -= 1
+        }
+        tx_free(t)
+        buf.free(scratch)
+        for i in 0..vec.len64(cmds) { query.cmd_free(vec.get64(cmds, i) as *query.Cmd) }
+        vec.free64(cmds)
+        vec.free64(colls)
+        buf.text(out, ",\"includes_uncommitted\":")
+        buf.num(out, (*cn).txn)
+    }
+}
+
+fn add_unique(v *vec.V64, c *store.Coll) {
+    unsafe {
+        for j in 0..vec.len64(v) {
+            if vec.get64(v, j) == (c as i64) { return }
+        }
+        vec.push64(v, c as i64)
+    }
+}
+
+fn sort_by_catalog(db *DB, colls *vec.V64) {
+    unsafe {
+        let nc = vec.len64(colls)
+        let order = vec.new64(nc + 1)
+        sys.rlock((*db).lock)
+        for j in 0..nc { vec.push64(order, coll_index(db, vec.get64(colls, j) as *store.Coll)) }
+        sys.runlock((*db).lock)
+        let cd = vec.data64(colls)
+        let od = vec.data64(order)
+        for a in 1..nc {
+            let x = cd[a]
+            let xo = od[a]
+            let b = a - 1
+            while b >= 0 and od[b] > xo {
+                cd[b + 1] = cd[b]
+                od[b + 1] = od[b]
+                b -= 1
+            }
+            cd[b + 1] = x
+            od[b + 1] = xo
+        }
+        vec.free64(order)
+    }
+}
+
+fn tx_read(k i64) bool {
+    unsafe {
+        return k == query.FIND() or k == query.GET() or k == query.COUNT() or k == query.STATS() or k == query.SEARCH() or k == query.AGGREGATE() or k == query.DESCRIBE()
+    }
+}
+
 fn cmd_begin(cn *conn.Conn, out *buf.Buf) {
     unsafe {
         if cn == null {
@@ -2351,7 +2647,7 @@ fn cmd_begin(cn *conn.Conn, out *buf.Buf) {
         buf.clear((*cn).txq)
         (*cn).txn = 0
         (*cn).intx = 1
-        buf.text(out, "{\"ok\":true,\"transaction\":\"open\",\"note\":\"writes are queued until commit; reads see committed data\"")
+        buf.text(out, "{\"ok\":true,\"transaction\":\"open\",\"note\":\"writes are queued until commit; reads inside the transaction include them, others see them after commit\"")
     }
 }
 
@@ -2669,6 +2965,8 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             hint_begin(out)
             buf.text(out, "only insert, upsert, update and delete can be queued; commit or rollback first")
             hint_end(out)
+        } else if cn != null and (*cn).intx != 0 and (*cn).txn > 0 and tx_read((*cmd).kind) {
+            tx_overlay_read(db, cn, cmd, out)
         } else if cn != null and (*cn).intx != 0 and is_write((*cmd).kind) {
             // ตรวจแล้วเข้าคิว
             (*cmd).mode = 1

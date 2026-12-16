@@ -25,6 +25,8 @@ extern fn sys_rwinit(l *void, attr *void) i32
 extern fn sys_rdlock(l *void) i32
 extern fn sys_wrlock(l *void) i32
 extern fn sys_rwunlock(l *void) i32
+extern fn sys_trywrlock(l *void) i32
+extern fn sys_tryrdlock(l *void) i32
 extern fn sys_errno() *i32
 
 extern fn open(path *u8, flags i32, ...) i32
@@ -165,6 +167,8 @@ fn rlock(l *u8) { unsafe { sys_rdlock(l as *void) } }
 fn runlock(l *u8) { unsafe { sys_rwunlock(l as *void) } }
 fn wlock(l *u8) { unsafe { sys_wrlock(l as *void) } }
 fn wunlock(l *u8) { unsafe { sys_rwunlock(l as *void) } }
+fn try_wlock(l *u8) bool { unsafe { return sys_trywrlock(l as *void) == (0 as i32) } }
+fn try_rlock(l *u8) bool { unsafe { return sys_tryrdlock(l as *void) == (0 as i32) } }
 
 // ---------- time ----------
 
