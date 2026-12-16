@@ -300,7 +300,7 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 python tests\run_all.py     # รันทุกชุด
 ```
 
-ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 451 เคส) และผ่านครบทั้งบน Windows และ Linux:
+ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 455 เคส) และผ่านครบทั้งบน Windows และ Linux:
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
@@ -316,7 +316,7 @@ python tests\run_all.py     # รันทุกชุด
 | `test_checkpoint.py` | 53 | compact → restart ได้คำตอบเหมือนเดิม (RAM และ `--paged`), checkpoint หาย, checkpoint อัตโนมัติ, replica ต่อข้าม checkpoint ของ leader |
 | `test_ckpt_live.py` | 36 | checkpoint และ compact ขณะ 4 client เขียนต่อเนื่อง: การเขียนไม่หยุดรอนาน, index ถูกต้องเท่ากับ compact ตอนเงียบ, restart ได้สถานะเดิมทุกอย่าง |
 | `test_parallel.py` | 46 | `--query-threads 8` ได้คำตอบเท่ากับ thread เดียวทุกคำสั่ง (filter, order by, aggregate, stats, count by, search; 400,000 เอกสาร) รวม 12 client ใช้ pool พร้อมกัน |
-| `test_router.py` | 73 | router 3 shard เทียบกับเครื่องเดียว: find/count/search/stats/aggregate/SQL, id, upsert, watch, auth, shard ล่ม, เพิ่ม shard, rebalance (รวมระหว่างมีการเขียน) |
+| `test_router.py` | 77 | router 3 shard เทียบกับเครื่องเดียว: find/count/search/stats/aggregate/SQL, id, upsert, watch, auth, shard ล่ม, เพิ่ม shard, rebalance (รวมระหว่างมีการเขียน) |
 | `test_mcp.py` | 10 | MCP protocol แบบเดียวกับที่ agent ใช้ |
 
 ## โครงสร้างโค้ด
@@ -357,6 +357,7 @@ python tests\run_all.py     # รันทุกชุด
 - ต้องไม่สลับลำดับใน `--shards` และระหว่าง `rebalance` ควรเขียนผ่าน router เท่านั้น (การเขียนตรงไปที่ shard ไม่ถูกพักระหว่างย้าย)
 - router จำตำแหน่งของเอกสารที่ถูกย้ายไว้ในตาราง id → shard (โหลดใหม่จาก shard ทุกครั้งที่เริ่ม router) จึงไปที่ shard ที่ถูกต้องได้เลย
   ถ้าตารางไม่รู้ (เช่นถูกย้ายโดย router ตัวอื่น) จะถามทุก shard หนึ่งรอบแล้วจำไว้ `ping` แสดง `moved_ids` และ `id_fallbacks`
+  เอกสารที่ถูกลบออกจากตารางเอง: `delete` ด้วย id และ `drop` ทันที, `delete ... where` ภายในราว 2 วินาที (router ตรวจกับ shard)
   ส่วน event `delete` ของ watch ที่มาจากการย้ายซ้ำครั้งที่สองขึ้นไปจะแสดง id ตามตำแหน่งชั่วคราว
 - `search` ภาษาที่ไม่เว้นวรรค (ไทย จีน ญี่ปุ่น) อาจคืน `total` เป็นค่าประมาณ (`"total_is_estimate":true`) ส่วนเอกสารที่คืนมาตรวจแล้วว่าตรงจริง
 - WAL เขียนครั้งละหนึ่ง entry ยังไม่ได้รวบหลาย entry เป็น group commit

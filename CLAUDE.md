@@ -29,6 +29,8 @@ After editing `docs/help.txt` or `web/ui.html`, regenerate `src/help.dev` / `src
   `python tools/wrap_unsafe.py src/x.dev` wraps function bodies. In `spawn(fn() ...)` closures,
   pass an `i64` and cast it back to a pointer inside a helper function.
 - `else` / `else if` must be on the same line as the closing `}`.
+- The parser stops at 32 nested frames: a long `else if` chain counts each branch, so move branch bodies into helper
+  functions (see `router.run`) instead of adding nested blocks to the chain.
 - Reserved-looking names fail to parse as functions: `new`, `str`, `int`, `float`.
 - Hex literals must fit in i64; write `~(0 as u64)` instead of `0xFFFFFFFFFFFFFFFF`.
 - String escapes: only `\n \r \t \0 \" \' \\ \$`; `${...}` interpolates, so escape `$` as `\$`.

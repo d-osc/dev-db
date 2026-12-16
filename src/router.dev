@@ -25,7 +25,8 @@ use exec
 // docs = จำนวนเอกสารล่าสุดของแต่ละ shard (จาก ping ทุก 2 วินาที + insert ที่ส่งไประหว่างนั้น)
 // mv = การเขียนถือฝั่งอ่าน, rebalance ถือฝั่งเขียนระหว่างย้ายแต่ละก้อน (การเขียนผ่าน router ไม่หายระหว่างย้าย)
 // cmap/mvec = ตาราง id → shard ของเอกสารที่ถูกย้าย ต่อ collection (ml คุม) · fb = จำนวนครั้งที่ต้องถามทุก shard
-struct Router { n i64; opts *i64; names *i64; pools *i64; lock *u8; rr i64; wseq i64; subs *vec.V64; docs *i64; mv *u8; cmap *strmap.SMap; mvec *vec.V64; ml *u8; fb i64 }
+struct Router { n i64; opts *i64; names *i64; pools *i64; lock *u8; rr i64; wseq i64; subs *vec.V64; docs *i64; mv *u8; cmap *strmap.SMap; mvec *vec.V64; ml *u8; fb i64; sweep i64 }
+// sweep = มี delete where ใน collection ที่มีตาราง → thread ตรวจตารางรอบถัดไป
 
 // watch หนึ่งรายการของ client: stream เฉพาะต่อ shard + thread อ่าน event
 struct RSub { id i64; cn *conn.Conn; sts *i64; live i64; stop i64; rt *Router }
@@ -35,8 +36,8 @@ fn SLOTS() i64 { return 1024 }
 
 fn make(n i64) *Router {
     unsafe {
-        let rt = sys.alloc(112) as *Router
-        *rt = Router(n, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.lock_new(), 0, 0, vec.new64(4), sys.zalloc(n * 8 + 8) as *i64, sys.lock_new(), strmap.make(), vec.new64(4), sys.lock_new(), 0)
+        let rt = sys.alloc(120) as *Router
+        *rt = Router(n, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.lock_new(), 0, 0, vec.new64(4), sys.zalloc(n * 8 + 8) as *i64, sys.lock_new(), strmap.make(), vec.new64(4), sys.lock_new(), 0, 0)
         for s in 0..n { (*rt).pools[s] = vec.new64(8) as i64 }
         return rt
     }
@@ -114,6 +115,30 @@ fn imap_put(m *IMap, k i64, v i64) {
     }
 }
 
+// ลบ key แบบเลื่อนตัวถัดไปกลับ (linear probing ไม่ต้องใช้ tombstone) คืน true ถ้ามี key นี้
+fn imap_del(m *IMap, k i64) bool {
+    unsafe {
+        let mask = (*m).cap - 1
+        let i = imap_slot(m, k)
+        if (*m).keys[i] == 0 { return false }
+        (*m).keys[i] = 0
+        (*m).count -= 1
+        let j = (i + 1) & mask
+        while (*m).keys[j] != 0 {
+            let kj = (*m).keys[j]
+            let vj = (*m).vals[j]
+            (*m).keys[j] = 0
+            (*m).count -= 1
+            let t = imap_slot(m, kj)
+            (*m).keys[t] = kj
+            (*m).vals[t] = vj
+            (*m).count += 1
+            j = (j + 1) & mask
+        }
+        return true
+    }
+}
+
 fn LOCAL_BITS() i64 { return 1099511627776 }
 
 // ตำแหน่งของ id สากล g ใน collection: shard และ id ใน shard (คืน false ถ้าไม่ได้ถูกย้าย/ไม่รู้)
@@ -141,6 +166,140 @@ fn remember(rt *Router, cp *u8, cn i64, g i64, s i64, l i64) {
         }
         imap_put(vec.get64((*rt).mvec, ci) as *IMap, g, s * LOCAL_BITS() + l)
         sys.wunlock((*rt).ml)
+    }
+}
+
+// ลืม id (เอกสารถูกลบแล้ว) · v >= 0: ลืมเฉพาะเมื่อตารางยังชี้ที่เดิม (กันชนกับ rebalance ที่เพิ่งย้าย)
+fn forget(rt *Router, cp *u8, cn i64, g i64, v i64) {
+    unsafe {
+        sys.wlock((*rt).ml)
+        let ci = strmap.find((*rt).cmap, cp, cn)
+        if ci >= 0 {
+            let m = vec.get64((*rt).mvec, ci) as *IMap
+            if v < 0 or imap_get(m, g) == v { imap_del(m, g) }
+        }
+        sys.wunlock((*rt).ml)
+    }
+}
+
+// drop: ลืมทั้ง collection
+fn forget_coll(rt *Router, cp *u8, cn i64) {
+    unsafe {
+        sys.wlock((*rt).ml)
+        let ci = strmap.find((*rt).cmap, cp, cn)
+        if ci >= 0 {
+            let m = vec.get64((*rt).mvec, ci) as *IMap
+            sys.zero((*m).keys as *u8, (*m).cap * 8)
+            (*m).count = 0
+        }
+        sys.wunlock((*rt).ml)
+    }
+}
+
+fn has_moved(rt *Router, cp *u8, cn i64) bool {
+    unsafe {
+        sys.rlock((*rt).ml)
+        let ci = strmap.find((*rt).cmap, cp, cn)
+        let yes = ci >= 0 and (*(vec.get64((*rt).mvec, ci) as *IMap)).count > 0
+        sys.runlock((*rt).ml)
+        return yes
+    }
+}
+
+// ตรวจทุก id ในตารางกับ shard ที่ตารางชี้: เอกสารไม่อยู่แล้ว (หรือไม่ใช่ id เดิม) → ลืม
+fn sweep(rt *Router) {
+    unsafe {
+        let N = (*rt).n
+        // คัดลอกรายการไว้ก่อน (ไม่ถือ lock ระหว่างถาม shard)
+        let cols = vec.new64(4)
+        let lists = vec.new64(4)
+        sys.rlock((*rt).ml)
+        for ci in 0..strmap.count((*rt).cmap) {
+            let m = vec.get64((*rt).mvec, ci) as *IMap
+            if (*m).count > 0 {
+                let l = vec.new64((*m).count * 2 + 2)
+                for i in 0..(*m).cap {
+                    if (*m).keys[i] != 0 {
+                        vec.push64(l, (*m).keys[i])
+                        vec.push64(l, (*m).vals[i])
+                    }
+                }
+                vec.push64(cols, ci)
+                vec.push64(lists, l as i64)
+            }
+        }
+        sys.runlock((*rt).ml)
+        for x in 0..vec.len64(cols) {
+            sys.rlock((*rt).ml)
+            let cp = strmap.at((*rt).cmap, vec.get64(cols, x))
+            let cn = strmap.size((*rt).cmap, vec.get64(cols, x))
+            let cname = sys.cstr(cp, cn)
+            sys.runlock((*rt).ml)
+            let l = vec.get64(lists, x) as *vec.V64
+            let k = vec.len64(l) / 2
+            let a = 0
+            while a < k {
+                let e = a + 1000
+                if e > k { e = k }
+                // ส่งเป็นรายการ id ใน shard ของแต่ละ shard
+                let q = bufs(rt)
+                for s in 0..N {
+                    let b = buf.make(256)
+                    buf.text(b, "get ")
+                    buf.bytes(b, cname, cn)
+                    buf.text(b, " [")
+                    let cnt = 0
+                    for i in a..e {
+                        let v = vec.get64(l, i * 2 + 1)
+                        if v / LOCAL_BITS() == s {
+                            if cnt > 0 { buf.byte(b, 44) }
+                            buf.num(b, v % LOCAL_BITS())
+                            cnt += 1
+                        }
+                    }
+                    buf.text(b, "] fields id, _gid\n")
+                    if cnt > 0 { q[s] = b as i64 } else { buf.free(b) }
+                }
+                let r = reply_bufs(rt)
+                let bad = ask(rt, q, r, true)
+                if bad < 0 {
+                    // ที่ยังอยู่จริง: (shard, id ใน shard, _gid) ตรงกับตาราง
+                    let alive = imap_make()
+                    for s in 0..N {
+                        if q[s] != 0 {
+                            let rp = rep_ptr(r, s)
+                            let vs: i64 = 0
+                            let vn: i64 = 0
+                            if find_key(rp, rep_len(r, s), sys.sptr("docs"), 4, &vs, &vn) {
+                                let it = it_make(rp + vs, vn)
+                                while next_elem(it) {
+                                    let dp = rp + vs + (*it).vs
+                                    let g = gid_of_moved(dp, (*it).vn)
+                                    let lid = int_key(dp, (*it).vn, "id")
+                                    if g > 0 { imap_put(alive, g, s * LOCAL_BITS() + lid) }
+                                }
+                                it_free(it)
+                            }
+                        }
+                    }
+                    for i in a..e {
+                        let g = vec.get64(l, i * 2)
+                        let v = vec.get64(l, i * 2 + 1)
+                        if imap_get(alive, g) != v { forget(rt, cname, cn, g, v) }
+                    }
+                    sys.release((*alive).keys as *u8)
+                    sys.release((*alive).vals as *u8)
+                    sys.release(alive as *u8)
+                }
+                bufs_free(rt, q)
+                bufs_free(rt, r)
+                a = e
+            }
+            sys.release(cname)
+            vec.free64(l)
+        }
+        vec.free64(cols)
+        vec.free64(lists)
     }
 }
 
@@ -282,6 +441,11 @@ fn stats_loop(rp i64) i64 {
         load_moved(rt)
         while true {
             refresh(rt)
+            sys.wlock((*rt).lock)
+            let due = (*rt).sweep
+            (*rt).sweep = 0
+            sys.wunlock((*rt).lock)
+            if due != 0 { sweep(rt) }
             sys.sleep_ms(2000)
         }
         return 0
@@ -1250,6 +1414,17 @@ fn do_ids(rt *Router, cmd *query.Cmd, p *u8, n i64, out *buf.Buf) bool {
                 buf.free(fb)
             }
             buf.free(miss)
+            // ยังไม่เจอแม้ถามทุก shard: ถ้าอยู่ในตารางแสดงว่าถูกลบไปแล้ว
+            if nm > 0 {
+                for jx in 0..vec.len64(ids0) {
+                    let g = vec.get64(ids0, jx)
+                    let hit = false
+                    for ix in 0..docs_n(d) {
+                        if vec.get64((*d).gids, ix) == g { hit = true }
+                    }
+                    if not hit { forget(rt, (*cmd).cp, (*cmd).cn, g, -1) }
+                }
+            }
             // เรียงตามลำดับ id ที่ขอ
             let ids = (*cmd).ids
             let cnt = 0
@@ -1312,6 +1487,11 @@ fn do_ids(rt *Router, cmd *query.Cmd, p *u8, n i64, out *buf.Buf) bool {
                 buf.free(fb)
             }
             buf.free(lst)
+            // ลบสำเร็จ: id เหล่านี้ไม่มีเอกสารแล้ว → ลืมจากตาราง
+            if kind == query.DELETE() {
+                let ids2 = (*cmd).ids
+                for jx in 0..vec.len64(ids2) { forget(rt, (*cmd).cp, (*cmd).cn, vec.get64(ids2, jx), -1) }
+            }
             buf.text(out, "{\"ok\":true,\"")
             buf.text(out, key)
             buf.text(out, "\":")
@@ -2503,6 +2683,28 @@ fn do_rebalance(rt *Router, out *buf.Buf) bool {
     }
 }
 
+// delete where: ถ้า collection มีเอกสารที่ถูกย้าย ให้ thread ตรวจตาราง id รอบถัดไป
+fn do_delete_where(rt *Router, cmd *query.Cmd, p *u8, n i64, out *buf.Buf) bool {
+    unsafe {
+        let ok = do_sum(rt, p, n, "deleted", out)
+        if ok and has_moved(rt, (*cmd).cp, (*cmd).cn) {
+            sys.wlock((*rt).lock)
+            (*rt).sweep = 1
+            sys.wunlock((*rt).lock)
+        }
+        return ok
+    }
+}
+
+// drop/index/compact/backup/...: ทุก shard · drop ลืมตาราง id ของ collection นั้น
+fn do_other(rt *Router, cmd *query.Cmd, p *u8, n i64, out *buf.Buf) bool {
+    unsafe {
+        let ok = do_all(rt, p, n, out)
+        if ok and (*cmd).kind == query.DROP() { forget_coll(rt, (*cmd).cp, (*cmd).cn) }
+        return ok
+    }
+}
+
 // ---------- ทางเข้า ----------
 
 fn run(rt *Router, db *exec.DB, cn *conn.Conn, p0 *u8, n0 i64, out *buf.Buf) bool {
@@ -2578,7 +2780,7 @@ fn run(rt *Router, db *exec.DB, cn *conn.Conn, p0 *u8, n0 i64, out *buf.Buf) boo
             sys.runlock((*rt).mv)
         } else if kind == query.DELETE() {
             sys.rlock((*rt).mv)
-            ok = do_sum(rt, p, n, "deleted", out)
+            ok = do_delete_where(rt, cmd, p, n, out)
             sys.runlock((*rt).mv)
         } else if kind == query.FIND() or kind == query.SEARCH() {
             ok = do_find(rt, cmd, p, n, out)
@@ -2599,7 +2801,7 @@ fn run(rt *Router, db *exec.DB, cn *conn.Conn, p0 *u8, n0 i64, out *buf.Buf) boo
         } else if kind == query.PING() {
             ok = do_ping(rt, out)
         } else {
-            ok = do_all(rt, p, n, out)
+            ok = do_other(rt, cmd, p, n, out)
         }
         query.cmd_free(cmd)
         if dql != null { buf.free(dql) }

@@ -348,7 +348,8 @@ def rebalance_tests():
                     seen[d["id"]] = d["n"]
             return seen
         pg = r.q("ping")
-        check("router remembers where moved documents went", pg["moved_ids"] >= res["moved"], pg)
+        # เอกสารที่ย้ายแล้วถูกลบไปหนึ่งตัว (mids[2]) จึงหายจากตารางไปหนึ่ง
+        check("router remembers where moved documents went", pg["moved_ids"] == res["moved"] - 1, (pg, res["moved"]))
         fb0 = pg["id_fallbacks"]
         seen = get_all(r)
         check("reading every id needs no extra lookups", r.q("ping")["id_fallbacks"] == fb0 and len(seen) == len(live), (r.q("ping"), len(seen)))
@@ -369,6 +370,30 @@ def rebalance_tests():
         check("after a restart moved ids are found directly", r.q("ping")["id_fallbacks"] == 0 and seen == {g: ids[g] for g in live},
               (r.q("ping"), len(seen)))
 
+        print("deleted ids leave the table")
+        before = r.q("ping")["moved_ids"]
+        gone = [d["_gid"] for d in shard_clients[2].q("find t limit 5 offset 10 fields _gid")["docs"]]
+        a = r.q("delete t " + json.dumps(gone))
+        check("delete by moved ids removes them from the table", a.get("deleted") == 5 and r.q("ping")["moved_ids"] == before - 5,
+              (a, r.q("ping")["moved_ids"], before))
+        before = r.q("ping")["moved_ids"]
+        in_range = sum(sc.q("count t where n < 300 and _gid exists")["count"] for sc in shard_clients)
+        a = r.q("delete t where n < 300")
+        dropped = False
+        for _ in range(60):
+            if r.q("ping")["moved_ids"] == before - in_range:
+                dropped = True
+                break
+            time.sleep(0.1)
+        check("delete where: the router clears its table shortly after (%d moved ids)" % in_range,
+              a.get("deleted", 0) >= 290 and in_range > 0 and dropped, (a, r.q("ping")["moved_ids"], before, in_range))
+        fb = r.q("ping")["id_fallbacks"]
+        check("get of a deleted moved id finds nothing", r.q("get t " + json.dumps(gone[:2]))["count"] == 0 and r.q("ping")["moved_ids"] == before - in_range)
+        alive_ids = set()
+        for k in range(0, len(allids), 500):
+            for d in r.q("get t " + json.dumps(allids[k:k + 500]) + " fields id")["docs"]:
+                alive_ids.add(d["id"])
+
         print("rebalance while writing")
         p, c = spawn(["serve", "--memory"], BASE + 4)
         procs.append(p)
@@ -380,7 +405,7 @@ def rebalance_tests():
         rp, r = spawn(["router", "--shards", ",".join(f"127.0.0.1:{x}" for x in ports)], BASE)
         procs.append(rp)
         stop = threading.Event()
-        live_ids = [g for g in allids[3:] if g != mids[2]]
+        live_ids = [g for g in allids[3:] if g in alive_ids]
         last = {}
         new_ids = []
         errs = []
@@ -418,7 +443,8 @@ def rebalance_tests():
         check("every update made during rebalance survived (%d ids)" % len(last), not wrong and len(last) > 50, wrong[:3])
         a = r.q("get t " + json.dumps(new_ids))
         check("inserts made during rebalance are all there", a["count"] == len(new_ids), (a["count"], len(new_ids)))
-        check("total count is exact", r.q("count t")["count"] == 5999 + len(new_ids))
+        check("total count is exact", r.q("count t")["count"] == len(alive_ids) + len(new_ids))
+        check("drop clears the table", r.q("drop t")["ok"] and r.q("ping")["moved_ids"] == 0, r.q("ping"))
         r.close()
         for sc in shard_clients:
             sc.close()
