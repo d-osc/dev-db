@@ -1,0 +1,48 @@
+name: Install DevLang
+description: >-
+  Downloads the DevLang compiler for the runner's Windows architecture, checks its SHA-256 and puts it on PATH.
+  The Windows runner images already provide clang, lld-link, the MSVC libraries and the Windows SDK.
+inputs:
+  version:
+    description: DevLang release to install, without the leading v.
+    required: false
+    default: "0.5.5"
+runs:
+  using: composite
+  steps:
+    - name: Download and verify DevLang
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        # Keep in step with the DevLang checksums in the Dockerfile when the version changes.
+        $checksums = @{
+          "0.5.5" = @{
+            arm64  = "7054173f6c9eaf1172ddf22127718388d2fb542cfc325f309506870e5c32a125"
+            x86_64 = "fd4503a2ae17d0aa48871d6da1eb9817e36023fec19a9d351e984ce666a30718"
+          }
+        }
+        $arch = switch ("$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)") {
+          "Arm64" { "arm64" }
+          "X64" { "x86_64" }
+          default { throw "unsupported Windows architecture" }
+        }
+        $version = "${{ inputs.version }}"
+        if (-not $checksums.ContainsKey($version)) { throw "no DevLang checksum recorded for $version" }
+        $name = "devlang-d-v$version-windows-$arch"
+        $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+        Invoke-WebRequest "https://github.com/d-osc/DevLang/releases/download/v$version/$name.zip" -OutFile $zip
+        $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $checksums[$version][$arch]) { throw "DevLang checksum mismatch: $actual" }
+        $dest = Join-Path $env:RUNNER_TEMP "devlang"
+        Expand-Archive $zip $dest
+        $d = Get-ChildItem $dest -Recurse -Filter d.exe | Select-Object -First 1
+        if (-not $d) { throw "d.exe is missing from the archive" }
+        Add-Content $env:GITHUB_PATH $d.DirectoryName
+        $llvm = Join-Path $env:ProgramFiles "LLVM\bin"
+        if (Test-Path $llvm) { Add-Content $env:GITHUB_PATH $llvm }
+    - name: Show the toolchain
+      shell: pwsh
+      run: |
+        d --version
+        clang --version
+        lld-link --version
