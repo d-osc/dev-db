@@ -436,7 +436,7 @@ fn fixups(ck *Ck, colls *vec.V64, nc i64) {
 fn sync(ck *Ck) {
     unsafe {
         w_flush((*ck).w)
-        sys.fsync((*(*ck).w).fd)
+        if not sys.fsync((*(*ck).w).fd) { (*(*ck).w).ok = 0 }
     }
 }
 
@@ -450,7 +450,7 @@ fn finish(ck *Ck) bool {
         w_flush(w)
         if not sys.fwrite_all((*w).fd, (&sum) as *u8, 8) { (*w).ok = 0 }
         let ok = (*w).ok != 0
-        sys.fsync((*w).fd)
+        if not sys.fsync((*w).fd) { ok = false }
         sys.fclose((*w).fd)
         if ok { ok = sys.rename((*ck).tmp, (*ck).fin) }
         if not ok { sys.unlink((*ck).tmp) }

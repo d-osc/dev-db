@@ -34,6 +34,7 @@ extern fn NtReleaseSemaphore(h i64, count i32, prev *i32) i32
 extern fn NtWaitForSingleObject(h i64, alertable u8, timeout *i64) i32
 extern fn sys_osfhandle(fd i32) i64
 
+extern fn sys_sopen(path *u8, flags i32, share i32, ...) i32
 extern fn sys_open(path *u8, flags i32, ...) i32
 extern fn sys_read(fd i32, buf *u8, n u32) i32
 extern fn sys_write(fd i32, buf *u8, n u32) i32
@@ -187,6 +188,11 @@ fn sleep_ms(ms i64) {
 
 // ---------- files ----------
 
+// _SH_DENYRW: ถือ descriptor จน process จบ ระบบปล่อย lock ให้แม้โปรแกรมล่ม
+fn lock_file(path *u8) bool {
+    unsafe { return sys_sopen(path, (2 | 256 | 32768) as i32, 16 as i32, 384 as i32) >= (0 as i32) }
+}
+
 fn fopen_append(path *u8) i32 {
     // _O_WRONLY|_O_APPEND|_O_CREAT|_O_BINARY, _S_IREAD|_S_IWRITE
     unsafe { return sys_open(path, (1 | 8 | 256 | 32768) as i32, (256 | 128) as i32) }
@@ -220,7 +226,7 @@ fn fread(fd i32, p *u8, n i64) i64 {
 }
 
 fn fclose(fd i32) { unsafe { sys_close(fd) } }
-fn fsync(fd i32) { unsafe { sys_commit(fd) } }
+fn fsync(fd i32) bool { unsafe { return sys_commit(fd) == (0 as i32) } }
 fn fsize(fd i32) i64 {
     unsafe {
         let end = sys_lseek(fd, 0, 2 as i32)

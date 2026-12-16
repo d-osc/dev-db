@@ -62,6 +62,7 @@ fn to_int(p *u8, n i64, dflt i64) i64 {
         for i in 0..n {
             let c = p[i] as i64
             if c < 48 or c > 57 { return dflt }
+            if v > 922337203685477580 or (v == 922337203685477580 and c > 55) { return dflt }
             v = v * 10 + (c - 48)
         }
         return v
@@ -126,6 +127,7 @@ fn usage() {
         sys.out("               [--sync interval|always|off] [--memory] [--token T] [--read-token R]\n")
         sys.out("               [--replica-of host:port] [--leader-token T]   read-only replica\n")
         sys.out("               [--tls-cert cert.pem --tls-key key.pem]  (Windows: --tls-pfx file.pfx --tls-pass pw)\n")
+        sys.out("  devdb promote --data DIR --expect-epoch E --expect-lsn L   stop replica and isolate old leader first\n")
         sys.out("  devdb check  [--data ./data]   verify the checkpoint and every WAL checksum without changing files\n")
         sys.out("  (shell, mcp and load accept --token T, --tls and --tls-insecure; replicas --leader-tls)\n")
         sys.out("  devdb shell  [--port 7070] [--host 127.0.0.1]     interactive / pipe commands\n")
@@ -137,6 +139,19 @@ fn usage() {
         sys.out("  devdb restore <backup-file> [--data ./data] [--force]   (server stopped)\n")
         sys.out("  devdb version\n\n")
         sys.out("Once running, send 'help' (TCP) or open http://127.0.0.1:7070/ for the query language.\n")
+    }
+}
+
+// lock file อยู่ตลอดอายุ process เพื่อกัน serve/restore/promote เขียน directory เดียวกัน
+fn lock_data(p *u8, n i64) {
+    unsafe {
+        let b = buf.make(n + 16)
+        buf.bytes(b, p, n)
+        buf.text(b, "/devdb.lock")
+        let z = sys.cstr(buf.ptr(b), buf.len(b))
+        if not sys.lock_file(z) { sys.die("devdb: data directory is in use or cannot be locked") }
+        sys.release(z)
+        buf.free(b)
     }
 }
 
@@ -262,6 +277,7 @@ fn cmd_serve(o *Opts) i32 {
             let dz = sys.cstr(dp, dn)
             sys.mkdir(dz)
             sys.release(dz)
+            lock_data(dp, dn)
             let t0 = sys.now_us()
             if flag(o, "--repair") { (*db).repair = 1 }
             let n = exec.wal_open(db, dp, dn)
@@ -348,6 +364,7 @@ fn cmd_restore(o *Opts) i32 {
         buf.bytes(b, dp, dn)
         let dz = sys.cstr(buf.ptr(b), buf.len(b))
         sys.mkdir(dz)
+        lock_data(dp, dn)
         buf.text(b, "/devdb.wal")
         let dst = sys.cstr(buf.ptr(b), buf.len(b))
         let probe = sys.fopen_read(dst)
@@ -445,9 +462,35 @@ fn cmd_check(o *Opts) i32 {
             dn = arg_len(o, di)
         }
         let db = exec.db_make()
+        let promote = arg_eq(o, 1, "promote")
+        if promote {
+            if di < 0 or opt_int(o, "--expect-epoch", -1) <= 0 or opt_int(o, "--expect-lsn", -1) < 0 {
+                sys.die("usage: devdb promote --data DIR --expect-epoch E --expect-lsn L (stop replica and isolate old leader first)")
+            }
+            lock_data(dp, dn)
+        }
         (*db).check = 1
         let t0 = sys.now_us()
         let n = exec.wal_open(db, dp, dn)
+        if promote {
+            if (*db).diskrole != 1 or (*db).epoch <= 0 or (*db).torn != 0 {
+                sys.die("devdb: promotion requires a complete replica WAL with no torn tail")
+            }
+            if (*db).epoch != opt_int(o, "--expect-epoch", -1) or (*db).lsn != opt_int(o, "--expect-lsn", -1) {
+                sys.die("devdb: replica epoch or LSN does not match expected position")
+            }
+            // checkpoint ใหม่เริ่ม log ที่ LSN เดิม ตัด record ของ snapshot ออกจาก catch-up
+            let main = exec.path(db, "")
+            (*db).wal = sys.fopen_append(main) as i64
+            sys.release(main)
+            if (*db).epoch == 9223372036854775807 { sys.die("devdb: cannot advance epoch") }
+            let epoch = sys.unix_time() * 1000 + (sys.now_us() % 1000)
+            if epoch <= (*db).epoch { epoch = (*db).epoch + 1 }
+            (*db).epoch = epoch
+            if not exec.checkpoint(db) { sys.die("devdb: cannot write promotion checkpoint") }
+            sys.fclose((*db).wal as i32)
+            (*db).diskrole = 0
+        }
         let out = buf.make(256)
         let docs = 0
         let nc = 0
@@ -460,6 +503,9 @@ fn cmd_check(o *Opts) i32 {
         }
         buf.text(out, "{\"ok\":true,\"collections\":")
         buf.num(out, nc)
+        if (*db).diskrole == 1 { buf.text(out, ",\"role\":\"replica\"") } else if (*db).diskrole == 2 {
+            buf.text(out, ",\"role\":\"incomplete_snapshot\"")
+        } else { buf.text(out, ",\"role\":\"leader\"") }
         buf.text(out, ",\"documents\":")
         buf.num(out, docs)
         buf.text(out, ",\"log_entries\":")
@@ -513,7 +559,7 @@ fn main() i32 {
         let o = sys.alloc(24) as *Opts
         *o = Opts(argv, argc, null as *stream.Opts)
         if arg_eq(o, 1, "router") { return cmd_serve(o) }
-        if arg_eq(o, 1, "check") { return cmd_check(o) }
+        if arg_eq(o, 1, "check") or arg_eq(o, 1, "promote") { return cmd_check(o) }
         if argc < 2 or arg_eq(o, 1, "serve") or arg_eq(o, 1, "--port") or arg_eq(o, 1, "--data") { return cmd_serve(o) }
         if arg_eq(o, 1, "shell") or arg_eq(o, 1, "cli") { return cmd_shell(o) }
         if arg_eq(o, 1, "restore") { return cmd_restore(o) }

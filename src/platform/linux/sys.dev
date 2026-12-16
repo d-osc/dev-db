@@ -29,6 +29,7 @@ extern fn sys_trywrlock(l *void) i32
 extern fn sys_tryrdlock(l *void) i32
 extern fn sys_errno() *i32
 
+extern fn flock(fd i32, operation i32) i32
 extern fn open(path *u8, flags i32, ...) i32
 extern fn read(fd i32, buf *u8, n usize) i64
 extern fn write(fd i32, buf *u8, n usize) i64
@@ -203,6 +204,14 @@ fn unix_time() i64 { unsafe { return time(null as *i64) } }
 
 // ---------- files ----------
 
+// LOCK_EX | LOCK_NB: ถือ descriptor จน process จบ
+fn lock_file(path *u8) bool {
+    unsafe {
+        let f = fopen_append(path)
+        return f >= (0 as i32) and flock(f, 6 as i32) == (0 as i32)
+    }
+}
+
 fn fopen_append(path *u8) i32 {
     // O_WRONLY | O_APPEND | O_CREAT, 0644
     unsafe { return open(path, (1 | 1024 | 64) as i32, 420 as i32) }
@@ -234,7 +243,7 @@ fn fread(f i32, p *u8, n i64) i64 {
 }
 
 fn fclose(f i32) { unsafe { close(f) } }
-fn fsync(f i32) { unsafe { sys_fsync(f) } }
+fn fsync(f i32) bool { unsafe { return sys_fsync(f) == (0 as i32) } }
 
 fn fsize(f i32) i64 {
     unsafe {

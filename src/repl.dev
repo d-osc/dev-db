@@ -81,6 +81,22 @@ fn json_num(p *u8, n i64, key str, out *i64) {
     }
 }
 
+fn connected(db *exec.DB, value i64) {
+    unsafe {
+        sys.wlock((*db).walk)
+        (*db).rup = value
+        sys.wunlock((*db).walk)
+    }
+}
+
+fn applied(db *exec.DB) {
+    unsafe {
+        sys.wlock((*db).walk)
+        (*db).rapplied += 1
+        sys.wunlock((*db).walk)
+    }
+}
+
 fn follow(db *exec.DB, o *stream.Opts) i64 {
     unsafe {
         let fake = conn.make(sys.INVALID(), 0, sys.INVALID(), -1)
@@ -90,7 +106,7 @@ fn follow(db *exec.DB, o *stream.Opts) i64 {
         while true {
             let s = stream.open(o)
             if s == null {
-                (*db).rup = 0
+                connected(db, 0)
                 if not warned {
                     sys.err("devdb replica: cannot reach the leader, retrying every second\n")
                     warned = true
@@ -101,7 +117,7 @@ fn follow(db *exec.DB, o *stream.Opts) i64 {
             // ต่อจากตำแหน่งเดิมถ้ามี (epoch, lsn) แล้ว — leader ตัดสินว่าจะส่ง catch-up หรือ snapshot
             let hs = buf.make(64)
             buf.text(hs, "_replicate")
-            if (*db).epoch > 0 {
+            if (*db).epoch > 0 and (*db).diskrole == 1 {
                 buf.byte(hs, 32)
                 buf.num(hs, (*db).epoch)
                 buf.byte(hs, 32)
@@ -149,23 +165,33 @@ fn follow(db *exec.DB, o *stream.Opts) i64 {
                                     sys.err("\n")
                                     fatal = true
                                 } else if contains(lp, ln, "\"replicating\":true") {
-                                    (*db).rup = 1
                                     warned = false
                                     let e: i64 = 0
                                     let l: i64 = 0
                                     json_num(lp, ln, "\"epoch\":", &e)
                                     json_num(lp, ln, "\"lsn\":", &l)
-                                    if contains(lp, ln, "\"mode\":\"snapshot\"") {
-                                        // ข้อมูลเดิมใช้ต่อไม่ได้: ล้างแล้วรับ snapshot
+                                    if e <= 0 or e < (*db).epoch or (e == (*db).epoch and l < (*db).lsn and (*db).diskrole != 2) {
+                                        sys.err("devdb replica: refusing stale leader epoch or log position\n")
+                                        fatal = true
+                                    } else if contains(lp, ln, "\"mode\":\"snapshot\"") {
+                                        // ห้าม checkpoint ระหว่างล้างข้อมูลเก่าหรือระหว่างรับ snapshot
+                                        sys.wlock((*db).cklk)
+                                        sys.wlock((*db).walk)
+                                        (*db).diskrole = 2
+                                        (*db).epoch = e
+                                        (*db).lsn = 0
+                                        sys.wunlock((*db).walk)
                                         (*db).logging = 0
                                         reset_all(db)
                                         exec.wal_reset(db)
                                         (*db).logging = 1
+                                        sys.wunlock((*db).cklk)
                                         snap = true
                                         se = e
                                         sl = l
                                         sys.err("devdb replica: connected to the leader, receiving a full snapshot\n")
                                     } else {
+                                        connected(db, 1)
                                         sys.err("devdb replica: connected to the leader, catching up from the log\n")
                                     }
                                 }
@@ -173,23 +199,31 @@ fn follow(db *exec.DB, o *stream.Opts) i64 {
                                 // "#snapshot-end": ตั้งตำแหน่งใน log ของ leader แล้วบันทึกลง WAL ของตัวเอง
                                 if snap and starts_with(lp, ln, "#snapshot-end") {
                                     snap = false
-                                    (*db).epoch = se
-                                    (*db).lsn = sl
+                                    sys.wlock((*db).cklk)
                                     let mb = buf.make(48)
                                     exec.mark_line(mb, "repl", se, sl)
                                     exec.wal_mark(db, buf.ptr(mb), buf.len(mb))
                                     buf.free(mb)
+                                    sys.wlock((*db).walk)
+                                    (*db).epoch = se
+                                    (*db).lsn = sl
+                                    (*db).diskrole = 1
+                                    (*db).rup = 1
+                                    sys.wunlock((*db).walk)
+                                    sys.wunlock((*db).cklk)
                                 }
                             } else if ln == 5 and starts_with(lp, ln, "begin") {
                                 exec.cmd_begin(fake, out)
                             } else if ln == 6 and starts_with(lp, ln, "commit") {
                                 exec.cmd_commit(db, fake, out)
-                                (*db).rapplied += 1
+                                applied(db)
                             } else if (*fake).intx != 0 {
                                 exec.tx_queue(fake, lp, ln)
                             } else {
-                                exec.run(db, null as *conn.Conn, lp, ln, out)
-                                (*db).rapplied += 1
+                                if exec.run(db, null as *conn.Conn, lp, ln, out) { applied(db) } else {
+                                    sys.err("devdb replica: could not apply log entry\n")
+                                    fatal = true
+                                }
                             }
                         }
                         st = i + 1
@@ -199,7 +233,7 @@ fn follow(db *exec.DB, o *stream.Opts) i64 {
                 buf.consume(rb, st)
             }
             stream.close(s)
-            (*db).rup = 0
+            connected(db, 0)
             if fatal { sys.sleep_ms(5000) } else { sys.sleep_ms(1000) }
         }
         return 0

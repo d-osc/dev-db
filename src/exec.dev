@@ -22,7 +22,7 @@ use conn
 use help
 use sql
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64; cklk *u8; ckpause i64; qpool i64; repair i64; check i64; qtimeout i64; maxrows i64; maxres i64; walver i64; ckver i64; diskrole i64 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64; cklk *u8; ckpause i64; qpool i64; repair i64; check i64; qtimeout i64; maxrows i64; maxres i64; walver i64; ckver i64; diskrole i64; synclk *u8 }
 // qtimeout = ms ต่อ query อ่าน (0 = ไม่จำกัด) · maxrows = limit สูงสุดต่อ query · maxres = ขนาดคำตอบสูงสุด (ไบต์)
 // repair = ตัด WAL ที่ checksum ผิดทิ้ง (--repair) · check = devdb check: อ่านอย่างเดียว ไม่แก้ไฟล์
 // qpool = pool ของ thread สำหรับ scan แบบขนาน (engine.pool_start) 0 = ปิด
@@ -30,15 +30,17 @@ struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dir
 // wbase = lsn ที่ต้นไฟล์ WAL ปัจจุบัน · wbytes = ไบต์ที่เขียนลง WAL หลัง checkpoint ล่าสุด
 // ckmb = ทำ checkpoint อัตโนมัติเมื่อ wbytes เกินกี่ MB (0 = ปิด) · ckid = checkpoint ที่ WAL ปัจจุบันอ้างถึง · cks = จำนวนครั้งที่ทำอัตโนมัติ
 // rt = router (devdb router) — server ส่งคำสั่งไปที่ router.run แทน exec.run
-// epoch: เลขประจำไฟล์ WAL (เปลี่ยนเมื่อ compact) · lsn: จำนวน record ใน WAL ของ epoch นี้
+// diskrole = 0 leader/legacy, 1 replica, 2 snapshot ที่ยังไม่เสร็จ
+// synclk กันการปิด fd ระหว่าง fsync ตามเวลา ถือหลัง walk และปล่อย walk ก่อน fsync
+// epoch เปลี่ยนตอน promote ส่วน checkpoint และ compact รักษา epoch และ lsn เดิม
 // บน replica ทั้งสองค่าคือตำแหน่งใน log ของ leader ที่ใช้แล้ว
 
 struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; fields *vec.V64 }
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(360) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0, sys.lock_new(), 0, 0, 0, 0, 30000, 100000, 268435456, 0, 0, 0)
+        let d = sys.alloc(368) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0, sys.lock_new(), 0, 0, 0, 0, 30000, 100000, 268435456, 0, 0, 0, sys.lock_new())
         return d
     }
 }
@@ -231,11 +233,12 @@ fn log_cmd(db *DB, p *u8, n i64) { log_entry(db, p, n, true) }
 fn log_entry(db *DB, p *u8, n i64, flatten bool) {
     unsafe {
         if (*db).logging == 0 { return }
-        if (*db).wal < 0 and vec.len64((*db).replicas) == 0 {
+        if (*db).wal < 0 {
             sys.wlock((*db).walk)
-            (*db).lsn += 1
+            let local = vec.len64((*db).replicas) == 0
+            if local { (*db).lsn += 1 }
             sys.wunlock((*db).walk)
-            return
+            if local { return }
         }
         // แต่ละบรรทัด (ก้อน transaction มีหลายบรรทัด) = "~HHHHHHHH " + ข้อความ + newline
         let flat = sys.alloc(n + 1)
@@ -262,19 +265,19 @@ fn log_entry(db *DB, p *u8, n i64, flatten bool) {
         sys.release(flat)
         let total = o
         sys.wlock((*db).walk)
-        // replication: ส่งตามลำดับเดียวกับ WAL (ถือ walk lock อยู่)
-        for i in 0..vec.len64((*db).replicas) { conn.push_line(vec.get64((*db).replicas, i) as *conn.Conn, line, total) }
-        (*db).lsn += 1
         if (*db).wal >= 0 {
-            sys.fwrite_all((*db).wal as i32, line, total)
+            if not sys.fwrite_all((*db).wal as i32, line, total) { sys.die("devdb: WAL write failed; check available disk space") }
             (*db).wbytes += total
             (*db).dirty = 1
             (*db).writes += 1
             if (*db).sync == 2 {
-                sys.fsync((*db).wal as i32)
+                if not sys.fsync((*db).wal as i32) { sys.die("devdb: WAL sync failed") }
                 (*db).dirty = 0
             }
         }
+        // ส่งให้ replica หลังเขียน WAL สำเร็จ ตามลำดับเดียวกัน
+        (*db).lsn += 1
+        for i in 0..vec.len64((*db).replicas) { conn.push_line(vec.get64((*db).replicas, i) as *conn.Conn, line, total) }
         sys.wunlock((*db).walk)
         sys.release(line)
     }
@@ -313,7 +316,7 @@ fn wal_mark(db *DB, p *u8, n i64) {
         if (*db).wal < 0 { return }
         sys.wlock((*db).walk)
         if not marker((*db).wal as i32, p, n) { sys.die("devdb: cannot write WAL marker") }
-        sys.fsync((*db).wal as i32)
+        if not sys.fsync((*db).wal as i32) { sys.die("devdb: WAL sync failed") }
         sys.wunlock((*db).walk)
     }
 }
@@ -361,11 +364,12 @@ fn wal_reset(db *DB) {
     unsafe {
         if (*db).wal < 0 { return }
         sys.wlock((*db).walk)
-        sys.fclose((*db).wal as i32)
+        close_wal(db)
         let main = path(db, "")
         (*db).wal = sys.fopen_write(main) as i64
-        if not wal_header((*db).wal as i32, "snapshot", 0, 0, 0) { sys.die("devdb: cannot reset replica WAL") }
+        if not wal_header((*db).wal as i32, "snapshot", (*db).epoch, 0, 0) { sys.die("devdb: cannot reset replica WAL") }
         (*db).walver = 1
+        if not sys.fsync((*db).wal as i32) { sys.die("devdb: cannot sync replica WAL") }
         sys.release(main)
         // WAL ใหม่ไม่อ้าง checkpoint เดิมแล้ว
         drop_ckpt(db, (*db).ckid)
@@ -375,15 +379,27 @@ fn wal_reset(db *DB) {
     }
 }
 
-// เรียกเป็นระยะจาก thread ของ server (โหมด sync interval)
+// ผู้เรียกถือ walk เพื่อกันการเริ่ม fsync รอบใหม่ระหว่างเปลี่ยนไฟล์
+fn close_wal(db *DB) {
+    unsafe {
+        sys.wlock((*db).synclk)
+        sys.fclose((*db).wal as i32)
+        sys.wunlock((*db).synclk)
+    }
+}
+
 fn flush(db *DB) {
     unsafe {
         sys.wlock((*db).walk)
         let need = (*db).dirty != 0 and (*db).wal >= 0
         (*db).dirty = 0
         let fd = (*db).wal
+        if need { sys.wlock((*db).synclk) }
         sys.wunlock((*db).walk)
-        if need { sys.fsync(fd as i32) }
+        if need {
+            if not sys.fsync(fd as i32) { sys.die("devdb: WAL sync failed") }
+            sys.wunlock((*db).synclk)
+        }
     }
 }
 
@@ -469,13 +485,11 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
         if (*db).check == 0 {
             if not file_exists(main) {
                 if file_exists(tmp) {
-                    sys.rename(tmp, main)
+                    if not sys.rename(tmp, main) { sys.die("devdb: cannot recover pending WAL") }
                 } else if file_exists(old) {
-                    sys.rename(old, main)
+                    if not sys.rename(old, main) { sys.die("devdb: cannot recover old WAL") }
                 }
             }
-            sys.unlink(tmp)
-            sys.unlink(old)
         }
         let replayed = 0
         let fd = sys.fopen_read(main)
@@ -511,7 +525,7 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                 if not stop and data[i] == (10 as u8) {
                     let off = 0
                     if i > s { off = hash.unwrap(data + s, i - s) }
-                    if (*db).walver == 1 and off == 0 { off = -1 }
+                    if (*db).walver == 1 and (off == 0 or i - s == off) { off = -1 }
                     if off < 0 {
                         if not ready { sys.die("devdb: damaged WAL header (checksum mismatch)") }
                         // checksum ผิด: บรรทัดสุดท้าย = เขียนค้าง (ตัดทิ้งเหมือนเดิม) · กลางไฟล์ = ไฟล์เสียหาย
@@ -541,6 +555,10 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                             if (*db).walver == 0 and off > 0 { sys.die("devdb: missing WAL version header") }
                             if len >= 4 and sys.eq_bytes(data + b0, 4, sys.sptr("#wal"), 4) { sys.die("devdb: unexpected WAL version marker") }
                             if len >= 9 and sys.eq_bytes(data + b0, 9, sys.sptr("#snapshot"), 9) {
+                                let fence: i64 = 0
+                                let unused: i64 = 0
+                                mark_nums(data + b0, len, 9, &fence, &unused)
+                                (*db).epoch = fence
                                 (*db).diskrole = 2
                                 ready = true
                             }
@@ -575,7 +593,9 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                             let k = 0
                             while k < vec.len64(txlines) {
                                 buf.clear(out)
-                                run(db, null as *conn.Conn, data + vec.get64(txlines, k), vec.get64(txlines, k + 1), out)
+                                if not run(db, null as *conn.Conn, data + vec.get64(txlines, k), vec.get64(txlines, k + 1), out) {
+                                    sys.die("devdb: cannot replay WAL transaction")
+                                }
                                 k += 2
                             }
                             replayed += 1
@@ -594,6 +614,9 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
 
                     if not stop { s = i + 1 }
                 }
+            }
+            if (*db).check == 0 and (*db).replica == 0 and (*db).diskrole != 0 {
+                sys.die("devdb: replica data requires --replica-of or offline devdb promote after fencing the old leader")
             }
             // transaction ที่ไม่มี commit (เครื่องล่มกลางการเขียน) → ตัดทิ้งทั้งก้อน
             if not ready { sys.die("devdb: incomplete WAL header") }
@@ -616,15 +639,24 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
             sys.release(old)
             return replayed
         }
+        sys.unlink(tmp)
+        sys.unlink(old)
         let fresh = not file_exists(main)
         (*db).wal = sys.fopen_append(main) as i64
         if (*db).wal < 0 { sys.die("devdb: cannot open WAL file (does the data directory exist?)") }
+        if (*db).replica != 0 and (fresh or sys.fsize((*db).wal as i32) == 0) {
+            if not wal_header((*db).wal as i32, "snapshot", 0, 0, 0) or not sys.fsync((*db).wal as i32) {
+                sys.die("devdb: cannot initialize replica WAL")
+            }
+            (*db).walver = 1
+            (*db).diskrole = 2
+        }
         if (*db).replica == 0 and (*db).epoch == 0 {
             if fresh or sys.fsize((*db).wal as i32) == 0 {
                 // ไฟล์ใหม่: epoch = เวลาที่สร้าง
                 (*db).epoch = sys.unix_time() * 1000 + (sys.now_us() % 1000)
                 if not wal_header((*db).wal as i32, "epoch", (*db).epoch, 0, 0) { sys.die("devdb: cannot write WAL header") }
-                sys.fsync((*db).wal as i32)
+                if not sys.fsync((*db).wal as i32) { sys.die("devdb: WAL sync failed") }
                 (*db).walver = 1
             } else {
                 (*db).epoch = 1   // WAL รุ่นก่อนที่ยังไม่มี #epoch
@@ -3038,6 +3070,10 @@ fn checkpoint(db *DB) bool {
     unsafe {
         if (*db).wal < 0 { return false }
         sys.wlock((*db).cklk)
+        if (*db).replica != 0 and ((*db).epoch == 0 or (*db).diskrole != 1) {
+            sys.wunlock((*db).cklk)
+            return false
+        }
         let ok = checkpoint_inner(db)
         sys.wunlock((*db).cklk)
         return ok
@@ -3088,15 +3124,16 @@ fn checkpoint_inner(db *DB) bool {
             if (*db).replica != 0 { role = "repl" }
             ok = wal_header(fd, role, (*db).epoch, (*db).lsn, id)
             if fd >= (0 as i32) {
-                sys.fsync(fd)
+                if not sys.fsync(fd) { ok = false }
                 sys.fclose(fd)
             }
             if ok {
-                sys.fclose((*db).wal as i32)
-                sys.rename(main, old)
-                sys.rename(tmp, main)
-                sys.unlink(old)
+                close_wal(db)
+                if not sys.rename(main, old) { sys.die("devdb: cannot rotate WAL; original retained") }
+                if not sys.rename(tmp, main) { sys.die("devdb: cannot install WAL; previous WAL retained in .old") }
                 (*db).wal = sys.fopen_append(main) as i64
+                if (*db).wal < 0 { sys.die("devdb: cannot reopen rotated WAL") }
+                sys.unlink(old)
                 drop_ckpt(db, (*db).ckid)
                 (*db).ckid = id
                 (*db).walver = 1
@@ -3113,10 +3150,6 @@ fn checkpoint_inner(db *DB) bool {
             sys.release(tmp)
             sys.release(main)
             sys.release(old)
-        }
-        if not ok {
-            // เขียนไม่ได้ (เช่นดิสก์เต็ม): ลองใหม่เมื่อ WAL โตอีกครึ่งหนึ่งของเกณฑ์
-            (*db).wbytes = (*db).wbytes - (*db).ckmb * 524288
         }
         // เลิกติดตาม (ถือ read lock อยู่: ผู้เขียนซึ่งต้องใช้ write lock แตะ ckt ไม่ได้ตอนนี้)
         for i in 0..nc { store.ck_end(vec.get64((*db).colls, i) as *store.Coll) }
@@ -3720,6 +3753,7 @@ fn cmd_replicate(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
                     got += r
                 }
                 sys.fclose(fd)
+                let valid = got == size
                 // หาไบต์เริ่มของ record ลำดับที่ want_l (ข้าม comment, ก้อน transaction = 1 record)
                 // record แรกของไฟล์ = ตำแหน่ง wbase (ก่อนหน้านั้นอยู่ใน checkpoint)
                 let rec = (*db).wbase
@@ -3731,7 +3765,10 @@ fn cmd_replicate(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
                     if data[i] == (10 as u8) {
                         let off = 0
                         if i > s0 { off = hash.unwrap(data + s0, i - s0) }
-                        if off < 0 { off = 0 }
+                        if off < 0 or ((*db).walver == 1 and s0 > 0 and off == 0) {
+                            valid = false
+                            break
+                        }
                         let c0 = s0 + off
                         let len = i - c0
                         if rec == want_l and not intx and len > 0 and data[c0] != (35 as u8) and from == got { from = s0 }
@@ -3748,6 +3785,13 @@ fn cmd_replicate(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
                         s0 = i + 1
                     }
                     i += 1
+                }
+                if not valid or intx or s0 != got or rec != (*db).lsn {
+                    sys.release(data)
+                    buf.free(hello)
+                    sys.wunlock((*db).walk)
+                    fail(out, "cannot verify the WAL for replication; run devdb check")
+                    return
                 }
                 buf.text(hello, "{\"ok\":true,\"replicating\":true,\"mode\":\"catchup\",\"epoch\":")
                 buf.num(hello, (*db).epoch)
@@ -3767,9 +3811,10 @@ fn cmd_replicate(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
                 }
                 sys.release(data)
                 vec.push64((*db).replicas, cn as i64)
+                let sent = (*db).lsn - want_l
                 sys.wunlock((*db).walk)
                 buf.text(out, "{\"ok\":true,\"mode\":\"catchup\",\"records\":")
-                buf.num(out, (*db).lsn - want_l)
+                buf.num(out, sent)
                 buf.free(hello)
                 return
             }
@@ -3812,8 +3857,18 @@ fn drop_replica(db *DB, cn *conn.Conn) {
     }
 }
 
+fn snapshot_pending(db *DB) bool {
+    unsafe {
+        sys.rlock((*db).walk)
+        let pending = (*db).diskrole == 2 and (*db).epoch > 0
+        sys.runlock((*db).walk)
+        return pending
+    }
+}
+
 fn cmd_ping(db *DB, out *buf.Buf) {
     unsafe {
+        sys.rlock((*db).walk)
         buf.text(out, "{\"ok\":true,\"pong\":true,\"role\":")
         if (*db).replica != 0 {
             buf.text(out, "\"replica\",\"leader\":")
@@ -3823,18 +3878,22 @@ fn cmd_ping(db *DB, out *buf.Buf) {
             buf.num(out, (*db).rapplied)
         } else {
             buf.text(out, "\"leader\",\"replicas\":")
-            sys.rlock((*db).walk)
             buf.num(out, vec.len64((*db).replicas))
-            sys.runlock((*db).walk)
         }
         buf.text(out, ",\"epoch\":")
         buf.num(out, (*db).epoch)
         buf.text(out, ",\"lsn\":")
         buf.num(out, (*db).lsn)
+        sys.runlock((*db).walk)
         // เอกสารทั้งหมด (router ใช้กระจาย insert ให้ shard เท่า ๆ กัน)
         let docs = 0
         sys.rlock((*db).lock)
-        for i in 0..vec.len64((*db).colls) { docs += (*(vec.get64((*db).colls, i) as *store.Coll)).live }
+        for i in 0..vec.len64((*db).colls) {
+            let c = vec.get64((*db).colls, i) as *store.Coll
+            sys.rlock((*c).lock)
+            docs += (*c).live
+            sys.runlock((*c).lock)
+        }
         sys.runlock((*db).lock)
         buf.text(out, ",\"docs\":")
         buf.num(out, docs)
@@ -3992,6 +4051,8 @@ fn run_cmd(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             buf.num(out, (*db).maxrows)
             buf.text(out, " documents per query (server option --max-rows); page with limit and offset")
             hint_end(out)
+        } else if (*db).replica != 0 and cn != null and required(rk) > 0 and snapshot_pending(db) {
+            fail(out, "replica snapshot is incomplete; retry after synchronization")
         } else if (*db).replica != 0 and cn != null and required((*cmd).kind) == 2 and (*cmd).kind != query.BACKUP() and (*cmd).kind != query.CHECKPOINT() {
             fail(out, "this server is a read-only replica")
             hint_begin(out)
