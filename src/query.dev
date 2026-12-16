@@ -33,6 +33,8 @@ fn COMMIT() i64 { return 21 }
 fn ROLLBACK() i64 { return 22 }
 fn BACKUP() i64 { return 23 }
 fn REPLICATE() i64 { return 24 }
+fn INDEX() i64 { return 25 }
+fn UNINDEX() i64 { return 26 }
 
 // ---- node ของ predicate (แต่ละ node มี 12 ช่อง i64) ----
 fn NS() i64 { return 12 }
@@ -609,6 +611,23 @@ fn parse_clauses(c *Cmd, l *json.Lex) bool {
     }
 }
 
+// <collection> <field> (รองรับ <collection>(<field>) และ "on" ข้างหน้าด้วย)
+fn index_target(c *Cmd, l *json.Lex) bool {
+    unsafe {
+        kw(l, "on")
+        if not coll_name(c, l) { return false }
+        sym(l, "(")
+        let fs: i64 = 0
+        let fl = ident(l, &fs)
+        if fl == 0 { return error(c, l, "expected a field: index <collection> <field>") }
+        (*c).ofoff = buf.len((*(*c).plan).arena)
+        (*c).ofn = fl
+        buf.bytes((*(*c).plan).arena, (*l).p + fs, fl)
+        sym(l, ")")
+        return true
+    }
+}
+
 fn coll_name(c *Cmd, l *json.Lex) bool {
     unsafe {
         kw(l, "from")
@@ -776,8 +795,22 @@ fn parse_inner(c *Cmd, l *json.Lex) bool {
             return coll_name(c, l)
         }
         if kw(l, "drop") {
+            if kw(l, "index") {
+                (*c).kind = UNINDEX()
+                return index_target(c, l)
+            }
             (*c).kind = DROP()
             return coll_name(c, l)
+        }
+        if kw(l, "unindex") {
+            (*c).kind = UNINDEX()
+            return index_target(c, l)
+        }
+        if kw(l, "index") or kw(l, "create") {
+            // index <collection> <field>  (หรือ create index on <collection>(<field>))
+            kw(l, "index")
+            (*c).kind = INDEX()
+            return index_target(c, l)
         }
         if kw(l, "help") or sym(l, "?") {
             (*c).kind = HELP()

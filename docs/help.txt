@@ -47,6 +47,10 @@ REALTIME (persistent connection: TCP line protocol or HTTP GET /watch?q=...)
      enter = a change made the document match, leave = it no longer matches
   unwatch 1
 
+INDEXES (numeric fields)
+  index users age                   sorted index: fast narrow ranges and order by ... limit
+  drop index users age              (also: create index on users(age))
+
 SCHEMA / ADMIN
   collections                       describe users          ping          compact          help
   backup [name.wal]                 consistent snapshot into <data>/backups/ (restore: devdb restore <file>)

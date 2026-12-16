@@ -12,12 +12,14 @@ use vec
 use strmap
 use json
 use text
+use index
 
 // hidden = คอลัมน์ย่อยที่แตกจาก object ซ้อน (เช่น address.city) ไม่แสดงตอน render เอกสาร
 // kids   = คอลัมน์ย่อยทั้งหมดของคอลัมน์ระดับบนสุดนี้ (ล้างเมื่อค่าของคอลัมน์บนถูกเขียนใหม่)
 // fval = ค่า float แยกจาก val (ไม่อ่าน f64 ผ่านหน่วยความจำของ i64 จึงไม่ผิดกฎ strict aliasing)
 //        จองเมื่อคอลัมน์มี float ค่าแรก
-struct Col { name *u8; nlen i64; tag *u8; val *i64; dict *strmap.SMap; posts *vec.V64; cnt *i64; hidden i64; kids *vec.V64; fval *f64; fcap i64 }
+struct Col { name *u8; nlen i64; tag *u8; val *i64; dict *strmap.SMap; posts *vec.V64; cnt *i64; hidden i64; kids *vec.V64; fval *f64; fcap i64; idx *index.Idx }
+// idx = sorted index ของค่าตัวเลข (null ถ้าไม่ได้สร้าง)
 
 struct Coll { name *u8; nlen i64; lock *u8; n i64; cap i64; alive *u64; live i64; cols *vec.V64; colmap *strmap.SMap; toks *strmap.SMap; tposts *vec.V64; tdirty *u8; subs *vec.V64; dropped i64; scratch *buf.Buf; pfx *vec.V64 }
 
@@ -69,8 +71,8 @@ fn text_reset(c *Coll) {
 
 fn col_make(name *u8, nlen i64, cap i64) *Col {
     unsafe {
-        let col = sys.alloc(88) as *Col
-        *col = Col(sys.cstr(name, nlen), nlen, sys.zalloc(cap), sys.alloc(cap * 8) as *i64, strmap.make(), vec.new64(16), sys.zalloc(8 * 8) as *i64, 0, null, null, 0)
+        let col = sys.alloc(96) as *Col
+        *col = Col(sys.cstr(name, nlen), nlen, sys.zalloc(cap), sys.alloc(cap * 8) as *i64, strmap.make(), vec.new64(16), sys.zalloc(8 * 8) as *i64, 0, null, null, 0, null)
         return col
     }
 }
@@ -89,6 +91,7 @@ fn col_free(col *Col) {
         vec.free64((*col).posts)
         sys.release((*col).cnt as *u8)
         if (*col).kids != null { vec.free64((*col).kids) }
+        if (*col).idx != null { index.free((*col).idx) }
         sys.release(col as *u8)
     }
 }
@@ -191,6 +194,11 @@ fn set_value(c *Coll, ci i64, row i64, v *json.Val) bool {
         let col = col(c, ci)
         let old = (*col).tag[row] as i64
         let kind = (*v).kind
+        if (*col).idx != null {
+            if old == json.INT() or old == json.FLOAT() { index.mark_stale((*col).idx) }
+            if kind == json.INT() { index.add((*col).idx, (*v).iv as f64, row) }
+            if kind == json.FLOAT() { index.add((*col).idx, (*v).fv, row) }
+        }
         if old != 0 { (*col).cnt[old] -= 1 }
         (*col).cnt[kind] += 1
         (*col).tag[row] = kind as u8
@@ -208,6 +216,7 @@ fn set_value(c *Coll, ci i64, row i64, v *json.Val) bool {
         } else {
             (*col).val[row] = (*v).iv
         }
+        if (*col).idx != null and index.needs_rebuild((*col).idx) { index_build(c, ci) }
         return kind == json.STR() or old == json.STR()
     }
 }
@@ -219,6 +228,7 @@ fn clear_value(c *Coll, ci i64, row i64) {
         if old != 0 {
             (*col).cnt[old] -= 1
             (*col).tag[row] = 0 as u8
+            if (*col).idx != null and (old == json.INT() or old == json.FLOAT()) { index.mark_stale((*col).idx) }
         }
     }
 }
@@ -512,8 +522,46 @@ fn row_has_text(c *Coll, row i64, p *u8, n i64) bool {
 }
 
 // สร้าง index ใหม่ทั้งหมดจากข้อมูลปัจจุบัน (ใช้ตอน compact)
+// ---------- sorted index ----------
+
+// สร้าง (หรือสร้างใหม่) sorted index ของคอลัมน์จากค่าตัวเลขของแถวที่ยังอยู่
+fn index_build(c *Coll, ci i64) {
+    unsafe {
+        let col = col(c, ci)
+        if (*col).idx == null { (*col).idx = index.make() }
+        let n = (*c).n
+        let keys = sys.alloc(n * 8 + 8) as *f64
+        let rows = sys.alloc(n * 4 + 4) as *u32
+        let m = 0
+        for r in 0..n {
+            let t = (*col).tag[r] as i64
+            if (t == json.INT() or t == json.FLOAT()) and is_alive(c, r) {
+                if t == json.INT() { keys[m] = (*col).val[r] as f64 } else { keys[m] = (*col).fval[r] }
+                rows[m] = r as u32
+                m += 1
+            }
+        }
+        index.rebuild((*col).idx, keys, rows, m)
+    }
+}
+
+fn index_drop(c *Coll, ci i64) {
+    unsafe {
+        let col = col(c, ci)
+        if (*col).idx != null {
+            index.free((*col).idx)
+            (*col).idx = null
+        }
+    }
+}
+
+fn has_index(c *Coll, ci i64) bool { unsafe { return ci >= 0 and (*col(c, ci)).idx != null } }
+
 fn reindex(c *Coll) {
     unsafe {
+        for ci in 0..ncols(c) {
+            if has_index(c, ci) { index_build(c, ci) }
+        }
         text_reset(c)
         for ci in 0..ncols(c) {
             let col = col(c, ci)

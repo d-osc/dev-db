@@ -13,6 +13,7 @@ use text
 use store
 use query
 use engine
+use index
 use conn
 use help
 
@@ -991,6 +992,7 @@ fn cmd_describe(db *DB, cmd *query.Cmd, out *buf.Buf) {
                 buf.text(out, ",{\"name\":")
                 buf.jstr(out, (*col).name, (*col).nlen)
                 if (*col).hidden != 0 { buf.text(out, ",\"nested\":true") }
+                if (*col).idx != null { buf.text(out, ",\"indexed\":true") }
                 buf.text(out, ",\"types\":{")
                 let first = true
                 for k in 1..7 {
@@ -1505,6 +1507,49 @@ fn render_body(c *store.Coll, row i64, out *buf.Buf) {
     }
 }
 
+// index <coll> <field> / drop index <coll> <field>
+fn cmd_index(db *DB, cmd *query.Cmd, out *buf.Buf, create bool) {
+    unsafe {
+        if not valid_name((*cmd).cp, (*cmd).cn) {
+            fail(out, "invalid collection name")
+            return
+        }
+        let c = null as *store.Coll
+        if create { c = ensure_coll(db, (*cmd).cp, (*cmd).cn) } else { c = find_coll(db, (*cmd).cp, (*cmd).cn) }
+        if c == null {
+            buf.text(out, "{\"ok\":true,\"dropped\":false")
+            missing_coll(out, db, cmd)
+            return
+        }
+        let fp = query.arena((*cmd).plan) + (*cmd).ofoff
+        let fn_ = (*cmd).ofn
+        if fn_ == 2 and fp[0] == (105 as u8) and fp[1] == (100 as u8) {
+            fail(out, "id is already indexed")
+            return
+        }
+        sys.wlock((*c).lock)
+        let entries = 0
+        if create {
+            let ci = store.col_ensure(c, fp, fn_)
+            store.index_build(c, ci)
+            entries = index.entries((*store.col(c, ci)).idx)
+        } else {
+            let ci = store.col_find(c, fp, fn_)
+            if ci >= 0 { store.index_drop(c, ci) }
+        }
+        log_cmd(db, (*cmd).text, (*cmd).tlen)
+        sys.wunlock((*c).lock)
+        buf.text(out, "{\"ok\":true,\"field\":")
+        buf.jstr(out, fp, fn_)
+        if create {
+            buf.text(out, ",\"indexed\":true,\"entries\":")
+            buf.num(out, entries)
+        } else {
+            buf.text(out, ",\"indexed\":false")
+        }
+    }
+}
+
 // เขียนสถานะปัจจุบันของทุก collection เป็นคำสั่ง _put (ผู้เรียกต้องถือ lock ของทุก collection แล้ว)
 fn write_snapshot(db *DB, fd i32, nc i64, sink *conn.Conn) i64 {
     unsafe {
@@ -1535,6 +1580,17 @@ fn write_snapshot(db *DB, fd i32, nc i64, sink *conn.Conn) i64 {
                     if buf.len(b) > (1 << 20) - 65536 {
                         if sink != null { conn.append(sink, buf.ptr(b), buf.len(b)) } else { sys.fwrite_all(fd, buf.ptr(b), buf.len(b)) }
                         buf.clear(b)
+                    }
+                }
+                // sorted index ของ collection นี้
+                for ci in 0..store.ncols(c) {
+                    let col = store.col(c, ci)
+                    if (*col).idx != null {
+                        buf.text(b, "index `")
+                        buf.bytes(b, (*c).name, (*c).nlen)
+                        buf.text(b, "` `")
+                        buf.bytes(b, (*col).name, (*col).nlen)
+                        buf.text(b, "`\n")
                     }
                 }
             }
@@ -1688,7 +1744,7 @@ fn is_write(k i64) bool {
 
 fn tx_forbidden(k i64) bool {
     unsafe {
-        return k == query.DROP() or k == query.COMPACT() or k == query.WATCH() or k == query.PUT() or k == query.BEGIN() or k == query.BACKUP()
+        return k == query.DROP() or k == query.COMPACT() or k == query.WATCH() or k == query.PUT() or k == query.BEGIN() or k == query.BACKUP() or k == query.INDEX() or k == query.UNINDEX()
     }
 }
 
@@ -1932,6 +1988,7 @@ fn required(k i64) i64 {
     if k == query.PUT() or k == query.DROP() or k == query.COMPACT() { return 2 }
     if k == query.BEGIN() or k == query.COMMIT() or k == query.ROLLBACK() { return 2 }
     if k == query.BACKUP() or k == query.REPLICATE() { return 2 }
+    if k == query.INDEX() or k == query.UNINDEX() { return 2 }
     return 1
 }
 
@@ -2033,6 +2090,8 @@ fn run(db *DB, cn *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
             if k == query.DESCRIBE() { cmd_describe(db, cmd, out) }
             if k == query.COMPACT() { cmd_compact(db, out) }
             if k == query.BACKUP() { cmd_backup(db, cmd, out) }
+            if k == query.INDEX() { cmd_index(db, cmd, out, true) }
+            if k == query.UNINDEX() { cmd_index(db, cmd, out, false) }
             if k == query.PING() { cmd_ping(db, out) }
             if k == query.REPLICATE() { cmd_replicate(db, cn, out) }
             if k == query.HELP() {

@@ -15,6 +15,7 @@ use json
 use text
 use store
 use query
+use index
 
 // ---------- bind ----------
 
@@ -494,6 +495,11 @@ fn leaf_bits_base(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
                 if cop == query.EQ() { scan_tag_val(tag, val, n, json.BOOL(), query.nget(p, nd, query.S_IV()), out) }
                 return out
             }
+            let est = idx_estimate(p, c, nd)
+            if est >= 0 and est * 40 < n {
+                idx_collect(p, c, nd, nd, n, out)
+                return out
+            }
             let lit_int = kind == json.INT()
             scan_num(col, n, lit_int, query.nget(p, nd, query.S_IV()), query.lit_float(p, nd), op_mask(cop), out)
             return out
@@ -521,6 +527,63 @@ fn eval_bits(p *query.Plan, c *store.Coll, nd i64, n i64) *u64 {
     }
 }
 
+// ---------- sorted index ----------
+
+// ช่วง [lo,hi) ใน main ของ index ที่อาจตรงกับเงื่อนไขตัวเลขของ node (ตรวจค่าจริงซ้ำด้วย cmp_row)
+// คืน false ถ้าใช้ index กับ node นี้ไม่ได้
+fn idx_range(p *query.Plan, c *store.Coll, nd i64, lo *i64, hi *i64) bool {
+    unsafe {
+        if query.nget(p, nd, query.S_OP()) != query.CMP() { return false }
+        let ci = query.nget(p, nd, query.S_COL())
+        if ci < 0 or not store.has_index(c, ci) { return false }
+        let kind = query.nget(p, nd, query.S_KIND())
+        if kind != json.INT() and kind != json.FLOAT() { return false }
+        let cop = query.nget(p, nd, query.S_CMP())
+        let ix = (*store.col(c, ci)).idx
+        let xf = query.lit_float(p, nd)
+        *lo = 0
+        *hi = index.main_len(ix)
+        if cop == query.EQ() {
+            *lo = index.lower(ix, xf)
+            *hi = index.upper(ix, xf)
+        } else if cop == query.GT() or cop == query.GE() {
+            *lo = index.lower(ix, xf)
+        } else if cop == query.LT() or cop == query.LE() {
+            *hi = index.upper(ix, xf)
+        } else {
+            return false
+        }
+        return true
+    }
+}
+
+fn idx_estimate(p *query.Plan, c *store.Coll, nd i64) i64 {
+    unsafe {
+        let lo: i64 = 0
+        let hi: i64 = 0
+        if not idx_range(p, c, nd, &lo, &hi) { return -1 }
+        return (hi - lo) + index.delta_len((*store.col(c, query.nget(p, nd, query.S_COL()))).idx)
+    }
+}
+
+// ทุกแถวในช่วงของ index (main + delta) ที่ check(row) ผ่าน → set bit ใน out
+fn idx_collect(p *query.Plan, c *store.Coll, nd i64, check i64, n i64, out *u64) {
+    unsafe {
+        let lo: i64 = 0
+        let hi: i64 = 0
+        idx_range(p, c, nd, &lo, &hi)
+        let ix = (*store.col(c, query.nget(p, nd, query.S_COL()))).idx
+        for i in lo..hi {
+            let r = index.row_at(ix, i)
+            if r < n and eval_row(p, c, check, r) { vec.bit_set(out, r) }
+        }
+        for d in 0..index.delta_len(ix) {
+            let r = index.drow_at(ix, d)
+            if r < n and eval_row(p, c, check, r) { vec.bit_set(out, r) }
+        }
+    }
+}
+
 // ---------- candidate path ----------
 
 // ขนาด posting ที่เล็กที่สุดใน conjunct ของ AND (หรือ -1 ถ้าไม่มี) — ตั้ง *best เป็น node
@@ -540,6 +603,11 @@ fn best_candidate(p *query.Plan, c *store.Coll, nd i64, best *i64) i64 {
                 *best = b2
             }
             return s2
+        }
+        let est = idx_estimate(p, c, nd)
+        if est >= 0 {
+            *best = nd
+            return est
         }
         if op != query.CMP() or query.nget(p, nd, query.S_CMP()) != query.EQ() { return -1 }
         let ci = query.nget(p, nd, query.S_COL())
@@ -591,6 +659,11 @@ fn select(p *query.Plan, c *store.Coll) *u64 {
                 return out
             }
             if size == 0 { return out }
+            if idx_estimate(p, c, bn) >= 0 {
+                idx_collect(p, c, bn, root, n, out)
+                bits_and(out, (*c).alive, nw)
+                return out
+            }
             let col = store.col(c, ci)
             let post = store.posting_get(col, query.nget(p, bn, query.S_RES()))
             let d = vec.data32(post)
@@ -683,7 +756,8 @@ fn key_cmp(k *SortKeys, rows *i64, a i64, b i64) i64 {
             r = int3((*k).iv[a], (*k).iv[b])
         }
         // stable ตาม id
-        if r == 0 { r = int3(rows[a], rows[b]) } else if (*k).desc { r = 0 - r }
+        if r == 0 { r = int3(rows[a], rows[b]) }
+        if (*k).desc { r = 0 - r }
         return r
     }
 }
@@ -738,6 +812,10 @@ fn msort(k *SortKeys, rows *i64, idx *i64, tmp *i64, lo i64, hi i64) {
 // ถ้า skip+take เล็ก ใช้ top-k (insertion ลง buffer ขนาด k) แทนการเรียงทั้งหมด
 fn sorted(c *store.Coll, ci i64, desc bool, bits *u64, total i64, skip i64, take i64) *vec.V64 {
     unsafe {
+        if ci >= 0 and store.has_index(c, ci) and total >= 256 and (skip + take) * 8 <= total {
+            let via = sorted_by_index(c, ci, desc, bits, skip, take)
+            if via != null { return via }
+        }
         let n = (*c).n
         let all = rows_of(bits, n, 0, total)
         let m = vec.len64(all)
@@ -803,6 +881,100 @@ fn sorted(c *store.Coll, ci i64, desc bool, bits *u64, total i64, skip i64, take
         sys.release((*k).iv as *u8)
         sys.release(k as *u8)
         vec.free64(all)
+        return out
+    }
+}
+
+// order by ฟิลด์ที่มี sorted index: เดิน index ตามลำดับแล้วเก็บแถวที่อยู่ใน bits จนครบ skip+take
+// ไม่ต้องเรียงผลลัพธ์ทั้งหมด คืน null ถ้าคอลัมน์มีค่าที่ไม่ใช่ตัวเลข (ลำดับข้ามชนิดต้องใช้การเรียงปกติ)
+fn sorted_by_index(c *store.Coll, ci i64, desc bool, bits *u64, skip i64, take i64) *vec.V64 {
+    unsafe {
+        let col = store.col(c, ci)
+        let cnt = (*col).cnt
+        if cnt[json.STR()] + cnt[json.BOOL()] + cnt[json.RAW()] > 0 { return null as *vec.V64 }
+        let ix = (*col).idx
+        let n = (*c).n
+        let want = skip + take
+        let out = vec.new64(16)
+        let seen = vec.bits_new(n)
+        let dk = null as *f64
+        let dr = null as *u32
+        let dn = index.sorted_delta(ix, &dk, &dr)
+        let mn = index.main_len(ix)
+        let i = 0
+        let j = 0
+        if desc {
+            i = mn - 1
+            j = dn - 1
+        }
+        let got = 0
+        while got < want {
+            // เลือก entry ถัดไปจาก main หรือ delta
+            let has_m = (desc and i >= 0) or (not desc and i < mn)
+            let has_d = (desc and j >= 0) or (not desc and j < dn)
+            if not has_m and not has_d { break }
+            let use_m = has_m
+            if has_m and has_d {
+                let km = index.key_at(ix, i)
+                let rm = index.row_at(ix, i)
+                let kd = dk[j]
+                let rd = dr[j] as i64
+                if desc {
+                    use_m = km > kd or (km == kd and rm > rd)
+                } else {
+                    use_m = km < kd or (km == kd and rm < rd)
+                }
+            }
+            let key = 0.0
+            let r = 0
+            if use_m {
+                key = index.key_at(ix, i)
+                r = index.row_at(ix, i)
+                if desc { i -= 1 } else { i += 1 }
+            } else {
+                key = dk[j]
+                r = dr[j] as i64
+                if desc { j -= 1 } else { j += 1 }
+            }
+            if r < n and vec.bit_get(bits, r) and not vec.bit_get(seen, r) {
+                let t = (*col).tag[r] as i64
+                let ok = false
+                if t == json.INT() { ok = ((*col).val[r] as f64) == key }
+                if t == json.FLOAT() { ok = (*col).fval[r] == key }
+                if ok {
+                    vec.bit_set(seen, r)
+                    if got >= skip { vec.push64(out, r) }
+                    got += 1
+                }
+            }
+        }
+        // แถวที่ไม่มีค่า (missing/null) อยู่ท้ายสุดเสมอ เรียงตาม id ตามทิศทาง
+        if got < want {
+            let nw = vec.words(n)
+            let w = 0
+            if desc { w = nw - 1 }
+            while got < want and w >= 0 and w < nw {
+                let x = bits[w] & ~seen[w]
+                if x != (0 as u64) {
+                    for b in 0..64 {
+                        let bb = b
+                        if desc { bb = 63 - b }
+                        let r = w * 64 + bb
+                        if got < want and r < n and ((x >> (bb as u64)) & (1 as u64)) != (0 as u64) {
+                            let t = (*col).tag[r] as i64
+                            if t != json.INT() and t != json.FLOAT() {
+                                if got >= skip { vec.push64(out, r) }
+                                got += 1
+                            }
+                        }
+                    }
+                }
+                if desc { w -= 1 } else { w += 1 }
+            }
+        }
+        sys.release(seen as *u8)
+        sys.release(dk as *u8)
+        sys.release(dr as *u8)
         return out
     }
 }

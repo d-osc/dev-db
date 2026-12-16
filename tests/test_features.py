@@ -88,6 +88,70 @@ def main():
         r = c.q("get nums 5 fields floats,mixed")
         check("float values render back", r["docs"][0] == {"floats": 4.5, "mixed": 4.25}, r)
 
+        print("sorted index")
+        import random as _random
+        rnd = _random.Random(7)
+        model = {}          # id -> score (None = missing)
+
+        def rand_score():
+            x = rnd.random()
+            if x < 0.05:
+                return None
+            if x < 0.5:
+                return rnd.randint(0, 100000)
+            return round(rnd.uniform(0, 100000), 3)
+
+        def doc(v):
+            return {"g": rnd.randint(0, 9)} if v is None else {"g": rnd.randint(0, 9), "s": v}
+
+        batch = [rand_score() for _ in range(3000)]
+        r = c.q("insert ix " + _json.dumps([doc(v) for v in batch]))
+        for i, v in enumerate(batch):
+            model[r["first_id"] + i] = v
+        r = c.q("index ix s")
+        check("create index", r["ok"] and r["indexed"] and r["entries"] == sum(v is not None for v in model.values()), r)
+        # เขียนหนัก: insert ทีละตัวให้ delta merge, update/delete ให้เกิด stale และ rebuild
+        lines = []
+        for i in range(6000):
+            v = rand_score()
+            lines.append(f"insert ix {_json.dumps(doc(v))}")
+        for line in lines:
+            c.send(line)
+        ids = [c.recv()["id"] for _ in lines]
+        for i, line in zip(ids, lines):
+            body = _json.loads(line.split(" ", 2)[2])
+            model[i] = body.get("s")
+        for i in rnd.sample(sorted(model), 2500):
+            v = rand_score()
+            c.q(f"update ix {i} {_json.dumps({'s': v})}")
+            model[i] = v
+        for i in rnd.sample(sorted(model), 800):
+            c.q(f"delete ix {i}")
+            del model[i]
+
+        def expect_order(desc, limit, pred=lambda v: True):
+            nums = sorted(((v, i) for i, v in model.items() if v is not None and pred(v)), reverse=desc)
+            return [i for _, i in nums][:limit]
+
+        def got(q):
+            return [d["id"] for d in c.q(q + " fields id")["docs"]]
+        check("order by asc via index", got("find ix order by s limit 20") == expect_order(False, 20))
+        check("order by desc via index", got("find ix order by s desc limit 20") == expect_order(True, 20))
+        check("order by with offset", got("find ix order by s desc offset 30 limit 10") == expect_order(True, 40)[30:])
+        want = sorted(i for i, v in model.items() if v is not None and v > 99000)
+        check("narrow range via index", sorted(got("find ix where s > 99000 limit 1000")) == want, len(want))
+        want = sorted(i for i, v in model.items() if v is not None and 500 <= v < 700)
+        check("between via index", sorted(got("find ix where s >= 500 and s < 700 limit 1000")) == want, len(want))
+        missing_last = got(f"find ix order by s limit {len(model)}")
+        check("missing values sort last", all(model[i] is None for i in missing_last[-10:]) and len(missing_last) == len(model))
+        r = c.q("describe ix")
+        check("describe marks indexed fields", any(f["name"] == "s" and f.get("indexed") for f in r["fields"]), r)
+        r = c.q("drop index ix s")
+        check("drop index", r["ok"] and r["indexed"] is False, r)
+        check("same results without index", got("find ix order by s desc limit 20") == expect_order(True, 20))
+        c.q("index ix s")
+        index_model = dict(model)
+
         print("transactions")
         c.q('insert accounts [{"owner":"ann","balance":100},{"owner":"bob","balance":50}]')
         w = ts.Client()
@@ -165,6 +229,14 @@ def main():
         check("concurrent transactions replayed", r["count"] == 400, r)
         r = c.q("count accounts where owner = 'ghost'")
         check("uncommitted block dropped", r["count"] == 0, r)
+        r = c.q("describe ix")
+        check("index survives restart", any(f["name"] == "s" and f.get("indexed") for f in r["fields"]), r)
+        top = sorted(((v, i) for i, v in index_model.items() if v is not None), reverse=True)[:10]
+        r = c.q("find ix order by s desc limit 10 fields id")
+        check("index order after restart", [d["id"] for d in r["docs"]] == [i for _, i in top], r)
+        r = c.q("compact")
+        r = c.q("find ix order by s desc limit 10 fields id")
+        check("index order after compact", r["ok"] and [d["id"] for d in r["docs"]] == [i for _, i in top], r)
         c.close()
     finally:
         ts.stop(srv)
