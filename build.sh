@@ -33,7 +33,7 @@ flags=(
 )
 # TLS: ใช้ OpenSSL ถ้ามี libssl สำหรับ link (แพ็กเกจ libssl-dev) ไม่งั้น build แบบไม่มี TLS
 if printf 'int main(void){return 0;}' | ${CC:-cc} -x c - -lssl -lcrypto -o /dev/null 2>/dev/null; then
-  flags+=(--module-dir tls=src/platform/linux/tls --ldflag -lssl --ldflag -lcrypto)
+  flags+=(--link src/platform/raftcert.c --module-dir tls=src/platform/linux/tls --ldflag -lssl --ldflag -lcrypto)
 else
   echo "note: libssl not found — building without TLS" >&2
   flags+=(--module-dir tls=src/platform/none/tls)

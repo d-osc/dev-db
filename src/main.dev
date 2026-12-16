@@ -133,6 +133,7 @@ fn usage() {
         sys.out("               [--replica-of host:port] [--leader-token T]   read-only replica\n")
         sys.out("               [--tls-cert cert.pem --tls-key key.pem]  (Windows: --tls-pfx file.pfx --tls-pass pw)\n")
         sys.out("               [--raft-id N --raft-peers ip:port,ip:port,... --raft-token SECRET]  3 or 5 voters; separate private peer ports\n")
+        sys.out("               [--raft-compact-mb 256] --raft-pins SHA256,... --raft-tls-cert PEM --raft-tls-key KEY (Windows: --raft-tls-pfx FILE --raft-tls-pass PASS)\n")
         sys.out("  devdb promote --data DIR --expect-epoch E --expect-lsn L   stop replica and isolate old leader first\n")
         sys.out("  devdb check  [--data ./data]   verify the checkpoint and every WAL checksum without changing files\n")
         sys.out("  (shell, mcp and load accept --token T, --tls and --tls-insecure; replicas --leader-tls)\n")
@@ -203,6 +204,14 @@ fn start_raft(o *Opts, db *exec.DB, port i64) {
             sys.die("devdb: Raft requires a separate data directory without a standalone WAL")
         }
         (*db).sync = 2
+        let ci = opt(o, "--raft-tls-cert")
+        let ki = opt(o, "--raft-tls-key")
+        if ci < 0 { ci = opt(o, "--raft-tls-pfx") }
+        if ki < 0 { ki = opt(o, "--raft-tls-pass") }
+        let pins = opt(o, "--raft-pins")
+        if ci < 0 or ki < 0 or pins < 0 { sys.die("devdb: Raft requires TLS credentials and --raft-pins (one SHA256 per voter)") }
+        raft.secure(r, arg_ptr(o, ci), arg_len(o, ci), arg_ptr(o, ki), arg_len(o, ki), arg_ptr(o, pins), arg_len(o, pins))
+        if flag(o, "--raft-compact-mb") { (*db).ckmb = memory_bytes(o, "--raft-compact-mb") / 1048576 }
         raft.start(r, p, n)
     }
 }
@@ -258,7 +267,7 @@ fn cmd_serve(o *Opts) i32 {
         let info = buf.make(256)
         // devdb router --shards a:7071,b:7072 — ไม่มีข้อมูลของตัวเอง กระจายคำสั่งไปยัง shard
         let router_mode = arg_eq(o, 1, "router")
-        let cluster = flag(o, "--raft-id") or flag(o, "--raft-peers") or flag(o, "--raft-token")
+        let cluster = flag(o, "--raft-compact-mb") or flag(o, "--raft-pins") or flag(o, "--raft-tls-cert") or flag(o, "--raft-tls-pfx") or flag(o, "--raft-id") or flag(o, "--raft-peers") or flag(o, "--raft-token")
         if cluster and (router_mode or flag(o, "--memory") or flag(o, "--replica-of")) { sys.die("devdb: incompatible storage modes for Raft") }
         if router_mode {
             let shi = opt(o, "--shards")

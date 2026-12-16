@@ -211,3 +211,8 @@ fn client_handshake(s *Sess, sock u64) bool {
         return ok
     }
 }
+
+extern fn raft_verify_cert(session *void, pin *u8) i64
+fn pinned(s *Sess, pin *u8) bool {
+    unsafe { return established(s) and raft_verify_cert((*s).ssl as *void, pin) == 1 }
+}

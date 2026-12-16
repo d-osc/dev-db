@@ -275,6 +275,16 @@ fn truncate(path *u8, size i64) bool {
     }
 }
 
+fn sync_directory(path *u8) bool {
+    unsafe {
+        let fd = fopen_read(path)
+        if fd < (0 as i32) { return false }
+        let ok = fsync(fd)
+        fclose(fd)
+        return ok
+    }
+}
+
 fn replace_file(a *u8, b *u8) bool { return rename(a, b) }
 
 fn copy_file(src *u8, dst *u8) i64 {

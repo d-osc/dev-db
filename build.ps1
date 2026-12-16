@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 New-Item -ItemType Directory -Force bin | Out-Null
 $flags = @(
-  "--link", "src/platform/memory.c"
+  "--link", "src/platform/memory.c", "--link", "src/platform/raftcert.c"
   "--module-dir", "os=src/platform/windows", "--module-dir", "tls=src/platform/windows/tls",
   "--cflag", "-DWIN32_LEAN_AND_MEAN",
   "--cflag", "-Dsys_sopen=_sopen", "--cflag", "-Dsys_open=_open", "--cflag", "-Dsys_osfhandle=_get_osfhandle", "--cflag", "-Dsys_read=_read", "--cflag", "-Dsys_write=_write",

@@ -5,11 +5,12 @@ use buf
 use vec
 use hash
 
-struct Log { fd i64; reader i64; pos i64; term i64; vote i64; committed i64; terms *vec.V64; offsets *vec.V64 }
+struct Log { fd i64; reader i64; pos i64; term i64; vote i64; committed i64; terms *vec.V64; offsets *vec.V64; base i64; checksum i64 }
 
 fn max_payload() i64 { return 67108864 }
-fn last(l *Log) i64 { unsafe { return vec.len64((*l).terms) - 1 } }
-fn term_at(l *Log, i i64) i64 { unsafe { return vec.get64((*l).terms, i) } }
+fn last(l *Log) i64 { unsafe { return (*l).base + vec.len64((*l).terms) - 1 } }
+fn term_at(l *Log, i i64) i64 { unsafe { if i < (*l).base or i > last(l) { return -1 }
+        return vec.get64((*l).terms, i - (*l).base) } }
 
 fn filename(dir *u8, n i64, suffix str) *u8 {
     unsafe {
@@ -56,7 +57,7 @@ fn body(fd i32, h *i64, b *buf.Buf) {
 fn fetch(l *Log, i i64, b *buf.Buf) {
     unsafe {
         let fd = (*l).reader as i32
-        if not sys.seek_abs(fd, vec.get64((*l).offsets, i)) { sys.die("devdb: cannot seek Raft journal") }
+        if not sys.seek_abs(fd, vec.get64((*l).offsets, i - (*l).base)) { sys.die("devdb: cannot seek Raft journal") }
         let h: [i64; 7] = [0,0,0,0,0,0,0]
         header(fd, &h[0])
         if h[1] != 2 or h[2] != term_at(l, i) or h[3] != i { sys.die("devdb: Raft journal mismatch") }
@@ -75,8 +76,8 @@ fn install(l *Log, kind i64, term i64, x i64) {
             if x <= (*l).committed or x > last(l) + 1 or term > (*l).term or term < term_at(l, x - 1) {
                 sys.die("devdb: invalid Raft log order")
             }
-            (*(*l).terms).len = x
-            (*(*l).offsets).len = x
+            (*(*l).terms).len = x - (*l).base
+            (*(*l).offsets).len = x - (*l).base
             vec.push64((*l).terms, term)
             vec.push64((*l).offsets, (*l).pos)
         } else if kind == 3 {
@@ -88,10 +89,8 @@ fn install(l *Log, kind i64, term i64, x i64) {
 
 fn save(l *Log, kind i64, term i64, x i64, p *u8, n i64) {
     unsafe {
-        let h: [i64; 7] = [1146242611, kind, term, x, n, hash.of32(p, n), 0]
-        h[6] = hash.of32((&h[0]) as *u8, 48)
         let fd = (*l).fd as i32
-        if not sys.fwrite_all(fd, (&h[0]) as *u8, 56) or not sys.fwrite_all(fd, p, n) or not sys.fsync(fd) {
+        if not record(fd, kind, term, x, p, n) or not sys.fsync(fd) {
             sys.die("devdb: Raft journal write or sync failed")
         }
         if kind != 0 { install(l, kind, term, x) }
@@ -101,8 +100,8 @@ fn save(l *Log, kind i64, term i64, x i64, p *u8, n i64) {
 
 fn open(dir *u8, dn i64, id i64, peers *u8, pn i64) *Log {
     unsafe {
-        let l = sys.alloc(64) as *Log
-        *l = Log(-1, -1, 0, 0, 0, 0, vec.new64(16), vec.new64(16))
+        let l = sys.alloc(80) as *Log
+        *l = Log(-1, -1, 0, 0, 0, 0, vec.new64(16), vec.new64(16), 0, 0)
         vec.push64((*l).terms, 0)
         vec.push64((*l).offsets, 0)
         let path = filename(dir, dn, "/devdb.raft")
@@ -111,14 +110,24 @@ fn open(dir *u8, dn i64, id i64, peers *u8, pn i64) *Log {
             let size = sys.fsize(fd)
             let b = buf.make(256)
             let h: [i64; 7] = [0,0,0,0,0,0,0]
+            let packed = false
             while (*l).pos + 56 <= size {
                 header(fd, &h[0])
                 if (*l).pos + 56 + h[4] > size { break }
                 body(fd, &h[0], b)
                 if (*l).pos == 0 {
-                    if h[1] != 0 or h[3] != id or not sys.eq_bytes(peers, pn, buf.ptr(b), buf.len(b)) {
+                    packed = h[1] == 5
+                    if (h[1] != 0 and not packed) or h[3] != id or not sys.eq_bytes(peers, pn, buf.ptr(b), buf.len(b)) {
                         sys.die("devdb: Raft identity or peer list differs from this data directory")
                     }
+                } else if h[1] == 4 {
+                    if not packed or h[4] != 8 or last(l) != 0 or h[3] <= 0 or h[2] <= 0 or h[2] > (*l).term {
+                        sys.die("devdb: invalid Raft snapshot marker")
+                    }
+                    (*l).base = h[3]
+                    (*l).committed = h[3]
+                    vec.set64((*l).terms, 0, h[2])
+                    sys.copy((&(*l).checksum) as *u8, buf.ptr(b), 8)
                 } else {
                     install(l, h[1], h[2], h[3])
                 }
@@ -126,15 +135,80 @@ fn open(dir *u8, dn i64, id i64, peers *u8, pn i64) *Log {
             }
             buf.free(b)
             sys.fclose(fd)
+            if packed and (*l).base == 0 { sys.die("devdb: incomplete Raft snapshot marker") }
             if (*l).pos == 0 { sys.die("devdb: incomplete Raft identity record") }
             if (*l).pos < size and not sys.truncate(path, (*l).pos) { sys.die("devdb: cannot remove torn Raft tail") }
         }
         (*l).fd = sys.fopen_append(path) as i64
         if (*l).fd < 0 { sys.die("devdb: cannot open Raft journal") }
-        if (*l).pos == 0 { save(l, 0, 0, id, peers, pn) }
+        if (*l).pos == 0 {
+            save(l, 0, 0, id, peers, pn)
+            if not sys.sync_directory(dir) { sys.die("devdb: cannot sync Raft directory") }
+        }
         (*l).reader = sys.fopen_read(path) as i64
         if (*l).reader < 0 { sys.die("devdb: cannot reopen Raft journal") }
         sys.release(path)
         return l
+    }
+}
+
+fn record(fd i32, kind i64, term i64, x i64, p *u8, n i64) bool {
+    unsafe {
+        let h: [i64; 7] = [1146242611, kind, term, x, n, hash.of32(p, n), 0]
+        h[6] = hash.of32((&h[0]) as *u8, 48)
+        return sys.fwrite_all(fd, (&h[0]) as *u8, 56) and sys.fwrite_all(fd, p, n)
+    }
+}
+
+fn footer(path *u8, sum *i64) bool {
+    unsafe {
+        let fd = sys.fopen_read(path)
+        if fd < (0 as i32) { return false }
+        let n = sys.fsize(fd)
+        let ok = n >= 16 and sys.seek_abs(fd, n - 8) and sys.fread(fd, sum as *u8, 8) == 8
+        sys.fclose(fd)
+        return ok
+    }
+}
+
+// Snapshot already durable. Only rotate at the committed tip, preserving term and vote.
+// The rename is the commit point. Both files referenced by the old journal still exist.
+fn rotate(l *Log, dir *u8, dn i64, id i64, peers *u8, pn i64, sum i64) bool {
+    unsafe {
+        let x = last(l)
+        if x != (*l).committed or x <= (*l).base { return false }
+        let t = term_at(l, x)
+        let path = filename(dir, dn, "/devdb.raft")
+        let tmp = filename(dir, dn, "/devdb.raft.tmp")
+        let fd = sys.fopen_write(tmp)
+        let ok = fd >= (0 as i32)
+        if ok {
+            ok = record(fd, 5, 0, id, peers, pn) and record(fd, 1, (*l).term, (*l).vote, sys.sptr(""), 0)
+            ok = ok and record(fd, 4, t, x, (&sum) as *u8, 8) and sys.fsync(fd)
+            sys.fclose(fd)
+        }
+        if ok {
+            sys.fclose((*l).fd as i32)
+            sys.fclose((*l).reader as i32)
+            ok = sys.replace_file(tmp, path)
+            if ok and not sys.sync_directory(dir) { sys.die("devdb: cannot sync Raft rotation") }
+            (*l).fd = sys.fopen_append(path) as i64
+            (*l).reader = sys.fopen_read(path) as i64
+            if (*l).fd < 0 or (*l).reader < 0 { sys.die("devdb: cannot reopen Raft journal after rotation") }
+        }
+        if ok {
+            (*l).base = x
+            (*l).checksum = sum
+            (*l).pos = 176 + pn
+            vec.free64((*l).terms)
+            vec.free64((*l).offsets)
+            (*l).terms = vec.new64(16)
+            (*l).offsets = vec.new64(16)
+            vec.push64((*l).terms, t)
+            vec.push64((*l).offsets, 0)
+        } else { sys.unlink(tmp) }
+        sys.release(path)
+        sys.release(tmp)
+        return ok
     }
 }

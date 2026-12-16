@@ -452,7 +452,7 @@ fn finish(ck *Ck) bool {
         let ok = (*w).ok != 0
         if not sys.fsync((*w).fd) { ok = false }
         sys.fclose((*w).fd)
-        if ok { ok = sys.rename((*ck).tmp, (*ck).fin) }
+        if ok { ok = sys.replace_file((*ck).tmp, (*ck).fin) }
         if not ok { sys.unlink((*ck).tmp) }
         ck_free(ck)
         return ok

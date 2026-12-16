@@ -142,6 +142,8 @@ fn render(m *Monitor, db *exec.DB, b *buf.Buf) {
             metric(b, "raft_commit_index", "gauge", (*l).committed)
             metric(b, "raft_applied_index", "gauge", (*r).applied)
             metric(b, "raft_last_index", "gauge", raftlog.last(l))
+            metric(b, "raft_snapshot_index", "gauge", (*l).base)
+            metric(b, "raft_snapshot_failures_total", "counter", (*r).failures)
             metric(b, "raft_journal_bytes", "gauge", (*l).pos)
             sys.runlock((*r).lock)
             return

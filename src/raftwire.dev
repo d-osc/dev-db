@@ -1,0 +1,126 @@
+// TLS transport for one Raft RPC. The handshake and every record share a deadline.
+use "os/sys"
+use "tls/tls"
+use buf
+
+struct Config { server *tls.Ctx; client *tls.Ctx; pins *u8 }
+struct Channel { sock u64; session *tls.Sess; plain *buf.Buf; wire *buf.Buf; raw *u8; fds *u8; end i64 }
+
+fn nibble(c i64) i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    sys.die("devdb: invalid Raft certificate fingerprint")
+    return 0
+}
+
+fn configure(n i64, cert *u8, cn i64, key *u8, kn i64, pins *u8, pn i64) *Config {
+    unsafe {
+        if pn != n * 65 - 1 { sys.die("devdb: --raft-pins requires one SHA256 per voter") }
+        let cfg = sys.alloc(24) as *Config
+        (*cfg).pins = sys.alloc(n * 32)
+        for i in 0..n {
+            if i > 0 and pins[i * 65 - 1] != (44 as u8) { sys.die("devdb: invalid Raft pin separator") }
+            for j in 0..32 {
+                let k = i * 65 + j * 2
+                (*cfg).pins[i * 32 + j] = (nibble(pins[k] as i64) * 16 + nibble(pins[k + 1] as i64)) as u8
+            }
+        }
+        let err = buf.make(128)
+        (*cfg).server = tls.server_init(cert, cn, key, kn, err)
+        // Manual verification via pinned() below, before transmitting the cluster token.
+        (*cfg).client = tls.client_init(true, err)
+        if (*cfg).server == null or (*cfg).client == null {
+            sys.stderr_write(buf.ptr(err), buf.len(err))
+            sys.die("devdb: Raft TLS setup failed")
+        }
+        buf.free(err)
+        return cfg
+    }
+}
+
+fn wait_io(c *Channel, writing bool) bool {
+    unsafe {
+        let ms = ((*c).end - sys.now_us()) / 1000
+        if ms <= 0 { return false }
+        sys.pfd_set((*c).fds, 0, (*c).sock, writing)
+        return sys.poll((*c).fds, 1, ms) > 0
+    }
+}
+
+fn flush(c *Channel) bool {
+    unsafe {
+        let b = (*c).wire
+        let i = 0
+        while i < buf.len(b) {
+            if sys.now_us() >= (*c).end { return false }
+            let k = sys.sock_send((*c).sock, buf.ptr(b) + i, buf.len(b) - i)
+            if k > 0 { i += k } else if k == 0 or not sys.would_block() or not wait_io(c, true) { return false }
+        }
+        buf.clear(b)
+        return true
+    }
+}
+
+fn pump(c *Channel) bool {
+    unsafe {
+        while sys.now_us() < (*c).end {
+            let k = sys.sock_recv((*c).sock, (*c).raw, 32768)
+            if k > 0 {
+                return tls.feed((*c).session, (*c).raw, k, (*c).plain, (*c).wire) == 0 and flush(c)
+            }
+            if k == 0 or not sys.would_block() or not wait_io(c, false) { return false }
+        }
+        return false
+    }
+}
+
+fn close(c *Channel) {
+    unsafe {
+        tls.session_free((*c).session)
+        buf.free((*c).plain)
+        buf.free((*c).wire)
+        sys.release((*c).raw)
+        sys.release((*c).fds)
+        sys.release(c as *u8)
+    }
+}
+
+// peer == 0 for incoming connections. Clients must verify the destination's pin.
+fn open(cfg *Config, s u64, peer i64, end i64) *Channel {
+    unsafe {
+        let ctx = (*cfg).server
+        if peer > 0 { ctx = (*cfg).client }
+        let ss = tls.session(ctx, sys.sptr(""), 0)
+        let c = sys.alloc(56) as *Channel
+        *c = Channel(s, ss, buf.make(1024), buf.make(1024), sys.alloc(32768), sys.zalloc(sys.pfd_size()), end)
+        let ok = true
+        if peer > 0 { ok = tls.feed(ss, (*c).raw, 0, (*c).plain, (*c).wire) == 0 and flush(c) }
+        while ok and not tls.established(ss) { ok = pump(c) }
+        if ok and peer > 0 { ok = tls.pinned(ss, (*cfg).pins + (peer - 1) * 32) }
+        if ok { return c }
+        close(c)
+        return null as *Channel
+    }
+}
+
+fn transfer(c *Channel, p *u8, n i64, writing bool) bool {
+    unsafe {
+        let i = 0
+        while i < n {
+            let take = n - i
+            if writing {
+                if take > 32768 { take = 32768 }
+                if not tls.write((*c).session, p + i, take, (*c).wire) or not flush(c) { return false }
+            } else {
+                let b = (*c).plain
+                while buf.len(b) == 0 { if not pump(c) { return false } }
+                if take > buf.len(b) { take = buf.len(b) }
+                sys.copy(p + i, buf.ptr(b), take)
+                buf.consume(b, take)
+            }
+            i += take
+        }
+        return true
+    }
+}

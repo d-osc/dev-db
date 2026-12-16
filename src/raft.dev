@@ -7,9 +7,12 @@ use conn
 use query
 use hash
 use raftlog
+use raftwire
+use ckpt
+use vec
 
-struct Peer { ip i64; port i64; next i64; matched i64; ack i64; seen i64; voted i64 }
-struct Node { lock *u8; writers *u8; db *exec.DB; log *raftlog.Log; peers *i64; n i64; id i64; group i64; token *u8; listener u64; role i64; leader i64; deadline i64; applied i64; round i64; waiting i64; waitterm i64; answer *buf.Buf; ok i64; seed i64 }
+struct Peer { ip i64; port i64; next i64; matched i64; ack i64; seen i64; voted i64; packed i64 }
+struct Node { lock *u8; writers *u8; db *exec.DB; log *raftlog.Log; peers *i64; n i64; id i64; group i64; token *u8; listener u64; role i64; leader i64; deadline i64; applied i64; round i64; waiting i64; waitterm i64; answer *buf.Buf; ok i64; seed i64; tls *raftwire.Config; config *u8; confign i64; retry i64; failures i64 }
 
 // role 0 follower, 1 candidate, 2 leader
 fn peer(r *Node, i i64) *Peer { unsafe { return (*r).peers[i] as *Peer } }
@@ -18,7 +21,7 @@ fn make(db *exec.DB, id i64, n i64, token *u8, tn i64) *Node {
     unsafe {
         if (n != 3 and n != 5) or id < 1 or id > n { sys.die("devdb: use 3 or 5 Raft peers and a 1-based --raft-id") }
         if tn < 16 or tn > 64 { sys.die("devdb: --raft-token must be 16 to 64 bytes") }
-        let r = sys.zalloc(160) as *Node
+        let r = sys.zalloc(208) as *Node
         (*r).lock = sys.lock_new()
         (*r).writers = sys.lock_new()
         (*r).db = db
@@ -32,6 +35,10 @@ fn make(db *exec.DB, id i64, n i64, token *u8, tn i64) *Node {
     }
 }
 
+fn secure(r *Node, cert *u8, cn i64, key *u8, kn i64, pins *u8, pn i64) {
+    unsafe { (*r).tls = raftwire.configure((*r).n, cert, cn, key, kn, pins, pn) }
+}
+
 fn add_peer(r *Node, i i64, ip i64, port i64) {
     unsafe {
         if ip <= 0 or ip > 4294967295 or port < 1 or port > 65535 { sys.die("devdb: invalid Raft peer endpoint") }
@@ -39,7 +46,7 @@ fn add_peer(r *Node, i i64, ip i64, port i64) {
             let p = peer(r, j)
             if (*p).ip == ip and (*p).port == port { sys.die("devdb: duplicate Raft endpoint") }
         }
-        let p = sys.zalloc(56) as *Peer
+        let p = sys.zalloc(64) as *Peer
         (*p).ip = ip
         (*p).port = port
         (*r).peers[i] = p as i64
@@ -126,6 +133,83 @@ fn quorum(r *Node, kind i64, goal i64) bool {
     }
 }
 
+// Only discard a prefix if every member has it on disk. A lagging voter
+// always has a source for every missing entry, even after a leader change.
+fn caught_up(r *Node, round i64) bool {
+    unsafe {
+        let l = (*r).log
+        let x = (*l).committed
+        if (*r).role != 2 or x != raftlog.last(l) or x != (*r).applied or raftlog.term_at(l, x) != (*l).term { return false }
+        for i in 1..((*r).n + 1) {
+            let p = peer(r, i)
+            if i != (*r).id and ((*p).matched < x or (*p).ack < round) { return false }
+        }
+        return true
+    }
+}
+
+// Caller holds the Raft lock, the only writer of replicated state.
+// No read callback or client owns a mutable reference to this checkpoint.
+fn snapshot(r *Node) bool {
+    unsafe {
+        let l = (*r).log
+        let db = (*r).db
+        let x = (*l).committed
+        let old = (*l).base
+        if x == old { return true }
+        if x != (*r).applied or x != raftlog.last(l) { return false }
+        let pb = exec.ckpt_path(db, x)
+        let path = sys.cstr(buf.ptr(pb), buf.len(pb))
+        let sum: i64 = 0
+        let ok = ckpt.write(buf.ptr(pb), buf.len(pb), (*db).colls, vec.len64((*db).colls))
+        ok = ok and sys.sync_directory((*db).dir) and raftlog.footer(path, &sum)
+        if ok { ok = raftlog.rotate(l, (*db).dir, (*db).dirn, (*r).id, (*r).config, (*r).confign, sum) }
+        if ok {
+            (*r).round += 1
+            exec.drop_ckpt(db, old)
+        } else {
+            (*r).failures += 1
+            sys.err("devdb: snapshot failed, keeping previous Raft journal\n")
+        }
+        buf.free(pb)
+        sys.release(path)
+        return ok
+    }
+}
+
+fn compact(r *Node, out *buf.Buf) bool {
+    unsafe {
+        sys.wlock((*r).writers)
+        sys.wlock((*r).lock)
+        (*r).round += 1
+        let round = (*r).round
+        let term = (*(*r).log).term
+        let until = sys.now_us() + 2200000
+        let ok = false
+        while true {
+            if (*r).role != 2 or (*(*r).log).term != term or sys.now_us() >= until {
+                reject(r, out, "Raft compact requires a leader and all voters caught up")
+                break
+            }
+            if caught_up(r, round) {
+                ok = snapshot(r)
+                if ok {
+                    buf.text(out, "{\"ok\":true,\"snapshot_index\":")
+                    buf.num(out, (*(*r).log).base)
+                    buf.byte(out, 125)
+                } else { reject(r, out, "Raft snapshot failed") }
+                break
+            }
+            sys.wunlock((*r).lock)
+            sys.sleep_ms(2)
+            sys.wlock((*r).lock)
+        }
+        sys.wunlock((*r).lock)
+        sys.wunlock((*r).writers)
+        return ok
+    }
+}
+
 fn campaign(r *Node) {
     unsafe {
         let l = (*r).log
@@ -175,27 +259,6 @@ fn tick(rp i64) i64 {
     }
 }
 
-// RPC หนึ่งครั้งต่อ connection มี deadline ทั้ง packet และแยก port จาก client
-fn transfer(s u64, p *u8, n i64, writing bool, end i64) bool {
-    unsafe {
-        let i = 0
-        let fds = sys.zalloc(sys.pfd_size())
-        while i < n {
-            let ms = (end - sys.now_us()) / 1000
-            if ms <= 0 { break }
-            let k = 0
-            if writing { k = sys.sock_send(s, p + i, n - i) } else { k = sys.sock_recv(s, p + i, n - i) }
-            if k > 0 { i += k } else {
-                if k == 0 or not sys.would_block() { break }
-                sys.pfd_set(fds, 0, s, writing)
-                if sys.poll(fds, 1, ms) <= 0 { break }
-            }
-        }
-        sys.release(fds)
-        return i == n
-    }
-}
-
 // RequestVote / AppendEntries: peer list hash, sender, destination, kind, term,
 // prev/last index, prev/last term, leaderCommit, entry term (0 = heartbeat), size, checksum
 fn receive(r *Node, h *i64, b *buf.Buf, reply *i64) {
@@ -223,9 +286,13 @@ fn receive(r *Node, h *i64, b *buf.Buf, reply *i64) {
         (*r).leader = h[1]
         reset_timer(r)
         if prev > last { return }
+        if prev < (*l).base {
+            reply[2] = (*l).base + 1
+            return
+        }
         if raftlog.term_at(l, prev) != h[6] {
             let t = raftlog.term_at(l, prev)
-            while prev > 1 and raftlog.term_at(l, prev - 1) == t { prev -= 1 }
+            while prev > (*l).base + 1 and raftlog.term_at(l, prev - 1) == t { prev -= 1 }
             reply[2] = prev
             return
         }
@@ -240,6 +307,8 @@ fn receive(r *Node, h *i64, b *buf.Buf, reply *i64) {
         let target = h[7]
         if target > matched { target = matched }
         apply_to(r, target)
+        // A compact heartbeat certifies every voter already persisted this prefix.
+        if h[3] == 3 and target == last and target > (*l).base { snapshot(r) }
         reply[1] = 1
         reply[2] = matched
     }
@@ -259,24 +328,27 @@ fn listen_loop(rp i64) i64 {
             }
             sys.nonblock(s)
             let end = sys.now_us() + 500000
-            let valid = transfer(s, token, 64, false, end) and exec.same_secret(token, 64, (*r).token, 64)
-            if valid and transfer(s, h as *u8, 96, false, end) {
+            sys.nodelay(s)
+            let ch = raftwire.open((*r).tls, s, 0, end)
+            let valid = ch != null and raftwire.transfer(ch, token, 64, false) and exec.same_secret(token, 64, (*r).token, 64)
+            if valid and raftwire.transfer(ch, h as *u8, 96, false) {
                 valid = h[0] == (*r).group and h[1] > 0 and h[1] <= (*r).n and h[1] != (*r).id and h[2] == (*r).id
-                valid = valid and (h[3] == 1 or h[3] == 2) and h[4] > 0 and h[5] >= 0 and h[6] >= 0 and h[7] >= 0
+                valid = valid and (h[3] == 1 or h[3] == 2 or (h[3] == 3 and h[8] == 0)) and h[4] > 0 and h[5] >= 0 and h[6] >= 0 and h[7] >= 0
                 valid = valid and h[8] >= 0 and h[8] <= h[4] and h[9] >= 0 and h[9] <= raftlog.max_payload() and h[11] == hash.of32(h as *u8, 88)
                 if valid {
                     let b = buf.make(h[9])
                     (*b).len = h[9]
-                    if transfer(s, buf.ptr(b), h[9], false, end) and hash.of32(buf.ptr(b), h[9]) == h[10] {
+                    if raftwire.transfer(ch, buf.ptr(b), h[9], false) and hash.of32(buf.ptr(b), h[9]) == h[10] {
                         sys.wlock((*r).lock)
                         receive(r, h, b, reply)
                         sys.wunlock((*r).lock)
                         reply[3] = hash.of32(reply as *u8, 24)
-                        transfer(s, reply as *u8, 32, true, end)
+                        raftwire.transfer(ch, reply as *u8, 32, true)
                     }
                     buf.free(b)
                 }
             }
+            if ch != null { raftwire.close(ch) }
             sys.sock_close(s)
         }
         return 0
@@ -288,11 +360,17 @@ fn exchange(r *Node, p *Peer, h *i64, b *buf.Buf, reply *i64) bool {
         let s = sys.peer_connect((*p).ip, (*p).port, 200)
         if s == sys.INVALID() { return false }
         let end = sys.now_us() + 600000
+        let ch = raftwire.open((*r).tls, s, h[2], end)
+        if ch == null {
+            sys.sock_close(s)
+            return false
+        }
         h[9] = buf.len(b)
         h[10] = hash.of32(buf.ptr(b), buf.len(b))
         h[11] = hash.of32(h as *u8, 88)
-        let ok = transfer(s, (*r).token, 64, true, end) and transfer(s, h as *u8, 96, true, end)
-        ok = ok and transfer(s, buf.ptr(b), buf.len(b), true, end) and transfer(s, reply as *u8, 32, false, end)
+        let ok = raftwire.transfer(ch, (*r).token, 64, true) and raftwire.transfer(ch, h as *u8, 96, true)
+        ok = ok and raftwire.transfer(ch, buf.ptr(b), buf.len(b), true) and raftwire.transfer(ch, reply as *u8, 32, false)
+        raftwire.close(ch)
         sys.sock_close(s)
         return ok and reply[3] == hash.of32(reply as *u8, 24)
     }
@@ -337,7 +415,10 @@ fn send_loop(rp i64, id i64) i64 {
             h[8] = 0
             if role == 2 {
                 h[5] = (*p).next - 1
-                if (*p).next <= last {
+                if (*p).packed < (*l).base and h[5] == (*l).base {
+                    h[3] = 3
+                    h[7] = (*l).base
+                } else if (*p).next <= last {
                     h[8] = raftlog.term_at(l, (*p).next)
                     raftlog.fetch(l, (*p).next, b)
                 }
@@ -365,12 +446,13 @@ fn send_loop(rp i64, id i64) i64 {
                 } else if reply[1] == 0 {
                     let back = (*p).next - 1
                     if reply[2] < back { back = reply[2] }
-                    if back < 1 { back = 1 }
+                    if back <= (*l).base { back = (*l).base + 1 }
                     (*p).next = back
                     due = 0
                 } else {
                     let matched = h[5]
                     if h[8] > 0 { matched += 1 }
+                    if h[3] == 3 { (*p).packed = matched }
                     (*p).matched = matched
                     (*p).next = matched + 1
                     (*p).ack = round
@@ -380,6 +462,10 @@ fn send_loop(rp i64, id i64) i64 {
                         (*r).round += 1
                     }
                     if matched < raftlog.last(l) { due = 0 }
+                    let mb = (*(*r).db).ckmb
+                    if mb > 0 and (*l).pos >= mb * 1048576 and now >= (*r).retry and caught_up(r, 0) {
+                        if not snapshot(r) { (*r).retry = now + 5000000 }
+                    }
                 }
             }
             sys.wunlock((*r).lock)
@@ -392,10 +478,23 @@ fn start(r *Node, config *u8, n i64) {
     unsafe {
         let db = (*r).db
         let me = peer(r, (*r).id)
+        (*r).config = sys.cstr(config, n)
+        (*r).confign = n
         (*r).group = hash.of32(config, n)
         (*r).log = raftlog.open((*db).dir, (*db).dirn, (*r).id, config, n)
         (*db).raft = r as i64
         (*db).logging = 0
+        let l = (*r).log
+        if (*l).base > 0 {
+            let pb = exec.ckpt_path(db, (*l).base)
+            let path = sys.cstr(buf.ptr(pb), buf.len(pb))
+            let sum: i64 = 0
+            if not raftlog.footer(path, &sum) or sum != (*l).checksum { sys.die("devdb: missing or mismatched Raft snapshot") }
+            sys.release(path)
+            buf.free(pb)
+            exec.ckpt_open(db, (*l).base)
+            (*r).applied = (*l).base
+        }
         apply_to(r, (*(*r).log).committed)
         (*r).listener = sys.tcp_listen((*me).ip, (*me).port)
         if (*r).listener == sys.INVALID() { sys.die("devdb: cannot bind Raft port") }
@@ -427,6 +526,10 @@ fn status(r *Node, out *buf.Buf) {
         buf.num(out, (*l).committed)
         buf.text(out, ",\"applied_index\":")
         buf.num(out, (*r).applied)
+        buf.text(out, ",\"snapshot_index\":")
+        buf.num(out, (*l).base)
+        buf.text(out, ",\"journal_bytes\":")
+        buf.num(out, (*l).pos)
         buf.text(out, ",\"last_index\":")
         buf.num(out, raftlog.last(l))
         buf.text(out, ",\"quorum\":")
@@ -516,7 +619,8 @@ fn run(r *Node, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
         if k == query.AUTH() or k == query.HELP() or k == query.ROLLBACK() or k == query.UNWATCH() {
             return exec.run(db, c, p, n, out)
         }
-        if k == query.REPLICATE() or k == query.CHECKPOINT() or k == query.COMPACT() or k == query.PUT() {
+        if k == query.COMPACT() and (*c).intx == 0 { return compact(r, out) }
+        if k == query.REPLICATE() or k == query.CHECKPOINT() or k == query.PUT() {
             buf.text(out, "{\"ok\":false,\"error\":\"unsupported in Raft mode\"}")
             return false
         }

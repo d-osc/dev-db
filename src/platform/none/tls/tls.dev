@@ -27,3 +27,5 @@ fn established(s *Sess) bool { return false }
 fn feed(s *Sess, raw *u8, n i64, plain *buf.Buf, wire *buf.Buf) i64 { return -1 }
 fn write(s *Sess, data *u8, n i64, wire *buf.Buf) bool { return false }
 fn client_handshake(s *Sess, sock u64) bool { return false }
+
+fn pinned(s *Sess, pin *u8) bool { return false }
