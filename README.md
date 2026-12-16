@@ -101,7 +101,23 @@ devdb serve --port 7071 --replica-of 127.0.0.1:7070 --data replica   # replica �
 ```
 
 replica จำตำแหน่งสุดท้ายใน log ที่ใช้แล้ว ต่อใหม่ (หรือ restart ด้วย `--data`) จึงรับเฉพาะส่วนที่ขาด
-และรับ snapshot ทั้งหมดเฉพาะเมื่อตำแหน่งที่ขาดเก่ากว่า checkpoint ล่าสุดของ leader แล้ว
+ถ้า epoch เปลี่ยนหรือ WAL ส่วนที่ต้องการอยู่ใน checkpoint ไปแล้ว จะรับ snapshot ใหม่
+การทำ replication เป็นแบบ asynchronous ข้อมูลล่าสุดที่ leader ยืนยันแล้วอาจยังมาไม่ถึง replica
+การสลับ leader ต้องแยกเครื่องเก่าออกจากระบบก่อน ดู [ขั้นตอนสลับ leader และตรวจข้อมูล](docs/OPERATIONS.md)
+
+### การดูแลระบบ
+
+```powershell
+.\bin\devdb.exe serve --data data --sync always --log-json --slow-query-ms 500
+curl.exe http://127.0.0.1:7070/metrics
+```
+
+- `GET /metrics` ส่งสถิติแบบ Prometheus ถ้าเปิด token ให้ใช้ `Authorization: Bearer <token>` สิทธิ์อ่านก็เพียงพอ
+- `--log-json` เขียน JSON ลง stderr หนึ่งบรรทัดต่อคำสั่งที่ผิดพลาดหรือใช้เวลานาน ระบุชื่อคำสั่งโดยละข้อความ query และค่าข้อมูล
+- `--query-timeout-ms 30000` จำกัดเวลาอ่าน ส่วน `--max-rows 100000` จำกัดจำนวนที่ขอผ่าน find/search/get
+  และ `--max-result-mb 256` ตรวจขนาดผลลัพธ์ต่อคำสั่ง ตั้งแต่ละค่าเป็น 0 เพื่อปิดข้อจำกัดนั้น
+- หยุด server แล้วใช้ `devdb check --data data` เพื่อตรวจ WAL กับ checkpoint แบบอ่านอย่างเดียว
+  ก่อนซ่อม อัปเกรด หรือนำไปใช้กับข้อมูลจริง ให้ดู [คู่มือปฏิบัติการ](docs/OPERATIONS.md)
 
 ### ข้อมูลใหญ่กว่า RAM
 
@@ -300,19 +316,24 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 python tests\run_all.py     # รันทุกชุด
 ```
 
-ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 455 เคส) และผ่านครบทั้งบน Windows และ Linux:
+ชุดทดสอบเริ่ม DevDB ในเครื่องและใช้โฟลเดอร์ข้อมูลชั่วคราว ตารางนี้รวมทั้งการทดสอบผ่าน network และคำสั่งแบบ offline
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
 | `test_server.py` | 52 | ทุกคำสั่ง, TCP/HTTP/SSE, watch, 20 writer + 20 reader พร้อมกัน, 500 connection, restart จาก WAL, compact |
 | `test_recovery.py` | 7 | kill server ระหว่างเขียนหนัก (insert ที่ตอบ ok ต้องไม่หาย), WAL ที่บรรทัดสุดท้ายเขียนค้าง |
+| `test_chaos.py` | ปรับได้ | สุ่ม DQL, SQL, JSON เทียบกับ Python และจำลอง process ล่มซ้ำ รวมการจำกัดขนาดไฟล์บน Linux |
+| `test_integrity.py` | 20 | ตรวจและซ่อม WAL, checksum, การย้ายเวอร์ชันไฟล์ |
+| `test_limits.py` | 10 | เวลาอ่าน จำนวนแถวและขนาดคำตอบ |
+| `test_monitor.py` | — | สิทธิ์อ่าน metrics ตัวนับข้าม worker และการปกปิดข้อมูลใน log |
+| `test_failover.py` | — | สลับ leader, ปฏิเสธ snapshot ที่ไม่ครบ และนำเครื่องเก่ากลับเป็น replica |
 | `test_auth.py` | 15 | token เต็มสิทธิ์ / อ่านอย่างเดียว ทาง TCP, HTTP, shell และ MCP |
 | `test_features.py` | 65 | nested field, array, int/float, transaction (อ่านเห็นคิวของตัวเอง, 8 client พร้อมกัน, replay), หลาย join, sorted index, aggregate |
 | `test_sql.py` | 28 | SELECT/INSERT/UPDATE/DELETE, JOIN, GROUP BY/HAVING, LIKE/BETWEEN/IN, error |
 | `test_ecosystem.py` | 18 | dashboard, client Python/JS, backup และ restore |
 | `test_replication.py` | 20 | snapshot, stream แบบ realtime, transaction, watch บน replica, ต่อจากตำแหน่งเดิม, replica ที่มี `--data` |
 | `test_tls.py` | 12 | TLS ของ line protocol, HTTPS, SSE, shell, MCP, load, replica และ client Python |
-| `test_paged.py` | 16 | `--paged` ได้ผลเท่ากับแบบ RAM, drop คืนพื้นที่, กู้จาก WAL, ลบไฟล์เมื่อปิด |
+| `test_paged.py` | 14–16 | `--paged` ได้ผลเท่ากับแบบ RAM, drop คืนพื้นที่, กู้จาก WAL, ลบไฟล์เมื่อปิด |
 | `test_checkpoint.py` | 53 | compact → restart ได้คำตอบเหมือนเดิม (RAM และ `--paged`), checkpoint หาย, checkpoint อัตโนมัติ, replica ต่อข้าม checkpoint ของ leader |
 | `test_ckpt_live.py` | 36 | checkpoint และ compact ขณะ 4 client เขียนต่อเนื่อง: การเขียนไม่หยุดรอนาน, index ถูกต้องเท่ากับ compact ตอนเงียบ, restart ได้สถานะเดิมทุกอย่าง |
 | `test_parallel.py` | 46 | `--query-threads 8` ได้คำตอบเท่ากับ thread เดียวทุกคำสั่ง (filter, order by, aggregate, stats, count by, search; 400,000 เอกสาร) รวม 12 client ใช้ pool พร้อมกัน |
@@ -323,7 +344,8 @@ python tests\run_all.py     # รันทุกชุด
 
 | ไฟล์ | หน้าที่ |
 | --- | --- |
-| `src/main.dev` | CLI: `serve`, `router`, `shell`, `bench`, `load`, `mcp`, `restore` |
+| `src/main.dev` | CLI: `serve`, `router`, `shell`, `bench`, `load`, `mcp`, `restore`, `check`, `promote` |
+| `src/monitor.dev` | Prometheus และ JSON log ของคำสั่งที่ช้าหรือผิดพลาด |
 | `src/server.dev` | network: accept, workers (WSAPoll), TCP line protocol, HTTP, SSE |
 | `src/exec.dev` | catalog, รันคำสั่ง, realtime watch, WAL, compact |
 | `src/engine.dev` | filter (bitmap / posting), sort, full-text search, scan แบบขนาน |

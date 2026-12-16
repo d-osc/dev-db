@@ -10,7 +10,8 @@ Realtime document database written in DevLang (native build). See README.md (Tha
 python tests\run_all.py          # every suite
 python tests\test_server.py      # 52 end-to-end cases over TCP/HTTP/SSE + WAL restart
 # also: test_recovery, test_auth, test_features, test_sql, test_ecosystem, test_replication,
-#       test_tls, test_paged, test_checkpoint, test_ckpt_live, test_router, test_mcp
+#       test_tls, test_paged, test_checkpoint, test_ckpt_live, test_router, test_mcp, test_parallel,
+#       test_integrity, test_limits, test_monitor, test_failover, test_chaos
 # (set PYTHONIOENCODING=utf-8 when the console code page is not UTF-8)
 .\bin\devdb.exe bench --rows 1000000
 ```
@@ -72,5 +73,9 @@ will miss the change. `test_ckpt_live` checks this end to end.
 Large collection arrays go through `page.alloc/grow/free(pg, p, size)`: an array is mapped iff a pager is set and its size
 is at least 1 MB, so always pass the same size that was allocated.
 
-Lock order: `db.lock` → `coll.lock` → `db.walk`. Writers emit watch events while holding the collection
+WAL v1 begins with #wal 1 and checksums every subsequent line, including metadata.
+Legacy WAL and DEVDBCK3 are upgraded on checkpoint. See docs/OPERATIONS.md for offline promotion.
+`monitor` records per-worker query statistics at server dispatch and exposes GET /metrics.
+
+Lock order: `db.cklk` (if needed) → `db.lock` → `coll.lock` → `db.walk` → `db.synclk`. Writers emit watch events while holding the collection
 write lock, so event order equals commit order.

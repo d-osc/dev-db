@@ -117,12 +117,15 @@ float ล้วน อ่าน `tag` + `fval`, ส่วนคอลัมน�
 
 - WAL เป็น **logical log**: เก็บคำสั่ง DQL ที่สำเร็จ บรรทัดละคำสั่ง ตามลำดับที่เกิดภายใต้ lock
   ของ collection การ replay จึงได้สถานะเดิมรวมถึง id เดิม เพราะ id ถูกกำหนดตามลำดับแถว
-- `--sync interval` (ค่าเริ่มต้น): เขียนลง OS ทันที ข้อมูลไม่หายถ้า process ล่ม และ fsync ทุก 100ms
-  ถ้าไฟดับอาจหายได้ไม่เกินประมาณ 100ms ส่วน `--sync always` จะ fsync ทุกคำสั่ง
+- WAL รุ่น 1 ขึ้นต้นด้วย `#wal 1` ตามด้วยบรรทัดที่มี checksum 32 บิตในรูป `~hhhhhhhh ข้อความ` รวมถึง marker
+  ส่วน WAL เดิมที่ไม่มีบรรทัดเวอร์ชันยังรับคำสั่งที่ไม่มี checksum ได้ เมื่อทำ checkpoint จะเปลี่ยนเป็นรุ่น 1
+- `--sync interval` (ค่าเริ่มต้น) ส่งข้อมูลให้ OS แล้วเรียก fsync ทุกประมาณ 100 ms ใน thread แยก
+  โดย `synclk` กันไม่ให้เปลี่ยนไฟล์ระหว่าง fsync ส่วน `--sync always` รอ fsync ก่อนตอบรับการเขียน
+  ถ้าเขียนหรือ sync WAL ล้มเหลว process จะหยุด เพื่อไม่ให้ตอบรับการเขียนต่อจากสถานะในหน่วยความจำที่ไม่ตรงกับดิสก์
 - **checkpoint แบบ binary** `devdb-<id>.ckpt` (`.tmp` + fsync + rename) เก็บรูปแบบในหน่วยความจำโดยตรง: tag/val/fval
-  ของทุกคอลัมน์, dictionary, alive bitmap และ full-text index จากนั้นเขียน WAL ใหม่ที่มีแค่ `#epoch E L` + `#ckpt <id>`
-  แล้วสลับชื่อไฟล์ (`wal → .old`, `.tmp → wal`) และลบ checkpoint เก่าเป็นขั้นสุดท้าย ล่มตรงไหนก็ยังมี WAL + checkpoint
-  ที่คู่กันอยู่เสมอ ตอนเริ่มระบบ บรรทัด `#ckpt` โหลด checkpoint (posting list ของค่าและ sorted index สร้างจากคอลัมน์)
+  ของทุกคอลัมน์, dictionary, alive bitmap และ full-text index รุ่น DEVDBCK4 มี checksum 64 บิตท้ายไฟล์ รุ่น 3 ยังอ่านได้
+  จากนั้นเขียน WAL ใหม่ลงไฟล์ชั่วคราว sync แล้วสลับชื่อด้วย rename บน Linux หรือ MoveFileEx บน Windows
+  ลบ checkpoint เก่าเมื่อเปิด WAL ใหม่สำเร็จ ตอนเริ่มระบบ บรรทัด `#ckpt` โหลด checkpoint (posting list ของค่าและ sorted index สร้างจากคอลัมน์)
   แล้ว replay ส่วนท้าย ส่วน backup และ snapshot ที่ส่งให้ replica ยังเป็นคำสั่ง DQL ที่อ่านได้
 - `compact`: สร้าง posting list ของค่า, full-text และ sorted index ชุดใหม่ (ตัดแถวที่ถูกลบและ entry ที่ค้าง) แบบไม่หยุดการเขียน:
   เปิดการติดตามแถว แล้ว `store.rx_build` อ่านคอลัมน์ทีละช่วงภายใต้ read lock สั้น ๆ สร้างชุดใหม่แบบส่วนตัว (full-text สร้าง
@@ -131,7 +134,7 @@ float ล้วน อ่าน `tag` + `fval`, ส่วนคอลัมน�
   แล้วจบด้วย checkpoint แบบไม่หยุดการเขียน epoch และตำแหน่งใน log คงเดิม
 - **checkpoint อัตโนมัติ** (และคำสั่ง `checkpoint`): thread ตรวจทุกวินาที เมื่อ WAL หลัง checkpoint ล่าสุดเกิน
   `--checkpoint-mb` (ค่าเริ่มต้น 256) จะเขียน `devdb-<id>.ckpt` แบบไม่หยุดการเขียน (ดูหัวข้อถัดไป) แล้วเริ่ม WAL ใหม่ด้วย
-  `#epoch E L` (replica ใช้ `#repl E L`) + `#ckpt <id>` ต่างจาก compact ตรงที่ไม่สร้าง index ใหม่ leader จำ `wbase` (ตำแหน่ง log ที่ต้นไฟล์ WAL) replica ที่ต่อด้วยตำแหน่ง ≥ `wbase` จึงได้เฉพาะส่วนที่ขาด
+  `#wal 1`, `#ckpt <id>` และ `#epoch E L` (replica ใช้ `#repl E L`) ต่างจาก compact ตรงที่ไม่สร้าง index ใหม่ leader จำ `wbase` (ตำแหน่ง log ที่ต้นไฟล์ WAL) replica ที่ต่อด้วยตำแหน่ง ≥ `wbase` จึงได้เฉพาะส่วนที่ขาด
   ส่วนตำแหน่งที่เก่ากว่า (อยู่ใน checkpoint แล้ว) จะได้ snapshot ทั้งหมด
 - **copy-on-write ระดับแถว**: ขั้นแรกเปิด bitmap `ckt` ของทุก collection (ภายใต้ write lock สั้น ๆ) ทุกฟังก์ชันใน store ที่แก้แถว
   (`new_row`, `set_value`, `clear_value`, `delete_row`, `restore_cell`, `set_alive`, `retext`, `truncate_rows`) เรียก `touch`
@@ -205,10 +208,17 @@ transaction, join และ replication ใช้ลำดับเดียว�
 leader ส่ง snapshot ที่สอดคล้องกัน (ถือ read lock ของทุก collection) แล้วลงทะเบียน follower ภายใต้ WAL lock
 หลังจากนั้นทุก entry ที่เขียน WAL จะถูกส่งให้ follower ในลำดับเดียวกันและภายใต้ lock เดียวกัน follower ใช้
 entry ผ่าน `exec.run` และใช้ก้อน transaction ผ่าน `cmd_commit` เหมือน leader ผู้อ่านบน follower จึงเห็น
-transaction ทั้งก้อนพร้อมกัน เมื่อการเชื่อมต่อหลุด follower ยังให้บริการอ่านต่อ และรับ snapshot ใหม่เมื่อต่อได้
+transaction ทั้งก้อนพร้อมกัน เมื่อการเชื่อมต่อหลุด follower ที่มี snapshot ครบยังให้บริการอ่านต่อได้
 
-replica จำ `epoch` (กำหนดตอน leader สร้าง WAL ครั้งแรก) และ `lsn` ของ entry สุดท้ายที่ใช้ ตอนต่อใหม่ส่ง
-`_replicate <epoch> <lsn>` ถ้า epoch ตรงกัน leader ส่งเฉพาะ entry ที่ขาดจาก WAL ไม่งั้นส่ง snapshot
+replica จำ `epoch` และ `lsn` ของ entry สุดท้ายที่ใช้ ตอนต่อใหม่ส่ง `_replicate <epoch> <lsn>`
+ถ้า epoch ตรงและยังมี WAL ในช่วงที่ต้องการ leader ส่งเฉพาะส่วนที่ขาด มิฉะนั้นส่ง snapshot
+replica บันทึก `#snapshot` ก่อนรับข้อมูล แล้วใช้ `#repl E L` ตอนรับครบ ถ้าถูกขัดจังหวะจะขอ snapshot ใหม่
+ระหว่างรับจะระงับการอ่านข้อมูลและการทำ checkpoint เพื่อไม่ให้ใช้ข้อมูลบางส่วนเป็นจุดเริ่มต้น
+
+`devdb promote` ตรวจ WAL ของ replica ที่หยุดแล้วภายใต้ lock ของ directory เทียบ epoch และ LSN ตามที่ผู้ดูแลระบุ
+จากนั้นเขียน checkpoint กับ WAL ของ leader ใน epoch ที่สูงขึ้น และตั้ง `wbase` เป็น LSN ที่รับไว้
+replica จะปฏิเสธ upstream ที่มี epoch ต่ำกว่า หรือ epoch เท่ากันแต่ LSN ถอยหลัง
+ระบบไม่มี quorum ผู้ดูแลต้องแยก leader เก่าก่อนเสมอ ดู [คู่มือปฏิบัติการ](OPERATIONS.md)
 
 ## TLS
 
