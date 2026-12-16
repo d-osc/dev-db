@@ -215,6 +215,41 @@ def main():
             p.kill()
             p.wait()
 
+    print("adding a shard")
+    procs = []
+    try:
+        shard_ports = [BASE + 1, BASE + 2]
+        for port in shard_ports:
+            p, s = spawn(["serve", "--memory"], port)
+            procs.append(p)
+            s.close()
+        rp, r = spawn(["router", "--shards", ",".join(f"127.0.0.1:{p}" for p in shard_ports)], BASE)
+        first = r.q("insert t [" + ",".join(json.dumps({"n": i}) for i in range(4000)) + "]")
+        old_ids = first["id_ranges"]
+        r.close()
+        rp.kill()
+        rp.wait()
+        p, s = spawn(["serve", "--memory"], BASE + 3)
+        procs.append(p)
+        rp, r = spawn(["router", "--shards", ",".join(f"127.0.0.1:{p}" for p in shard_ports + [BASE + 3])], BASE)
+        procs.append(rp)
+        a = r.q(f"get t [{old_ids[0]['first_id']},{old_ids[1]['last_id']}]")
+        check("ids stay the same after adding a shard", [d["n"] for d in a["docs"]] == [0, 3999], a)
+        time.sleep(2.5)
+        for k in range(10):
+            r.q("insert t [" + ",".join(json.dumps({"n": 4000 + k * 200 + i}) for i in range(200)) + "]")
+        new = s.q("count t")["count"]
+        check("the new empty shard receives new documents first", new >= 1000, new)
+        check("count across all shards", r.q("count t")["count"] == 6000)
+        a = r.q("ping")
+        check("ping shows documents per shard", sum(x["docs"] for x in a["shards"]) >= 6000 - 2000, a)
+        r.close()
+        s.close()
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()
+
     print("router auth")
     procs = []
     try:

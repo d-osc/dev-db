@@ -119,9 +119,13 @@ float ล้วน อ่าน `tag` + `fval`, ส่วนคอลัมน�
   ของ collection การ replay จึงได้สถานะเดิมรวมถึง id เดิม เพราะ id ถูกกำหนดตามลำดับแถว
 - `--sync interval` (ค่าเริ่มต้น): เขียนลง OS ทันที ข้อมูลไม่หายถ้า process ล่ม และ fsync ทุก 100ms
   ถ้าไฟดับอาจหายได้ไม่เกินประมาณ 100ms ส่วน `--sync always` จะ fsync ทุกคำสั่ง
-- `compact`: เขียน snapshot เป็นคำสั่ง `_put <coll> <id> {...}` ลงไฟล์ `.tmp` แล้ว fsync และ
-  สลับชื่อไฟล์ (`wal → .old`, `.tmp → wal`) จากนั้นสร้าง index ใหม่ ถ้าระบบล่มระหว่างทาง
-  ตอนเริ่มระบบจะกู้จากไฟล์ที่สมบูรณ์
+- `compact`: สร้าง index ใหม่ (ตัดแถวที่ถูกลบ) แล้วเขียน **checkpoint แบบ binary** `devdb-<epoch ใหม่>.ckpt`
+  (`.tmp` + fsync + rename) ซึ่งเก็บรูปแบบในหน่วยความจำโดยตรง: tag/val/fval ของทุกคอลัมน์, dictionary ทั้งตาราง hash,
+  alive bitmap และ full-text index จากนั้นเขียน WAL ใหม่ที่มีแค่ `#epoch E` + `#ckpt` แล้วสลับชื่อไฟล์
+  (`wal → .old`, `.tmp → wal`) และลบ checkpoint ของ epoch เก่าเป็นขั้นสุดท้าย ล่มตรงไหนก็ยังมี WAL + checkpoint
+  ที่คู่กันอยู่เสมอ ตอนเริ่มระบบ บรรทัด `#ckpt` โหลด checkpoint ของ epoch นั้น (posting list ของค่าและ sorted index
+  สร้างจากคอลัมน์) แล้ว replay ส่วนท้าย ถ้าเขียน checkpoint ไม่ได้ (เช่นดิสก์เต็ม) จะใช้ snapshot แบบคำสั่ง
+  `_put` ใน WAL เหมือนเดิม ส่วน backup และ snapshot ที่ส่งให้ replica ยังเป็นคำสั่ง DQL ที่อ่านได้
 
 ## 3. ใช้ง่ายสำหรับคนและ AI agent
 
@@ -201,12 +205,14 @@ commit limit ของ Windows) หน้าที่ใช้บ่อยยั
 
 ## Sharding (`devdb router`)
 
-router ไม่มีข้อมูลของตัวเอง และไม่มีสถานะที่ต้องเก็บ: id สากล = id ใน shard × N + เลข shard ถอดกลับได้ทันที
-router หลายตัวจึงใช้ shard ชุดเดียวกันได้
+router ไม่มีข้อมูลของตัวเอง และไม่มีสถานะที่ต้องเก็บ: id สากล = id ใน shard × 1024 + ลำดับ shard ถอดกลับได้ทันที
+router หลายตัวจึงใช้ shard ชุดเดียวกันได้ ตัวคูณคงที่ (ไม่ใช่จำนวน shard) ทำให้เพิ่ม shard ต่อท้ายได้โดย id เดิมไม่เปลี่ยน
+thread ของ router ถาม `ping` ทุก shard ทุก 2 วินาทีเพื่อรู้จำนวนเอกสาร (`docs`) แล้วส่ง insert ไปเฉพาะ shard ที่มีเอกสาร
+ไม่เกินตัวที่น้อยที่สุดเกิน 2% (อย่างน้อย 1,000) shard ที่เพิ่มใหม่จึงรับเอกสารใหม่ทั้งหมดจนตามทัน
 
 | คำสั่ง | วิธีทำ |
 | --- | --- |
-| insert | วนรอบ shard, bulk แบ่งเป็นก้อนต่อเนื่องละ shard (id ใน shard ต่อเนื่องกัน) |
+| insert | วนรอบ shard ที่ยังไม่นำ, bulk แบ่งเป็นก้อนต่อเนื่องละ shard (id ใน shard ต่อเนื่องกัน) |
 | get / update / delete ด้วย id | ส่งเฉพาะ shard เจ้าของ แล้วเรียงผลตามลำดับ id ที่ขอ |
 | find / search | ทุก shard คืน `offset + limit` ตัวแรกของตัวเอง router เรียงรวมแล้วตัดช่วง: `order by` ใช้ engine บน collection ชั่วคราวที่ใส่เรียงตาม id สากล (ลำดับเดียวกับเครื่องเดียว ค่าเท่ากันเรียงตาม id), ไม่มี order เรียงตาม id สากล, search เรียงตาม `_score` |
 | count / count by / stats | รวมผลรวม, รวมกลุ่มตามข้อความ JSON ของค่า, รวม count/sum/min/max แล้วคิด avg ใหม่ |
@@ -228,7 +234,8 @@ router หลายตัวจึงใช้ shard ชุดเดียวก
 | --- | --- |
 | macOS / musl | เพิ่ม `src/platform/<os>/sys.dev` (kqueue หรือ poll, layout ของ rwlock ต่างจาก glibc) |
 | epoll | Linux ใช้ `poll` ตอนนี้ ซึ่งเป็น O(จำนวน connection) ต่อรอบ เปลี่ยนเป็น epoll เมื่อมีหลักหมื่น connection |
-| เริ่มระบบเร็วขึ้น | `--paged` ใช้ไฟล์ชั่วคราว ตอนเริ่มยัง replay WAL ทั้งหมด ถ้าเก็บ page เป็นไฟล์ถาวร + checkpoint จะเริ่มได้ทันที |
-| rebalance shard | ย้ายเอกสารเมื่อเพิ่ม shard (ตอนนี้ id สากลขึ้นกับจำนวน shard) |
+| checkpoint อัตโนมัติ | ตอนนี้ต้องสั่ง `compact` เอง ควรทำเองเมื่อ WAL หลัง checkpoint ใหญ่เกินกำหนด |
+| rebalance shard | ย้ายเอกสารเก่าไป shard ใหม่ (ต้องแยก id ออกจากตำแหน่งแถวก่อน เพราะ id ใน shard = ลำดับแถว) |
+| query ขนานภายใน shard | ตอนนี้แต่ละ query ใช้ core เดียว ใช้หลาย shard ต่อเครื่องแทนได้ |
 | IOCP | WSAPoll เป็น O(จำนวน connection) ต่อรอบ เมื่อมีหลักหมื่น connection ต่อ worker ควรเปลี่ยนเป็น IOCP |
 | group commit | รวบหลาย entry ต่อหนึ่งครั้งที่เขียน WAL เพื่อเพิ่ม throughput ของการเขียนแบบ durable |

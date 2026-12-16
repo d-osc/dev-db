@@ -1,8 +1,8 @@
 // router.dev — sharding: devdb router --shards host:port,host:port,...
 //
-// router เป็น process ที่ไม่มีข้อมูลของตัวเอง ทุก collection ถูกกระจายไปทุก shard (DevDB server ปกติ)
+// router เป็น process ที่ไม่มีข้อมูลของตัวเอง (id สากลใช้ตัวคูณคงที่ 1024 จึงเพิ่ม shard ต่อท้ายได้โดย id เดิมไม่เปลี่ยน) ทุก collection ถูกกระจายไปทุก shard (DevDB server ปกติ)
 //   insert      → shard แบบวนรอบ (bulk แบ่งเป็นก้อนเท่า ๆ กัน)
-//   id สากล     → g = id_ใน_shard * N + เลข shard  (N = จำนวน shard; N = 1 ได้ id เดิม)
+//   id สากล     → g = id_ใน_shard * 1024 + เลข shard (ลำดับใน --shards; เพิ่ม shard ใหม่ต่อท้ายเท่านั้น)
 //   get/update/delete ด้วย id → ส่งไปเฉพาะ shard เจ้าของ
 //   find/count/search/stats/aggregate/update where/delete where → ส่งทุก shard พร้อมกันแล้วรวมผล
 //   watch       → รับ event จากทุก shard แล้วส่งต่อด้วย id สากล
@@ -22,15 +22,19 @@ use engine
 use exec
 
 // opts/names/pools: array ขนาด n (pointer เก็บเป็น i64) · pools = connection ที่ว่างของแต่ละ shard
-struct Router { n i64; opts *i64; names *i64; pools *i64; lock *u8; rr i64; wseq i64; subs *vec.V64 }
+// docs = จำนวนเอกสารล่าสุดของแต่ละ shard (จาก ping ทุก 2 วินาที + insert ที่ส่งไประหว่างนั้น)
+struct Router { n i64; opts *i64; names *i64; pools *i64; lock *u8; rr i64; wseq i64; subs *vec.V64; docs *i64 }
 
 // watch หนึ่งรายการของ client: stream เฉพาะต่อ shard + thread อ่าน event
 struct RSub { id i64; cn *conn.Conn; sts *i64; live i64; stop i64; rt *Router }
 
+// ตัวคูณของ id สากล = จำนวน shard สูงสุด
+fn SLOTS() i64 { return 1024 }
+
 fn make(n i64) *Router {
     unsafe {
-        let rt = sys.alloc(64) as *Router
-        *rt = Router(n, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.lock_new(), 0, 0, vec.new64(4))
+        let rt = sys.alloc(72) as *Router
+        *rt = Router(n, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.zalloc(n * 8 + 8) as *i64, sys.lock_new(), 0, 0, vec.new64(4), sys.zalloc(n * 8 + 8) as *i64)
         for s in 0..n { (*rt).pools[s] = vec.new64(8) as i64 }
         return rt
     }
@@ -46,6 +50,77 @@ fn set_shard(rt *Router, s i64, o *stream.Opts, name *u8, nn i64) {
 }
 
 fn shard_count(rt *Router) i64 { unsafe { return (*rt).n } }
+
+// ---------- จำนวนเอกสารต่อ shard (ใช้เลือกที่ลงของ insert) ----------
+
+fn refresh(rt *Router) {
+    unsafe {
+        let cmds = same_all(rt, sys.sptr("ping"), 4)
+        let reps = reply_bufs(rt)
+        ask(rt, cmds, reps, true)
+        for s in 0..(*rt).n {
+            let rn = rep_len(reps, s)
+            if rn > 0 and is_ok(rep_ptr(reps, s), rn) {
+                let d = int_key(rep_ptr(reps, s), rn, "docs")
+                sys.wlock((*rt).lock)
+                (*rt).docs[s] = d
+                sys.wunlock((*rt).lock)
+            }
+        }
+        bufs_free(rt, cmds)
+        bufs_free(rt, reps)
+    }
+}
+
+fn stats_loop(rp i64) i64 {
+    unsafe {
+        let rt = rp as *Router
+        while true {
+            refresh(rt)
+            sys.sleep_ms(2000)
+        }
+        return 0
+    }
+}
+
+// เริ่ม thread ที่อัปเดตจำนวนเอกสารของ shard ทุก 2 วินาที
+fn start(rt *Router) {
+    unsafe {
+        let rp = rt as i64
+        let t = spawn(fn() i64 { return stats_loop(rp) })
+    }
+}
+
+// shard ที่รับ insert ได้: จำนวนเอกสารไม่เกินตัวที่น้อยที่สุดเกิน 2% (อย่างน้อย 1,000)
+// shard ที่เพิ่มใหม่ (ว่าง) จึงรับเอกสารใหม่ทั้งหมดจนตามทัน — คืนจำนวนและเขียนหมายเลขลง el
+fn eligible(rt *Router, el *i64) i64 {
+    unsafe {
+        sys.rlock((*rt).lock)
+        let mn = (*rt).docs[0]
+        for s in 1..(*rt).n {
+            if (*rt).docs[s] < mn { mn = (*rt).docs[s] }
+        }
+        let slack = mn / 50
+        if slack < 1000 { slack = 1000 }
+        let k = 0
+        for s in 0..(*rt).n {
+            if (*rt).docs[s] <= mn + slack {
+                el[k] = s
+                k += 1
+            }
+        }
+        sys.runlock((*rt).lock)
+        return k
+    }
+}
+
+fn add_docs(rt *Router, s i64, k i64) {
+    unsafe {
+        sys.wlock((*rt).lock)
+        (*rt).docs[s] += k
+        sys.wunlock((*rt).lock)
+    }
+}
 
 fn name_of(rt *Router, s i64) *buf.Buf { unsafe { return (*rt).names[s] as *buf.Buf } }
 
@@ -332,7 +407,7 @@ fn put_doc(rt *Router, out *buf.Buf, p *u8, n i64, s i64, drop_id bool, skp *u8,
         buf.byte(out, 123)
         while next_member(it) {
             let is_id = key_is(it, "id") and vkind(it) == json.INT()
-            if is_id { gid = vint(it) * (*rt).n + s }
+            if is_id { gid = vint(it) * SLOTS() + s }
             let skip = (is_id and drop_id) or (skn > 0 and key_eq(it, skp, skn))
             if not skip {
                 if not first { buf.byte(out, 44) }
@@ -729,7 +804,8 @@ fn do_sum(rt *Router, p *u8, n i64, key str, out *buf.Buf) bool {
 
 fn do_insert(rt *Router, cmd *query.Cmd, out *buf.Buf) bool {
     unsafe {
-        let N = (*rt).n
+        let el = sys.alloc((*rt).n * 8 + 8) as *i64
+        let ne = eligible(rt, el)
         sys.wlock((*rt).lock)
         let start = (*rt).rr
         (*rt).rr += 1
@@ -738,10 +814,10 @@ fn do_insert(rt *Router, cmd *query.Cmd, out *buf.Buf) bool {
         let jn = (*cmd).jn
         let cmds = bufs(rt)
         let single = jp[0] == (123 as u8)
-        // array: แบ่งเป็น N ก้อนต่อเนื่อง ก้อน c ไป shard (start + c) % N
+        // array: แบ่งเป็น ne ก้อนต่อเนื่อง ก้อน c ไป shard el[(start + c) % ne]
         let spans = vec.new64(64)
         if single {
-            let s = start % N
+            let s = el[start % ne]
             let b = buf.make(jn + 64)
             buf.text(b, "insert ")
             coll_text(b, cmd)
@@ -757,11 +833,11 @@ fn do_insert(rt *Router, cmd *query.Cmd, out *buf.Buf) bool {
             }
             it_free(it)
             let k = vec.len64(spans) / 2
-            for c in 0..N {
-                let a = c * k / N
-                let e = (c + 1) * k / N
+            for c in 0..ne {
+                let a = c * k / ne
+                let e = (c + 1) * k / ne
                 if e > a {
-                    let s = (start + c) % N
+                    let s = el[(start + c) % ne]
                     let b = buf.make(256)
                     buf.text(b, "insert ")
                     coll_text(b, cmd)
@@ -779,7 +855,7 @@ fn do_insert(rt *Router, cmd *query.Cmd, out *buf.Buf) bool {
                 buf.text(b, "insert ")
                 coll_text(b, cmd)
                 buf.text(b, " []\n")
-                cmds[start % N] = b as i64
+                cmds[el[start % ne]] = b as i64
             }
         }
         let reps = reply_bufs(rt)
@@ -791,9 +867,10 @@ fn do_insert(rt *Router, cmd *query.Cmd, out *buf.Buf) bool {
         } else if first_error(rt, reps, out) {
             ok = false
         } else if single {
-            let s = start % N
+            let s = el[start % ne]
+            add_docs(rt, s, 1)
             buf.text(out, "{\"ok\":true,\"id\":")
-            buf.num(out, int_key(rep_ptr(reps, s), rep_len(reps, s), "id") * N + s)
+            buf.num(out, int_key(rep_ptr(reps, s), rep_len(reps, s), "id") * SLOTS() + s)
             buf.byte(out, 125)
         } else {
             let k = vec.len64(spans) / 2
@@ -802,28 +879,29 @@ fn do_insert(rt *Router, cmd *query.Cmd, out *buf.Buf) bool {
             // id ในลำดับของเอกสาร (ถ้าไม่เกิน 1000) ไม่งั้นเป็นช่วงต่อ shard: first..last ทีละ step
             if k <= 1000 { buf.text(out, ",\"ids\":[") } else { buf.text(out, ",\"id_ranges\":[") }
             let first = true
-            for c in 0..N {
-                let s = (start + c) % N
+            for c in 0..ne {
+                let s = el[(start + c) % ne]
                 if cmds[s] != 0 and k > 0 {
                     let f = int_key(rep_ptr(reps, s), rep_len(reps, s), "first_id")
                     let l = int_key(rep_ptr(reps, s), rep_len(reps, s), "last_id")
+                    add_docs(rt, s, l - f + 1)
                     if k <= 1000 {
                         let x = f
                         while x <= l {
                             if not first { buf.byte(out, 44) }
                             first = false
-                            buf.num(out, x * N + s)
+                            buf.num(out, x * SLOTS() + s)
                             x += 1
                         }
                     } else {
                         if not first { buf.byte(out, 44) }
                         first = false
                         buf.text(out, "{\"first_id\":")
-                        buf.num(out, f * N + s)
+                        buf.num(out, f * SLOTS() + s)
                         buf.text(out, ",\"last_id\":")
-                        buf.num(out, l * N + s)
+                        buf.num(out, l * SLOTS() + s)
                         buf.text(out, ",\"step\":")
-                        buf.num(out, N)
+                        buf.num(out, SLOTS())
                         buf.byte(out, 125)
                     }
                 }
@@ -831,6 +909,7 @@ fn do_insert(rt *Router, cmd *query.Cmd, out *buf.Buf) bool {
             buf.text(out, "]}")
         }
         vec.free64(spans)
+        sys.release(el as *u8)
         bufs_free(rt, cmds)
         bufs_free(rt, reps)
         return ok
@@ -846,9 +925,9 @@ fn ids_for(rt *Router, cmd *query.Cmd, s i64, b *buf.Buf) i64 {
         buf.byte(b, 91)
         for j in 0..vec.len64(ids) {
             let g = vec.get64(ids, j)
-            if g >= N and g % N == s {
+            if g >= SLOTS() and g % SLOTS() == s {
                 if k > 0 { buf.byte(b, 44) }
-                buf.num(b, g / N)
+                buf.num(b, g / SLOTS())
                 k += 1
             }
         }
@@ -1602,7 +1681,9 @@ fn do_ping(rt *Router, out *buf.Buf) bool {
             let rn = rep_len(reps, s)
             if rn > 0 and is_ok(rep_ptr(reps, s), rn) {
                 up += 1
-                buf.text(out, ",\"up\":true,\"lsn\":")
+                buf.text(out, ",\"up\":true,\"docs\":")
+                buf.num(out, int_key(rep_ptr(reps, s), rn, "docs"))
+                buf.text(out, ",\"lsn\":")
                 buf.num(out, int_key(rep_ptr(reps, s), rn, "lsn"))
             } else {
                 buf.text(out, ",\"up\":false")
@@ -1635,7 +1716,7 @@ fn rewrite_event(rt *Router, sub *RSub, s i64, p *u8, n i64, out *buf.Buf) {
             if key_is(it, "watch") {
                 buf.num(out, (*sub).id)
             } else if key_is(it, "id") and vkind(it) == json.INT() {
-                buf.num(out, vint(it) * (*rt).n + s)
+                buf.num(out, vint(it) * SLOTS() + s)
             } else if key_is(it, "doc") and p[(*it).vs] == (123 as u8) {
                 put_doc(rt, out, p + (*it).vs, (*it).vn, s, false, null as *u8, 0)
             } else {
@@ -1866,7 +1947,7 @@ fn run(rt *Router, db *exec.DB, cn *conn.Conn, p0 *u8, n0 i64, out *buf.Buf) boo
             fail(out, "join is not supported through the router", "documents of the joined collection live on other shards; fetch them with get <collection> [ids]")
             ok = false
         } else if plan_uses_id((*cmd).plan) {
-            fail(out, "conditions on id are not supported through the router", "use get/update/delete <collection> [ids]; ids are global (id_on_shard * shards + shard)")
+            fail(out, "conditions on id are not supported through the router", "use get/update/delete <collection> [ids]; ids are global (id_on_shard * 1024 + shard)")
             ok = false
         } else if kind == query.INSERT() {
             ok = do_insert(rt, cmd, out)

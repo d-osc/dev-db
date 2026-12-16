@@ -1,0 +1,366 @@
+// ckpt.dev — checkpoint แบบ binary ของทุก collection (เขียนตอน compact, อ่านตอนเริ่ม server)
+//
+// เก็บข้อมูลตามรูปแบบในหน่วยความจำโดยตรง: tag/val/fval ของทุกคอลัมน์, dictionary, alive bitmap,
+// full-text index (token + posting) การเริ่มระบบจึงเร็วเท่าความเร็วอ่านดิสก์ แทนการ parse JSON ทีละคำสั่ง
+// posting list ของค่าและ sorted index สร้างใหม่จากคอลัมน์ตอนโหลด (O(n) / O(n log n) ไม่ต้อง parse)
+//
+// รูปแบบไฟล์ (ตัวเลข = i64 little-endian, ข้อความ = ความยาว + ไบต์):
+//   "DEVDBCK2" ncoll
+//   ต่อ collection: name n live alive[words(n)] tdirty[n] ncols
+//     ต่อคอลัมน์: name hidden has_index cnt[8] nkids kids[] tag[n] val[n] has_f [fval[n]] dict
+//     dict ของ token แล้วต่อ token: nrows rows(u32)[]
+//   dict (strmap ทั้งตาราง ไม่ต้อง hash ใหม่ตอนโหลด): cap count slots[cap] offs[count] lens[count] hs[count] arena
+use "os/sys"
+use buf
+use vec
+use strmap
+use store
+use page
+
+// ---------- เขียน ----------
+
+struct W { fd i32; b *buf.Buf; ok i64 }
+
+fn w_flush(w *W) {
+    unsafe {
+        if buf.len((*w).b) > 0 {
+            if not sys.fwrite_all((*w).fd, buf.ptr((*w).b), buf.len((*w).b)) { (*w).ok = 0 }
+            buf.clear((*w).b)
+        }
+    }
+}
+
+fn w_bytes(w *W, p *u8, n i64) {
+    unsafe {
+        if n >= 65536 {
+            w_flush(w)
+            if not sys.fwrite_all((*w).fd, p, n) { (*w).ok = 0 }
+            return
+        }
+        buf.bytes((*w).b, p, n)
+        if buf.len((*w).b) >= (1 << 20) { w_flush(w) }
+    }
+}
+
+fn w_num(w *W, x i64) {
+    unsafe {
+        let v = x
+        w_bytes(w, (&v) as *u8, 8)
+    }
+}
+
+fn w_str(w *W, p *u8, n i64) {
+    unsafe {
+        w_num(w, n)
+        w_bytes(w, p, n)
+    }
+}
+
+// เขียน checkpoint ของ collection ที่ยังไม่ถูก drop ทั้งหมดลง path (ผ่านไฟล์ .tmp + fsync + rename)
+// ผู้เรียกถือ lock ของทุก collection อยู่ — คืน false ถ้าเขียนไม่สำเร็จ
+fn write(path *u8, pathn i64, colls *vec.V64, nc i64) bool {
+    unsafe {
+        let tb = buf.make(pathn + 8)
+        buf.bytes(tb, path, pathn)
+        buf.text(tb, ".tmp")
+        let tmp = sys.cstr(buf.ptr(tb), buf.len(tb))
+        buf.free(tb)
+        let fin = sys.cstr(path, pathn)
+        let fd = sys.fopen_write(tmp)
+        if fd < (0 as i32) {
+            sys.release(tmp)
+            sys.release(fin)
+            return false
+        }
+        let w = sys.alloc(24) as *W
+        *w = W(fd, buf.make(1 << 20), 1)
+        w_bytes(w, sys.sptr("DEVDBCK2"), 8)
+        let live = 0
+        for i in 0..nc {
+            if (*(vec.get64(colls, i) as *store.Coll)).dropped == 0 { live += 1 }
+        }
+        w_num(w, live)
+        for i in 0..nc {
+            let c = vec.get64(colls, i) as *store.Coll
+            if (*c).dropped == 0 { write_coll(w, c) }
+        }
+        w_flush(w)
+        let ok = (*w).ok != 0
+        buf.free((*w).b)
+        sys.release(w as *u8)
+        sys.fsync(fd)
+        sys.fclose(fd)
+        if ok { ok = sys.rename(tmp, fin) } else { sys.unlink(tmp) }
+        sys.release(tmp)
+        sys.release(fin)
+        return ok
+    }
+}
+
+fn write_coll(w *W, c *store.Coll) {
+    unsafe {
+        let n = (*c).n
+        w_str(w, (*c).name, (*c).nlen)
+        w_num(w, n)
+        w_num(w, (*c).live)
+        w_bytes(w, (*c).alive as *u8, vec.words(n) * 8)
+        w_bytes(w, (*c).tdirty, n)
+        let ncols = store.ncols(c)
+        w_num(w, ncols)
+        for ci in 0..ncols {
+            let col = store.col(c, ci)
+            w_str(w, (*col).name, (*col).nlen)
+            w_num(w, (*col).hidden)
+            if (*col).idx != null { w_num(w, 1) } else { w_num(w, 0) }
+            w_bytes(w, (*col).cnt as *u8, 64)
+            let kids = (*col).kids
+            if kids == null {
+                w_num(w, 0)
+            } else {
+                w_num(w, vec.len64(kids))
+                for k in 0..vec.len64(kids) { w_num(w, vec.get64(kids, k)) }
+            }
+            w_bytes(w, (*col).tag, n)
+            w_bytes(w, (*col).val as *u8, n * 8)
+            if (*col).fval != null {
+                w_num(w, 1)
+                w_bytes(w, (*col).fval as *u8, n * 8)
+            } else {
+                w_num(w, 0)
+            }
+            w_smap(w, (*col).dict)
+        }
+        // full-text index
+        let toks = (*c).toks
+        let nt = strmap.count(toks)
+        w_smap(w, toks)
+        let one: u32 = 0
+        for t in 0..nt {
+            let s = 0
+            if t < vec.len64((*c).tposts) { s = vec.get64((*c).tposts, t) }
+            let m = vec.slot_len(s)
+            w_num(w, m)
+            if m > 0 { w_bytes(w, vec.slot_rows(s, &one) as *u8, m * 4) }
+        }
+    }
+}
+
+fn w_smap(w *W, m *strmap.SMap) {
+    unsafe {
+        let k = (*m).count
+        w_num(w, (*m).cap)
+        w_num(w, k)
+        w_bytes(w, (*m).slots as *u8, (*m).cap * 8)
+        w_bytes(w, vec.data64((*m).offs) as *u8, k * 8)
+        w_bytes(w, vec.data64((*m).lens) as *u8, k * 8)
+        w_bytes(w, vec.data64((*m).hs) as *u8, k * 8)
+        w_num(w, buf.len((*m).arena))
+        w_bytes(w, buf.ptr((*m).arena), buf.len((*m).arena))
+    }
+}
+
+// ---------- อ่าน ----------
+
+struct R { fd i32; b *u8; pos i64; len i64; ok i64 }
+
+fn r_bytes(r *R, dst *u8, n i64) {
+    unsafe {
+        let got = 0
+        while got < n and (*r).ok != 0 {
+            if (*r).pos < (*r).len {
+                let k = (*r).len - (*r).pos
+                if k > n - got { k = n - got }
+                sys.copy(dst + got, (*r).b + (*r).pos, k)
+                (*r).pos += k
+                got += k
+            } else if n - got >= (1 << 20) {
+                // ก้อนใหญ่: อ่านตรงเข้าปลายทาง
+                let x = sys.fread((*r).fd, dst + got, n - got)
+                if x <= 0 { (*r).ok = 0 } else { got += x }
+            } else {
+                let x = sys.fread((*r).fd, (*r).b, 1 << 20)
+                if x <= 0 {
+                    (*r).ok = 0
+                } else {
+                    (*r).pos = 0
+                    (*r).len = x
+                }
+            }
+        }
+    }
+}
+
+fn r_num(r *R) i64 {
+    unsafe {
+        let v: i64 = 0
+        r_bytes(r, (&v) as *u8, 8)
+        return v
+    }
+}
+
+// อ่านข้อความลง sb (ล้างก่อน)
+fn r_str(r *R, sb *buf.Buf) {
+    unsafe {
+        let n = r_num(r)
+        buf.clear(sb)
+        if n < 0 or n > (1 << 34) {
+            (*r).ok = 0
+            return
+        }
+        buf.reserve(sb, n)
+        r_bytes(r, buf.ptr(sb), n)
+        (*sb).len = n
+    }
+}
+
+// vector ใหม่ขนาด k ช่องอ่านจากไฟล์ (แทนของเดิม)
+fn r_vec(r *R, old *vec.V64, k i64, pg *page.Pager) *vec.V64 {
+    unsafe {
+        vec.free64(old)
+        let v = vec.new64p(k, pg)
+        r_bytes(r, vec.data64(v) as *u8, k * 8)
+        (*v).len = k
+        return v
+    }
+}
+
+// อ่าน strmap ทั้งตารางลง m (ที่เพิ่งสร้าง)
+fn r_smap(r *R, m *strmap.SMap) {
+    unsafe {
+        let cap = r_num(r)
+        let k = r_num(r)
+        if (*r).ok == 0 or cap < 16 or k < 0 or k > cap or (cap & (cap - 1)) != 0 {
+            (*r).ok = 0
+            return
+        }
+        let pg = (*m).pg
+        page.free(pg, (*m).slots as *u8, (*m).cap * 8)
+        (*m).slots = page.alloc(pg, cap * 8) as *i64
+        (*m).cap = cap
+        r_bytes(r, (*m).slots as *u8, cap * 8)
+        (*m).offs = r_vec(r, (*m).offs, k, pg)
+        (*m).lens = r_vec(r, (*m).lens, k, pg)
+        (*m).hs = r_vec(r, (*m).hs, k, pg)
+        (*m).count = k
+        let an = r_num(r)
+        if an < 0 {
+            (*r).ok = 0
+            return
+        }
+        let a = (*m).arena
+        buf.clear(a)
+        buf.reserve(a, an)
+        r_bytes(r, buf.ptr(a), an)
+        (*a).len = an
+    }
+}
+
+// โหลด checkpoint: collection ใหม่ (ใช้ pager pg) ถูกใส่ลง out ตามลำดับในไฟล์ · err = ข้อความเมื่อล้มเหลว
+fn load(path *u8, pg *page.Pager, out *vec.V64, err *buf.Buf) bool {
+    unsafe {
+        let fd = sys.fopen_read(path)
+        if fd < (0 as i32) {
+            buf.text(err, "cannot open the checkpoint file")
+            return false
+        }
+        let r = sys.alloc(40) as *R
+        *r = R(fd, sys.alloc(1 << 20), 0, 0, 1)
+        let magic = sys.alloc(8)
+        r_bytes(r, magic, 8)
+        let ok = (*r).ok != 0 and sys.eq_bytes(magic, 8, sys.sptr("DEVDBCK2"), 8)
+        sys.release(magic)
+        if not ok { buf.text(err, "not a DevDB checkpoint (or an unknown version)") }
+        let sb = buf.make(256)
+        if ok {
+            let nc = r_num(r)
+            let i = 0
+            while ok and i < nc {
+                let c = load_coll(r, pg, sb)
+                if c == null or (*r).ok == 0 {
+                    ok = false
+                    buf.text(err, "the checkpoint file is truncated or damaged")
+                } else {
+                    vec.push64(out, c as i64)
+                }
+                i += 1
+            }
+        }
+        buf.free(sb)
+        sys.release((*r).b)
+        sys.release(r as *u8)
+        sys.fclose(fd)
+        return ok
+    }
+}
+
+fn load_coll(r *R, pg *page.Pager, sb *buf.Buf) *store.Coll {
+    unsafe {
+        r_str(r, sb)
+        if (*r).ok == 0 { return null as *store.Coll }
+        let c = store.coll_make_p(buf.ptr(sb), buf.len(sb), pg)
+        let n = r_num(r)
+        let live = r_num(r)
+        if (*r).ok == 0 or n < 0 { return null as *store.Coll }
+        while (*c).cap < n { store.grow(c) }
+        r_bytes(r, (*c).alive as *u8, vec.words(n) * 8)
+        r_bytes(r, (*c).tdirty, n)
+        (*c).n = n
+        (*c).live = live
+        let ncols = r_num(r)
+        let idxcols = vec.new64(4)
+        let ci = 0
+        while ci < ncols and (*r).ok != 0 {
+            r_str(r, sb)
+            store.col_ensure(c, buf.ptr(sb), buf.len(sb))
+            let col = store.col(c, ci)
+            (*col).hidden = r_num(r)
+            if r_num(r) != 0 { vec.push64(idxcols, ci) }
+            r_bytes(r, (*col).cnt as *u8, 64)
+            let nk = r_num(r)
+            if nk > 0 {
+                (*col).kids = vec.new64(nk)
+                for k in 0..nk { vec.push64((*col).kids, r_num(r)) }
+            }
+            r_bytes(r, (*col).tag, n)
+            r_bytes(r, (*col).val as *u8, n * 8)
+            if r_num(r) != 0 {
+                (*col).fval = page.zalloc(pg, (*c).cap * 8) as *f64
+                (*col).fcap = (*c).cap
+                r_bytes(r, (*col).fval as *u8, n * 8)
+            }
+            r_smap(r, (*col).dict)
+            // posting list ของค่า string: สร้างจากคอลัมน์ (แถวเรียงจากน้อยไปมาก)
+            let tag = (*col).tag
+            let val = (*col).val
+            for row in 0..n {
+                let t = tag[row] as i64
+                if (t == 5 or t == 6) and vec.bit_get((*c).alive, row) { store.posting_add(col, val[row], row) }
+            }
+            ci += 1
+        }
+        // full-text index
+        r_smap(r, (*c).toks)
+        let nt = strmap.count((*c).toks)
+        let t = 0
+        while t < nt and (*r).ok != 0 {
+            let tid = t
+            store.pfx_add(c, tid, strmap.at((*c).toks, t), strmap.size((*c).toks, t))
+            let m = r_num(r)
+            while vec.len64((*c).tposts) <= tid { vec.push64((*c).tposts, 0) }
+            if m == 1 {
+                let x: u32 = 0
+                r_bytes(r, (&x) as *u8, 4)
+                vec.set64((*c).tposts, tid, ((x as i64) << 1) | 1)
+            } else if m > 1 {
+                let v = vec.new32p(m, pg)
+                r_bytes(r, vec.data32(v) as *u8, m * 4)
+                (*v).len = m
+                vec.set64((*c).tposts, tid, v as i64)
+            }
+            t += 1
+        }
+        for k in 0..vec.len64(idxcols) { store.index_build(c, vec.get64(idxcols, k)) }
+        vec.free64(idxcols)
+        return c
+    }
+}

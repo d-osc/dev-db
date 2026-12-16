@@ -12,6 +12,7 @@ use json
 use text
 use store
 use page
+use ckpt
 use query
 use engine
 use index
@@ -337,6 +338,44 @@ fn path(db *DB, suffix str) *u8 {
     }
 }
 
+// ไฟล์ checkpoint ของ epoch หนึ่ง: <data>/devdb-<epoch>.ckpt
+fn ckpt_path(db *DB, epoch i64) *buf.Buf {
+    unsafe {
+        let b = buf.make(64)
+        buf.bytes(b, (*db).dir, (*db).dirn)
+        buf.text(b, "/devdb-")
+        buf.num(b, epoch)
+        buf.text(b, ".ckpt")
+        return b
+    }
+}
+
+// โหลด checkpoint ของ epoch ปัจจุบันเข้า catalog (บรรทัด "#ckpt" ใน WAL)
+fn ckpt_open(db *DB) {
+    unsafe {
+        let pb = ckpt_path(db, (*db).epoch)
+        let pz = sys.cstr(buf.ptr(pb), buf.len(pb))
+        let colls = vec.new64(8)
+        let err = buf.make(64)
+        if not ckpt.load(pz, (*db).pg, colls, err) {
+            sys.err("devdb: cannot load ")
+            sys.stderr_write(buf.ptr(pb), buf.len(pb))
+            sys.err(": ")
+            sys.stderr_write(buf.ptr(err), buf.len(err))
+            sys.die("\n(the WAL starts from this checkpoint; restore the file or a backup)")
+        }
+        for i in 0..vec.len64(colls) {
+            let c = vec.get64(colls, i) as *store.Coll
+            strmap.intern((*db).names, (*c).name, (*c).nlen)
+            vec.push64((*db).colls, c as i64)
+        }
+        vec.free64(colls)
+        buf.free(err)
+        buf.free(pb)
+        sys.release(pz)
+    }
+}
+
 fn file_exists(p *u8) bool {
     unsafe {
         let fd = sys.fopen_read(p)
@@ -398,6 +437,8 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                                 (*db).epoch = a
                                 (*db).lsn = b
                             }
+                            // "#ckpt": สถานะก่อนบรรทัดนี้อยู่ใน devdb-<epoch>.ckpt
+                            if len == 5 and sys.eq_bytes(data + s, 5, sys.sptr("#ckpt"), 5) { ckpt_open(db) }
                         } else if len == 5 and sys.eq_bytes(data + s, 5, sys.sptr("begin"), 5) {
                             txstart = s
                             vec.clear64(txlines)
@@ -2391,6 +2432,11 @@ fn cmd_compact(db *DB, out *buf.Buf) {
         sys.rlock((*db).lock)
         let nc = vec.len64((*db).colls)
         for i in 0..nc { sys.wlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
+        // ล้าง entry ที่ค้างของแถวที่ถูกลบออกจาก index ก่อน checkpoint จะได้เก็บสถานะเดียวกับที่รันอยู่
+        for i in 0..nc {
+            let c = vec.get64((*db).colls, i) as *store.Coll
+            if (*c).dropped == 0 { store.reindex(c) }
+        }
         let before = 0
         let written = 0
         if (*db).wal >= 0 {
@@ -2399,16 +2445,32 @@ fn cmd_compact(db *DB, out *buf.Buf) {
             let tmp = path(db, ".tmp")
             let main = path(db, "")
             let old = path(db, ".old")
-            let fd = sys.fopen_write(tmp)
             // ไฟล์ใหม่ = epoch ใหม่ (replica ที่ต่อด้วยตำแหน่งเก่าจะได้ snapshot ใหม่)
             let epoch = sys.unix_time() * 1000 + (sys.now_us() % 1000)
+            let old_epoch = (*db).epoch
+            // 1) checkpoint แบบ binary ของ epoch ใหม่ (WAL เดิมยังใช้ได้จนกว่าจะสลับไฟล์)
+            let cb = ckpt_path(db, epoch)
+            let use_ckpt = ckpt.write(buf.ptr(cb), buf.len(cb), (*db).colls, nc)
+            buf.free(cb)
+            let fd = sys.fopen_write(tmp)
             let eb = buf.make(32)
             mark_line(eb, "epoch", epoch, -1)
             buf.byte(eb, 10)
-            sys.fwrite_all(fd, buf.ptr(eb), buf.len(eb))
-            buf.free(eb)
             let lines: i64 = 0
-            written = write_snapshot(db, fd, nc, null as *conn.Conn, &lines)
+            if use_ckpt {
+                // 2) WAL ใหม่เริ่มจาก checkpoint: มีแค่ marker แล้วต่อด้วยคำสั่งใหม่
+                buf.text(eb, "#ckpt\n")
+                sys.fwrite_all(fd, buf.ptr(eb), buf.len(eb))
+                for i in 0..nc {
+                    let c = vec.get64((*db).colls, i) as *store.Coll
+                    if (*c).dropped == 0 { written += (*c).live }
+                }
+            } else {
+                // เขียน checkpoint ไม่ได้ (เช่นดิสก์เต็ม): ใช้ snapshot แบบข้อความใน WAL เหมือนเดิม
+                sys.fwrite_all(fd, buf.ptr(eb), buf.len(eb))
+                written = write_snapshot(db, fd, nc, null as *conn.Conn, &lines)
+            }
+            buf.free(eb)
             (*db).epoch = epoch
             (*db).lsn = lines
             sys.fsync(fd)
@@ -2417,6 +2479,12 @@ fn cmd_compact(db *DB, out *buf.Buf) {
             sys.rename(main, old)
             sys.rename(tmp, main)
             sys.unlink(old)
+            // 3) WAL ใหม่อยู่ที่แล้ว: checkpoint ของ epoch ก่อนหน้าไม่ถูกใช้อีก
+            let ob = ckpt_path(db, old_epoch)
+            let oz = sys.cstr(buf.ptr(ob), buf.len(ob))
+            sys.unlink(oz)
+            sys.release(oz)
+            buf.free(ob)
             (*db).wal = sys.fopen_append(main) as i64
             (*db).writes = 0
             (*db).dirty = 0
@@ -2425,11 +2493,7 @@ fn cmd_compact(db *DB, out *buf.Buf) {
             sys.release(old)
             sys.wunlock((*db).walk)
         }
-        for i in 0..nc {
-            let c = vec.get64((*db).colls, i) as *store.Coll
-            if (*c).dropped == 0 { store.reindex(c) }
-            sys.wunlock((*c).lock)
-        }
+        for i in 0..nc { sys.wunlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
         sys.runlock((*db).lock)
         buf.text(out, "{\"ok\":true,\"compacted\":true,\"log_entries_before\":")
         buf.num(out, before)
@@ -3047,6 +3111,13 @@ fn cmd_ping(db *DB, out *buf.Buf) {
         buf.num(out, (*db).epoch)
         buf.text(out, ",\"lsn\":")
         buf.num(out, (*db).lsn)
+        // เอกสารทั้งหมด (router ใช้กระจาย insert ให้ shard เท่า ๆ กัน)
+        let docs = 0
+        sys.rlock((*db).lock)
+        for i in 0..vec.len64((*db).colls) { docs += (*(vec.get64((*db).colls, i) as *store.Coll)).live }
+        sys.runlock((*db).lock)
+        buf.text(out, ",\"docs\":")
+        buf.num(out, docs)
         if (*db).pg != null {
             buf.text(out, ",\"paged_mb\":")
             buf.num(out, page.bytes((*db).pg) / 1048576)

@@ -70,6 +70,7 @@ INDEXES (numeric fields)
 
 SCHEMA / ADMIN
   collections                       describe users          ping          compact          help
+  compact writes a binary checkpoint (devdb-<epoch>.ckpt); restarts load it at disk speed + the WAL tail
   backup [name.wal]                 consistent snapshot into <data>/backups/ (restore: devdb restore <file>)
 
 REPLICATION
@@ -81,7 +82,8 @@ REPLICATION
 
 SHARDING (devdb router --shards host:port,host:port,...)
   The router speaks the same protocol. Inserts are spread over the shards; ids are global
-  (id_on_shard * shards + shard). find/count/search/stats/aggregate/update where/watch fan out
+  (id_on_shard * 1024 + shard position in --shards; add new shards at the end, ids never change).
+  New inserts go to the emptiest shards. find/count/search/stats/aggregate/update where/watch fan out
   and merge. Not through the router: join, transactions, conditions on id, count_distinct.
 
 LARGER THAN RAM

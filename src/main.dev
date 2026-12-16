@@ -197,14 +197,14 @@ fn cmd_serve(o *Opts) i32 {
                 a = e + 1
             }
             if idx != k { sys.die("devdb: --shards has an empty entry") }
+            if k > 1024 { sys.die("devdb: at most 1024 shards") }
             (*db).rt = rt as i64
+            router.start(rt)
             buf.text(info, "role: router over ")
             buf.num(info, k)
             buf.text(info, " shards (")
             buf.bytes(info, sp, sn)
-            buf.text(info, "); global id = id_on_shard * ")
-            buf.num(info, k)
-            buf.text(info, " + shard\n")
+            buf.text(info, "); global id = id_on_shard * 1024 + shard (add new shards at the end of --shards)\n")
         }
         let rpi = opt(o, "--replica-of")
         if rpi >= 0 {

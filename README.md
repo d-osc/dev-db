@@ -128,8 +128,10 @@ devdb router --port 7070 --shards 127.0.0.1:7071,127.0.0.1:7072
 
 client ต่อ router เหมือนต่อ server ปกติ (TCP, HTTP, SSE, shell, MCP, client library)
 
-- `insert` กระจายแบบวนรอบ ส่วน bulk insert แบ่งเป็นก้อนละ shard
-- id ที่ client เห็นเป็น id สากล = id ใน shard × จำนวน shard + เลข shard (shard เดียวได้ id เดิม)
+- `insert` ลง shard ที่มีเอกสารน้อยที่สุด (router ถาม `ping` ทุก 2 วินาที) ส่วน bulk insert แบ่งเป็นก้อนละ shard
+- id ที่ client เห็นเป็น id สากล = id ใน shard × 1024 + ลำดับของ shard ใน `--shards` (รองรับได้ถึง 1024 shard)
+- **เพิ่ม shard ได้ภายหลัง**: เติม shard ใหม่ต่อท้าย `--shards` แล้วเริ่ม router ใหม่ id เดิมไม่เปลี่ยน
+  และ shard ใหม่ (ว่าง) จะรับเอกสารใหม่ก่อนจนจำนวนใกล้เคียงตัวอื่น (ข้อมูลเก่าไม่ถูกย้าย)
 - `get` / `update` / `delete` ด้วย id ไปเฉพาะ shard เจ้าของ
 - `find`, `count`, `search`, `stats`, `aggregate`, `update/delete where` และ `watch` ส่งทุก shard พร้อมกันแล้วรวมผล
   (ลำดับ `order by` และผล `aggregate` ตรงกับเครื่องเดียว)
@@ -138,6 +140,34 @@ client ต่อ router เหมือนต่อ server ปกติ (TCP, HT
 
 ผ่าน router ใช้ไม่ได้: `join`, transaction, เงื่อนไขบน `id` (เช่น `id > 5`) และ `count_distinct` (ตอบ error พร้อม hint)
 ส่วน `search` คำนวณคะแนนต่อ shard ลำดับรวมจึงใกล้เคียงแต่ไม่เท่ากับเครื่องเดียวทุกครั้ง
+
+### ข้อมูลหลายเทราไบต์
+
+ค้นหาข้อมูลหลายเทราไบต์ให้เร็วเท่าเดิมได้เมื่อข้อมูลที่ถูกค้นอยู่ใน RAM ดังนั้นให้ **กระจายด้วย router ให้แต่ละ shard
+มีข้อมูลพอดี RAM ของเครื่องนั้น** แล้วทุก query จะทำงานพร้อมกันทุก shard เวลาตอบจึงเท่ากับ shard ที่ช้าที่สุด
+บวกเวลารวมผล ไม่โตตามขนาดข้อมูลรวม (`--paged` ใช้เป็นตัวกันพลาดเมื่อ shard ใดเกิน RAM ไม่ใช่วิธีหลัก เพราะ
+query ที่ต้อง scan ข้อมูลบนดิสก์จะช้าตามความเร็วดิสก์)
+
+- **ขนาดต่อ shard**: เอกสารแบบใน `devdb bench` ใช้ RAM ราว 460 B ต่อเอกสาร (1 ล้านเอกสาร ≈ 460 MB) เครื่อง RAM 256 GB
+  จึงรับได้ราว 400 ล้านเอกสาร ลองวัดกับข้อมูลจริงด้วย `ping` (`docs`) และหน่วยความจำของ process
+- **หลาย shard ต่อเครื่อง**: query หนึ่งคำสั่งใน shard ใช้ CPU core เดียว การรันหลาย shard บนเครื่องที่มีหลาย core
+  (เช่น 1 shard ต่อ 2–4 core) ทำให้ query เดียวใช้ทุก core พร้อมกัน
+- **เริ่มระบบเร็ว**: `compact` เขียน checkpoint แบบ binary (`devdb-<epoch>.ckpt`) หลังจากนั้นตอนเริ่ม server จะโหลด
+  checkpoint ด้วยความเร็วอ่านดิสก์ แล้ว replay เฉพาะคำสั่งหลัง checkpoint ควรสั่ง `compact` เป็นระยะ (เช่นวันละครั้ง)
+- **ทนเครื่องเสีย**: ให้แต่ละ shard มี replica (`--replica-of`) ของตัวเอง
+
+ผลวัดบนเครื่องเดียว (Windows, 18 cores) ทุก shard รันบนเครื่องเดียวกันจึงแย่งกันใช้ CPU บนเครื่องแยกจะดีกว่านี้:
+
+| shard | เอกสารรวม | email ไม่ซ้ำ | filter + order by + limit | count ช่วง | full-text | aggregate |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 500,000 | 0.10 ms | 2.6 ms | 1.3 ms | 3.1 ms | 5.3 ms |
+| 2 | 1,000,000 | 0.12 ms | 3.1 ms | 1.2 ms | 3.0 ms | 5.2 ms |
+| 4 | 2,000,000 | 0.16 ms | 3.6 ms | 1.4 ms | 3.1 ms | 6.0 ms |
+| 8 | 4,000,000 | 0.25 ms | 4.6 ms | 1.4 ms | 3.4 ms | 7.1 ms |
+
+ข้อมูลเพิ่ม 8 เท่า แต่เวลาตอบเพิ่มเพียง 1.0–1.8 เท่า (500,000 เอกสารต่อ shard, client ส่งทีละคำสั่ง)
+
+การเริ่ม server ที่มี 2 ล้านเอกสาร (WAL 314 MB): replay WAL 11.3 วินาที, จาก checkpoint (598 MB) 1.0 วินาที
 
 ### ใช้กับ AI agent (MCP)
 
@@ -242,7 +272,7 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 python tests\run_all.py     # รันทุกชุด
 ```
 
-ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 293 เคส) และผ่านครบทั้งบน Windows และ Linux:
+ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 339 เคส) และผ่านครบทั้งบน Windows และ Linux:
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
@@ -255,7 +285,8 @@ python tests\run_all.py     # รันทุกชุด
 | `test_replication.py` | 20 | snapshot, stream แบบ realtime, transaction, watch บน replica, ต่อจากตำแหน่งเดิม, replica ที่มี `--data` |
 | `test_tls.py` | 12 | TLS ของ line protocol, HTTPS, SSE, shell, MCP, load, replica และ client Python |
 | `test_paged.py` | 16 | `--paged` ได้ผลเท่ากับแบบ RAM, drop คืนพื้นที่, กู้จาก WAL, ลบไฟล์เมื่อปิด |
-| `test_router.py` | 50 | router 3 shard เทียบกับเครื่องเดียว: find/count/search/stats/aggregate/SQL, id, upsert, watch, auth, shard ล่ม |
+| `test_checkpoint.py` | 42 | compact → restart ได้คำตอบเหมือนเดิมทุกคำสั่ง (ทั้งแบบ RAM และ `--paged`), checkpoint + WAL ส่วนท้าย, checkpoint หาย |
+| `test_router.py` | 54 | router 3 shard เทียบกับเครื่องเดียว: find/count/search/stats/aggregate/SQL, id, upsert, watch, auth, shard ล่ม, เพิ่ม shard |
 | `test_mcp.py` | 10 | MCP protocol แบบเดียวกับที่ agent ใช้ |
 
 ## โครงสร้างโค้ด
@@ -270,6 +301,7 @@ python tests\run_all.py     # รันทุกชุด
 | `src/index.dev` | sorted index ของตัวเลข (main ที่เรียงแล้ว + delta) |
 | `src/page.dev` | หน่วยความจำบนไฟล์ที่ map (`--paged`) |
 | `src/router.dev` | sharding: กระจายคำสั่งและรวมผลจากหลาย shard |
+| `src/ckpt.dev` | checkpoint แบบ binary (เขียนตอน `compact` อ่านตอนเริ่ม server) |
 | `src/stream.dev` | การเชื่อมต่อฝั่ง client (TLS หรือไม่ก็ได้) ของ shell, mcp, load, replica และ router |
 | `src/store.dev` | storage แบบ columnar, dictionary, posting list, text index |
 | `src/json.dev` `text.dev` `strmap.dev` `vec.dev` `buf.dev` | JSON, tokenizer, hash dictionary, vector/bitmap, byte buffer |
@@ -286,10 +318,10 @@ python tests\run_all.py     # รันทุกชุด
 ## ข้อจำกัด
 
 - Linux ต้องใช้ glibc (ใช้ layout ของ `pthread_rwlock_t` ของ glibc) ยังไม่รองรับ musl (Alpine) และ macOS
-- การเริ่มระบบ replay WAL ทั้งไฟล์ (หลัง `compact` จะเหลือเป็น snapshot) ข้อมูลใหญ่มากจึงใช้เวลาเริ่มนาน
+- ตอนเริ่มระบบต้อง replay คำสั่งทั้งหมดหลัง `compact` ครั้งล่าสุด ถ้าไม่เคยสั่ง `compact` เลยจะใช้เวลานานเมื่อข้อมูลมาก
 - `--paged` ทำให้ข้อมูลใหญ่กว่า RAM ได้ แต่ query ที่ต้อง scan ข้อมูลที่ไม่อยู่ใน RAM จะช้าตามความเร็วดิสก์
 - transaction ไม่มี isolation ระดับ snapshot: อ่านเห็นข้อมูลที่ commit แล้วรวมกับคิวของตัวเอง แต่ไม่ได้กันการเขียนของ client อื่นระหว่างทาง
 - join ทำงานในเครื่องเดียว (ผ่าน router ใช้ไม่ได้) และฝั่ง "หลายเอกสาร" คืนได้สูงสุด 100 เอกสารต่อแถว
-- router ไม่ย้ายข้อมูลระหว่าง shard เมื่อเพิ่ม shard ภายหลัง (เอกสารเดิมอยู่ที่เดิม เอกสารใหม่กระจายทุก shard แต่ id สากลจะเปลี่ยน)
+- router ไม่ย้ายข้อมูลเก่าระหว่าง shard (เพิ่ม shard แล้วเอกสารเดิมอยู่ที่เดิม shard ใหม่รับเอกสารใหม่ก่อน) และต้องไม่สลับลำดับใน `--shards`
 - `search` ภาษาที่ไม่เว้นวรรค (ไทย จีน ญี่ปุ่น) อาจคืน `total` เป็นค่าประมาณ (`"total_is_estimate":true`) ส่วนเอกสารที่คืนมาตรวจแล้วว่าตรงจริง
 - WAL เขียนครั้งละหนึ่ง entry ยังไม่ได้รวบหลาย entry เป็น group commit
