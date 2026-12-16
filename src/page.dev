@@ -6,21 +6,37 @@
 // หน้าที่ใช้บ่อยยังอยู่ใน RAM ตามปกติ — ข้อมูลทั้งหมดจึงใหญ่กว่า RAM ได้
 // ไฟล์เหล่านี้เป็นที่พักชั่วคราว ไม่ใช่ข้อมูลถาวร (WAL ยังเป็นสำเนาที่ทนทาน) และถูกลบเองเมื่อ process จบ
 //
-// array ใดถูก map หรือไม่ ตัดสินจาก (pager != null และขนาด >= 1 MB) เท่านั้น
-// ผู้เรียกจึงต้องส่งขนาดเดียวกับตอนจองมาให้ free/grow เสมอ
+// เมื่อมี pager: array ตั้งแต่ 1 MB ได้ไฟล์ที่ map ของตัวเอง ส่วนที่เล็กกว่า (posting list, struct ของ vector)
+// ถูกตัดจาก chunk ขนาด 64 MB ที่ map ไว้ ตามขนาดชั้นละสองเท่า (16 B .. 512 KB) พร้อม free list ต่อชั้น
+// ทุกอย่างของ collection ที่ใช้ pager จึงย้ายลงดิสก์ได้ ไม่เหลือ malloc ที่ OS ต้องเก็บไว้ใน RAM
+// ชนิดของบล็อกตัดสินจาก (pager, ขนาด) เท่านั้น ผู้เรียกจึงต้องส่งขนาดเดียวกับตอนจองมาให้ free/grow เสมอ
 use "os/sys"
 
-struct Pager { dir *u8; dirn i64; lock *u8; seq i64; bytes i64; blocks i64 }
+// heads = หัว free list ของแต่ละชั้น (pointer เก็บเป็น i64) · cur/left = ส่วนที่ยังไม่ได้ตัดของ chunk ปัจจุบัน
+struct Pager { dir *u8; dirn i64; lock *u8; seq i64; bytes i64; blocks i64; heads *i64; cur *u8; left i64 }
 
 fn min_bytes() i64 { return 1048576 }
+fn chunk_bytes() i64 { return 67108864 }
+fn nclasses() i64 { return 16 }
+
+// ชั้นของบล็อกเล็ก: ขนาด 16 << k ที่พอสำหรับ n (n < 1 MB → k <= 15)
+fn class_of(n i64) i64 {
+    let k = 0
+    let s = 16
+    while s < n {
+        s = s * 2
+        k += 1
+    }
+    return k
+}
 fn magic() i64 { return 4851128249631098689 }
 
 fn make(dir *u8, n i64) *Pager {
     unsafe {
-        let pg = sys.alloc(48) as *Pager
+        let pg = sys.alloc(72) as *Pager
         let d = sys.cstr(dir, n)
         sys.mkdir(d)
-        *pg = Pager(d, n, sys.lock_new(), 0, 0, 0)
+        *pg = Pager(d, n, sys.lock_new(), 0, 0, 0, sys.zalloc(nclasses() * 8 + 8) as *i64, null as *u8, 0)
         return pg
     }
 }
@@ -100,10 +116,48 @@ fn map_block(pg *Pager, total i64) *u8 {
     }
 }
 
-// จอง n ไบต์ (ค่าไม่ถูกกำหนดถ้าไม่ได้ map)
+// บล็อกเล็กจาก free list หรือตัดจาก chunk
+fn small_alloc(pg *Pager, n i64) *u8 {
+    unsafe {
+        let k = class_of(n)
+        let size = 16 << k
+        sys.wlock((*pg).lock)
+        let p = (*pg).heads[k] as *u8
+        if p != null {
+            (*pg).heads[k] = (p as *i64)[0]
+        } else {
+            if (*pg).left < size {
+                sys.wunlock((*pg).lock)
+                let c = map_block(pg, chunk_bytes())
+                sys.wlock((*pg).lock)
+                // ส่วนที่เหลือของ chunk เก่าถูกทิ้ง (น้อยกว่า 1 MB ต่อ 64 MB)
+                (*pg).cur = c
+                (*pg).left = chunk_bytes() - 64
+            }
+            p = (*pg).cur
+            (*pg).cur = p + size
+            (*pg).left -= size
+        }
+        sys.wunlock((*pg).lock)
+        return p
+    }
+}
+
+fn small_free(pg *Pager, p *u8, n i64) {
+    unsafe {
+        let k = class_of(n)
+        sys.wlock((*pg).lock)
+        (p as *i64)[0] = (*pg).heads[k]
+        (*pg).heads[k] = p as i64
+        sys.wunlock((*pg).lock)
+    }
+}
+
+// จอง n ไบต์ (ค่าไม่ถูกกำหนด)
 fn alloc(pg *Pager, n i64) *u8 {
     unsafe {
-        if not mapped(pg, n) { return sys.alloc(n) }
+        if pg == null { return sys.alloc(n) }
+        if n < min_bytes() { return small_alloc(pg, n) }
         return map_block(pg, n + 64)
     }
 }
@@ -111,15 +165,24 @@ fn alloc(pg *Pager, n i64) *u8 {
 // จอง n ไบต์ที่เป็นศูนย์
 fn zalloc(pg *Pager, n i64) *u8 {
     unsafe {
-        if not mapped(pg, n) { return sys.zalloc(n) }
+        if pg == null { return sys.zalloc(n) }
+        if n < min_bytes() {
+            let p = small_alloc(pg, n)
+            sys.zero(p, n)
+            return p
+        }
         return map_block(pg, n + 64)
     }
 }
 
 fn free(pg *Pager, p *u8, n i64) {
     unsafe {
-        if not mapped(pg, n) {
+        if pg == null {
             sys.release(p)
+            return
+        }
+        if n < min_bytes() {
+            small_free(pg, p, n)
             return
         }
         let base = p - 64
@@ -137,7 +200,9 @@ fn free(pg *Pager, p *u8, n i64) {
 // เหมือน realloc: ขยาย/ย่อจาก oldn เป็น newn ไบต์ เก็บข้อมูลเดิมไว้
 fn grow(pg *Pager, p *u8, oldn i64, newn i64) *u8 {
     unsafe {
-        if not mapped(pg, oldn) and not mapped(pg, newn) { return sys.grow(p, newn) }
+        if pg == null { return sys.grow(p, newn) }
+        // ชั้นเดียวกัน: บล็อกเดิมใหญ่พออยู่แล้ว
+        if oldn < min_bytes() and newn < min_bytes() and class_of(oldn) == class_of(newn) { return p }
         let q = alloc(pg, newn)
         let k = oldn
         if newn < k { k = newn }

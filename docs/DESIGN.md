@@ -189,9 +189,10 @@ SChannel ทำงานใน LSASS จึงใช้ได้เฉพาะ 
 ## ข้อมูลใหญ่กว่า RAM (`--paged`)
 
 array ใหญ่ทุกตัวของ collection (คอลัมน์ tag/val/fval, alive bitmap, posting list, dictionary, full-text และ
-prefix index, sorted index) จองผ่าน `page.dev` ซึ่งเลือกจาก (มี pager และขนาด ≥ 1 MB) ว่าจะใช้ไฟล์ที่ map
-หรือ malloc ผู้เรียกจึงส่งขนาดเดิมให้ `alloc` / `grow` / `free` เสมอ (vector, buffer, dictionary และ index
-ถือ pager ของตัวเอง) Windows ใช้ `NtCreateSection` บนไฟล์ `_O_TEMPORARY` (ลบเมื่อปิด), Linux ใช้
+prefix index, sorted index) จองผ่าน `page.dev`: ถ้ามี pager บล็อกตั้งแต่ 1 MB ได้ไฟล์ที่ map ของตัวเอง ส่วนบล็อกเล็ก
+(posting list ส่วนใหญ่และ struct ของ vector) ถูกตัดจาก chunk 64 MB ที่ map ไว้ ตามชั้นขนาดละสองเท่า (16 B – 512 KB)
+พร้อม free list ต่อชั้น ไม่มี pager จึงใช้ malloc ผู้เรียกส่งขนาดเดิมให้ `alloc` / `grow` / `free` เสมอ เพราะชนิดของบล็อก
+ตัดสินจาก (pager, ขนาด) (vector, buffer, dictionary และ index ถือ pager ของตัวเอง) Windows ใช้ `NtCreateSection` บนไฟล์ `_O_TEMPORARY` (ลบเมื่อปิด), Linux ใช้
 `MAP_SHARED` บนไฟล์ที่ unlink แล้ว และ `posix_fallocate` ให้ดิสก์เต็มล้มเหลวตอนจอง ไม่ใช่ SIGBUS ตอนเขียน
 
 หน้าที่ถูกเขียนเป็นหน้า file-backed ซึ่ง OS เขียนกลับลงไฟล์และคืน RAM ได้โดยไม่ต้องมี swap/pagefile (และไม่นับใน

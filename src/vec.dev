@@ -12,7 +12,7 @@ fn new64(cap i64) *V64 { unsafe { return new64p(cap, null as *page.Pager) } }
 
 fn new64p(cap i64, pg *page.Pager) *V64 {
     unsafe {
-        let v = sys.alloc(32) as *V64
+        let v = page.alloc(pg, 32) as *V64
         let c = cap
         if c < 4 { c = 4 }
         *v = V64(page.alloc(pg, c * 8) as *i64, 0, c, pg)
@@ -22,8 +22,9 @@ fn new64p(cap i64, pg *page.Pager) *V64 {
 
 fn free64(v *V64) {
     unsafe {
-        page.free((*v).pg, (*v).d as *u8, (*v).cap * 8)
-        sys.release(v as *u8)
+        let pg = (*v).pg
+        page.free(pg, (*v).d as *u8, (*v).cap * 8)
+        page.free(pg, v as *u8, 32)
     }
 }
 
@@ -68,7 +69,7 @@ fn new32(cap i64) *V32 {
 
 fn new32p(cap i64, pg *page.Pager) *V32 {
     unsafe {
-        let v = sys.alloc(32) as *V32
+        let v = page.alloc(pg, 32) as *V32
         let c = cap
         if c < 2 { c = 2 }
         *v = V32(page.alloc(pg, c * 4) as *u32, 0, c, pg)
@@ -78,8 +79,9 @@ fn new32p(cap i64, pg *page.Pager) *V32 {
 
 fn free32(v *V32) {
     unsafe {
-        page.free((*v).pg, (*v).d as *u8, (*v).cap * 4)
-        sys.release(v as *u8)
+        let pg = (*v).pg
+        page.free(pg, (*v).d as *u8, (*v).cap * 4)
+        page.free(pg, v as *u8, 32)
     }
 }
 
