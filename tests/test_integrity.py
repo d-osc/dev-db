@@ -3,6 +3,7 @@
 รัน: python tests/test_integrity.py [path/to/devdb]
 """
 import glob
+from pathlib import Path
 import json
 import os
 import shutil
@@ -87,7 +88,7 @@ def main():
         check("devdb check on a healthy directory", code == 0 and info.get("documents") == 50, out)
         size = os.path.getsize(wal)
         # กลางไฟล์เสีย
-        flip(wal, 10)
+        flip(wal, 11)
         p, c = start(d)
         msg = p.stdout.read().decode(errors="replace") if c is None else ""
         check("a damaged line in the middle stops the server with a clear error", c is None and "damaged" in msg and "--repair" in msg, msg)
@@ -146,7 +147,26 @@ def main():
         stop(p, c)
         p, c = start(d)
         check("old and new lines mix in one file", c is not None and c.q("count t")["count"] == 3)
+        assert c.q("checkpoint")["ok"]
         stop(p, c)
+        info = json.loads(run_check(d)[1])
+        check("checkpoint migrates legacy WAL", (info["wal_version"], info["checkpoint_version"], info["documents"]) == (1, 4, 3), info)
+        ck = next(Path(d).glob("*.ckpt"))
+        # รุ่น 3 มี layout เดียวกัน แต่ไม่มี checksum 8 ไบต์ท้ายไฟล์
+        ck.write_bytes(b"DEVDBCK3" + ck.read_bytes()[8:-8])
+        info = json.loads(run_check(d)[1])
+        check("version 3 checkpoint remains readable", info["checkpoint_version"] == 3 and info["documents"] == 3)
+        ck.write_bytes(b"DEVDBCK9" + ck.read_bytes()[8:])
+        check("unknown checkpoint version rejected", run_check(d)[0] != 0)
+        wal = Path(d) / "devdb.wal"
+        wal.write_bytes(b"#wal 999\ninsert t {}\n")
+        p, c = start(d, "--repair")
+        check("unknown WAL version rejected even with repair", c is None and run_check(d)[0] != 0 and wal.read_bytes() == b"#wal 999\ninsert t {}\n")
+        stop(p, c)
+        wal.write_bytes(b"#wal 1\n")
+        check("partial header rejected", run_check(d)[0] != 0)
+        wal.write_bytes(b"backup surprise.wal\n")
+        check("check cannot execute administrative commands", run_check(d)[0] != 0 and not (Path(d) / "backups").exists())
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print(f"\n{passed} passed, {failed} failed")

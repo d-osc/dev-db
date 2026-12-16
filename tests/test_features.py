@@ -310,8 +310,12 @@ def main():
         ts.stop(srv)
 
     print("transactions in the WAL")
-    with open(os.path.join(data, "devdb.wal"), "ab") as f:
-        f.write(b'begin\ninsert accounts {"owner":"ghost"}\n')     # ก้อนที่ไม่มี commit
+    # จำลองตัดก้อน transaction หลังบรรทัดแรก โดยใช้บรรทัดจริงพร้อม checksum
+    with open(os.path.join(data, "devdb.wal"), "a+b") as f:
+        f.seek(0)
+        lines = f.readlines()
+        start = next(i for i, line in enumerate(lines) if line.endswith(b" begin\n"))
+        f.writelines(lines[start:start + 2])
     srv = ts.start(data)
     try:
         c = ts.Client()
@@ -319,8 +323,8 @@ def main():
         check("committed transaction replayed", [d["balance"] for d in r["docs"]] == [70, 80], r)
         r = c.q("count audit")
         check("concurrent transactions replayed", r["count"] == 400, r)
-        r = c.q("count accounts where owner = 'ghost'")
-        check("uncommitted block dropped", r["count"] == 0, r)
+        with open(os.path.join(data, "devdb.wal"), "rb") as wal:
+            check("uncommitted block dropped", wal.read() == b"".join(lines))
         r = c.q("describe ix")
         check("index survives restart", any(f["name"] == "s" and f.get("indexed") for f in r["fields"]), r)
         top = sorted(((v, i) for i, v in index_model.items() if v is not None), reverse=True)[:10]

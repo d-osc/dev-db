@@ -191,7 +191,7 @@ def main():
             r = c.q("compact")
             check("compact writes a checkpoint", r["ok"] and len(glob.glob(os.path.join(d, "devdb-*.ckpt"))) == 1, r)
             wal = open(os.path.join(d, "devdb.wal"), encoding="utf-8").read()
-            check("the WAL only holds markers after compact", wal.startswith("#epoch") and "#ckpt" in wal and "_put" not in wal, wal[:200])
+            check("the WAL only holds markers after compact", wal.startswith("#wal 1\n") and "#epoch" in wal and "#ckpt" in wal and "_put" not in wal, wal[:200])
             # compact ล้างแถวที่ถูกลบออกจาก full-text index: คะแนน search อาจเปลี่ยนเล็กน้อย ที่เหลือต้องเท่าเดิม
             compacted = answers(c)
             check("same answers after compact (except search scores)",

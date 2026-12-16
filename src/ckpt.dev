@@ -810,7 +810,7 @@ fn lc_free(lc *LC, coll bool) {
 }
 
 // โหลด checkpoint: collection ใหม่ (ใช้ pager pg) ถูกใส่ลง out · err = ข้อความเมื่อล้มเหลว
-fn load(path *u8, pg *page.Pager, out *vec.V64, err *buf.Buf) bool {
+fn load(path *u8, pg *page.Pager, out *vec.V64, err *buf.Buf, version *i64) bool {
     unsafe {
         let fd = sys.fopen_read(path)
         if fd < (0 as i32) {
@@ -833,6 +833,7 @@ fn load(path *u8, pg *page.Pager, out *vec.V64, err *buf.Buf) bool {
                 buf.text(err, "not a DevDB checkpoint")
             }
         }
+        if ok { *version = (magic[7] as i64) - 48 }
         sys.release(magic)
         let sb = buf.make(256)
         let lcs = vec.new64(8)
