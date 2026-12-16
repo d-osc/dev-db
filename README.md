@@ -80,13 +80,63 @@ for event in db.watch("users", where="age > 30"):
 - read token อ่านและ `watch` ได้อย่างเดียว เหมาะจะให้ AI agent ใช้
 - `shell`, `mcp` และ `load` รับ `--token`
 
+**TLS ในตัว** ไม่ต้องมี reverse proxy (Windows ใช้ SChannel, Linux ใช้ OpenSSL ถ้ามี `libssl-dev` ตอน build):
+
+```powershell
+.\bin\devdb.exe serve --tls-pfx server.pfx --tls-pass "pfx-password" --token "full-secret"   # Windows
+./bin/devdb serve --tls-cert cert.pem --tls-key key.pem --token "full-secret"                 # Linux
+.\bin\devdb.exe shell --tls                 # --tls-insecure ข้ามการตรวจ certificate (ใช้กับ cert ทดสอบ)
+```
+
+เมื่อเปิด TLS พอร์ตนั้นรับเฉพาะ TLS ทั้ง line protocol, HTTPS และ SSE ส่วน client library ใช้
+`DevDB(..., tls=True)` (Python) หรือ `{ tls: true }` (Node.js) และ replica ใช้ `--leader-tls`
+
 ### Backup และ replication
 
 ```text
 backup nightly.wal                                         # snapshot ลง data\backups\nightly.wal ขณะ server ทำงาน
 devdb restore data\backups\nightly.wal --data data2         # ตอน server หยุด
 devdb serve --port 7071 --replica-of 127.0.0.1:7070        # replica อ่านอย่างเดียว ตามข้อมูล leader แบบ realtime
+devdb serve --port 7071 --replica-of 127.0.0.1:7070 --data replica   # replica เก็บข้อมูลลงดิสก์ของตัวเองด้วย
 ```
+
+replica จำตำแหน่งสุดท้ายใน log ที่ใช้แล้ว ต่อใหม่ (หรือ restart ด้วย `--data`) จึงรับเฉพาะส่วนที่ขาด
+และรับ snapshot ทั้งหมดเฉพาะเมื่อ leader ทำ `compact` ไปแล้ว (เริ่ม epoch ใหม่)
+
+### ข้อมูลใหญ่กว่า RAM
+
+```powershell
+.\bin\devdb.exe serve --data data --paged D:\devdb-pages
+```
+
+`--paged` วาง array ใหญ่ของทุก collection (คอลัมน์, posting list, dictionary, full-text และ sorted index)
+ไว้บนไฟล์ที่ map เข้าหน่วยความจำ เมื่อ RAM ไม่พอ OS จะย้ายส่วนที่ไม่ค่อยใช้ลงไฟล์เหล่านี้เอง โดยไม่ต้องมี swap
+ส่วนที่ใช้บ่อยยังอยู่ใน RAM จึงเร็วเท่าเดิม (`devdb bench --paged` ได้ตัวเลขใกล้เคียงแบบไม่ paged) ไฟล์เป็นที่พักชั่วคราว
+ถูกลบเองเมื่อ process จบ (แม้ crash) ข้อมูลถาวรยังอยู่ใน WAL ตามปกติ `ping` แสดงขนาดที่ map อยู่ (`paged_mb`)
+
+ใน container Linux ที่จำกัดหน่วยความจำ 300 MB และไม่มี swap `bench --rows 3000000` แบบปกติถูก OOM kill
+(query ที่ต้อง scan ข้อมูลที่ไม่อยู่ใน RAM จะช้าตามความเร็วดิสก์)
+
+### Sharding (หลายเครื่อง)
+
+```powershell
+devdb serve --port 7071 --data s1          # shard แต่ละตัวคือ DevDB server ปกติ
+devdb serve --port 7072 --data s2
+devdb router --port 7070 --shards 127.0.0.1:7071,127.0.0.1:7072
+```
+
+client ต่อ router เหมือนต่อ server ปกติ (TCP, HTTP, SSE, shell, MCP, client library)
+
+- `insert` กระจายแบบวนรอบ ส่วน bulk insert แบ่งเป็นก้อนละ shard
+- id ที่ client เห็นเป็น id สากล = id ใน shard × จำนวน shard + เลข shard (shard เดียวได้ id เดิม)
+- `get` / `update` / `delete` ด้วย id ไปเฉพาะ shard เจ้าของ
+- `find`, `count`, `search`, `stats`, `aggregate`, `update/delete where` และ `watch` ส่งทุก shard พร้อมกันแล้วรวมผล
+  (ลำดับ `order by` และผล `aggregate` ตรงกับเครื่องเดียว)
+- `--token` / `--read-token` ใช้กับ client ของ router ส่วน `--shard-token` และ `--shard-tls` ใช้ต่อ shard
+- shard แต่ละตัวมี replica ของตัวเองได้ (`--replica-of`)
+
+ผ่าน router ใช้ไม่ได้: `join`, transaction, เงื่อนไขบน `id` (เช่น `id > 5`) และ `count_distinct` (ตอบ error พร้อม hint)
+ส่วน `search` คำนวณคะแนนต่อ shard ลำดับรวมจึงใกล้เคียงแต่ไม่เท่ากับเครื่องเดียวทุกครั้ง
 
 ### ใช้กับ AI agent (MCP)
 
@@ -116,10 +166,23 @@ count <coll> [where <cond>] [by <field>]     stats <coll> <field> [where <cond>]
 search <coll> "text" [where <cond>] [limit n]
 delete <coll> <id>|[ids]|where <cond>        drop <coll>
 watch <coll> [where <cond>]                  unwatch <id>
-find <coll> ... join <other> on <field> [= <other_field>] [as <name>]
+find <coll> ... join <other> on <field> [= <other_field>] [as <name>]   (หลาย join ต่อกันได้)
+aggregate <coll> [where <cond>] group by a,b compute count(), avg(f), sum(f), min(f), max(f),
+          count_distinct(f) [having <cond>] [order by x desc] [limit n]
+index <coll> <field>                         drop index <coll> <field>       (sorted index ของตัวเลข)
 begin | commit | rollback                    auth <token>
 collections | describe <coll> | backup [name] | compact | ping | help
 ```
+
+**SQL** ใช้ได้ด้วย (แปลเป็น DQL และคำตอบมี `"dql"` ให้ดูว่าแปลเป็นอะไร):
+
+```sql
+SELECT city, COUNT(*) AS n, AVG(age) FROM users WHERE age >= 18 GROUP BY city HAVING n > 10 ORDER BY n DESC LIMIT 5
+SELECT o.total, u.name FROM orders o JOIN users u ON o.user_id = u.id WHERE o.total > 30
+INSERT INTO users (name, age) VALUES ('Ann', 31)      UPDATE users SET vip = true WHERE age > 60
+```
+
+ภายใน transaction การอ่านเห็นคำสั่งที่อยู่ในคิวของตัวเองแล้ว (`"includes_uncommitted":N`) client อื่นเห็นหลัง `commit`
 
 เงื่อนไขใช้ได้: `= != > >= < <=`, `in [..]`, `not in [..]`, `contains "x"`, `prefix "x"`, `exists`,
 `missing`, `is null`, `and` / `or` / `not` / วงเล็บ ส่วน `id` ใช้เป็นฟิลด์ได้ด้วย
@@ -153,6 +216,8 @@ build ด้วย gcc 13 + LTO ก็ผ่านทุกชุดทดสอ
 | `count users by city` | 0.8 ms | 0.9 ms |
 | `search users "coffee travel" limit 10` | 0.9 ms | 0.9 ms |
 | `search users "ฐานข้อมูล ทะเล" limit 10` | 1.9 ms | 1.8 ms |
+| `find users order by score desc limit 10` (sorted index) | ~15 µs | – |
+| `aggregate users group by city compute count(), avg(age), sum(score)` | ~15 ms | – |
 | `update users 4242 {...}` / insert เอกสารเดียว | ~1 µs | ~1 µs |
 | query ผสม อ่านพร้อมกัน 16 thread | ~30,000 queries/s | ~29,000 queries/s |
 
@@ -176,27 +241,35 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 python tests\run_all.py     # รันทุกชุด
 ```
 
-ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 146 เคส) และผ่านครบทั้งบน Windows และ Linux:
+ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 293 เคส) และผ่านครบทั้งบน Windows และ Linux:
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
 | `test_server.py` | 52 | ทุกคำสั่ง, TCP/HTTP/SSE, watch, 20 writer + 20 reader พร้อมกัน, 500 connection, restart จาก WAL, compact |
 | `test_recovery.py` | 7 | kill server ระหว่างเขียนหนัก (insert ที่ตอบ ok ต้องไม่หาย), WAL ที่บรรทัดสุดท้ายเขียนค้าง |
 | `test_auth.py` | 15 | token เต็มสิทธิ์ / อ่านอย่างเดียว ทาง TCP, HTTP, shell และ MCP |
-| `test_features.py` | 32 | nested field, array, ตัวเลขในคอลัมน์ int/float/ปนกัน, transaction (รวม 8 client พร้อมกันและ replay จาก WAL), join |
+| `test_features.py` | 65 | nested field, array, int/float, transaction (อ่านเห็นคิวของตัวเอง, 8 client พร้อมกัน, replay), หลาย join, sorted index, aggregate |
+| `test_sql.py` | 28 | SELECT/INSERT/UPDATE/DELETE, JOIN, GROUP BY/HAVING, LIKE/BETWEEN/IN, error |
 | `test_ecosystem.py` | 18 | dashboard, client Python/JS, backup และ restore |
-| `test_replication.py` | 12 | snapshot, stream แบบ realtime, transaction, watch บน replica, leader restart |
+| `test_replication.py` | 20 | snapshot, stream แบบ realtime, transaction, watch บน replica, ต่อจากตำแหน่งเดิม, replica ที่มี `--data` |
+| `test_tls.py` | 12 | TLS ของ line protocol, HTTPS, SSE, shell, MCP, load, replica และ client Python |
+| `test_paged.py` | 16 | `--paged` ได้ผลเท่ากับแบบ RAM, drop คืนพื้นที่, กู้จาก WAL, ลบไฟล์เมื่อปิด |
+| `test_router.py` | 50 | router 3 shard เทียบกับเครื่องเดียว: find/count/search/stats/aggregate/SQL, id, upsert, watch, auth, shard ล่ม |
 | `test_mcp.py` | 10 | MCP protocol แบบเดียวกับที่ agent ใช้ |
 
 ## โครงสร้างโค้ด
 
 | ไฟล์ | หน้าที่ |
 | --- | --- |
-| `src/main.dev` | CLI: `serve`, `shell`, `bench`, `load`, `mcp` |
+| `src/main.dev` | CLI: `serve`, `router`, `shell`, `bench`, `load`, `mcp`, `restore` |
 | `src/server.dev` | network: accept, workers (WSAPoll), TCP line protocol, HTTP, SSE |
 | `src/exec.dev` | catalog, รันคำสั่ง, realtime watch, WAL, compact |
 | `src/engine.dev` | filter (bitmap / posting), sort, full-text search |
-| `src/query.dev` | parser ของ DQL |
+| `src/query.dev` `sql.dev` | parser ของ DQL และตัวแปล SQL → DQL |
+| `src/index.dev` | sorted index ของตัวเลข (main ที่เรียงแล้ว + delta) |
+| `src/page.dev` | หน่วยความจำบนไฟล์ที่ map (`--paged`) |
+| `src/router.dev` | sharding: กระจายคำสั่งและรวมผลจากหลาย shard |
+| `src/stream.dev` | การเชื่อมต่อฝั่ง client (TLS หรือไม่ก็ได้) ของ shell, mcp, load, replica และ router |
 | `src/store.dev` | storage แบบ columnar, dictionary, posting list, text index |
 | `src/json.dev` `text.dev` `strmap.dev` `vec.dev` `buf.dev` | JSON, tokenizer, hash dictionary, vector/bitmap, byte buffer |
 | `src/repl.dev` | replication ฝั่ง follower |
@@ -205,16 +278,17 @@ python tests\run_all.py     # รันทุกชุด
 | `clients/` | client library สำหรับ Python และ Node.js |
 | `src/platform/windows/sys.dev` | ชั้น OS ของ Windows (Winsock + WSAPoll, SRW lock, CRT file I/O) |
 | `src/platform/linux/sys.dev` | ชั้น OS ของ Linux (POSIX socket + poll, pthread rwlock, file I/O) |
+| `src/platform/*/tls/tls.dev` | TLS: SChannel (Windows), OpenSSL (Linux), `none` เมื่อ build ไม่มี libssl |
 
 รายละเอียดการออกแบบอยู่ใน [docs/DESIGN.md](docs/DESIGN.md)
 
 ## ข้อจำกัด
 
 - Linux ต้องใช้ glibc (ใช้ layout ของ `pthread_rwlock_t` ของ glibc) ยังไม่รองรับ musl (Alpine) และ macOS
-- ข้อมูลทั้งหมดต้องอยู่ในหน่วยความจำ (WAL ใช้กู้ข้อมูลตอนเริ่มระบบ)
-- ยังไม่มี TLS: ถ้าเปิดให้เครื่องอื่นเข้า (`--host 0.0.0.0`) ให้ใช้ `--token` และวาง reverse proxy ที่ทำ TLS (เช่น Caddy, nginx) ไว้ข้างหน้า
-- transaction ไม่มี isolation ระดับ snapshot: การอ่านภายใน transaction เห็นข้อมูลที่ commit แล้ว ไม่เห็นคำสั่งในคิวของตัวเอง
-- join ได้ครั้งละหนึ่ง collection ต่อ query และใช้กับ `find` เท่านั้น
-- replica อยู่ในหน่วยความจำ และรับ snapshot ใหม่ทั้งหมดทุกครั้งที่ต่อ leader (watcher บน replica จะได้ event `drop` ตอน resync)
+- การเริ่มระบบ replay WAL ทั้งไฟล์ (หลัง `compact` จะเหลือเป็น snapshot) ข้อมูลใหญ่มากจึงใช้เวลาเริ่มนาน
+- `--paged` ทำให้ข้อมูลใหญ่กว่า RAM ได้ แต่ query ที่ต้อง scan ข้อมูลที่ไม่อยู่ใน RAM จะช้าตามความเร็วดิสก์
+- transaction ไม่มี isolation ระดับ snapshot: อ่านเห็นข้อมูลที่ commit แล้วรวมกับคิวของตัวเอง แต่ไม่ได้กันการเขียนของ client อื่นระหว่างทาง
+- join ทำงานในเครื่องเดียว (ผ่าน router ใช้ไม่ได้) และฝั่ง "หลายเอกสาร" คืนได้สูงสุด 100 เอกสารต่อแถว
+- router ไม่ย้ายข้อมูลระหว่าง shard เมื่อเพิ่ม shard ภายหลัง (เอกสารเดิมอยู่ที่เดิม เอกสารใหม่กระจายทุก shard แต่ id สากลจะเปลี่ยน)
 - `search` ภาษาที่ไม่เว้นวรรค (ไทย จีน ญี่ปุ่น) อาจคืน `total` เป็นค่าประมาณ (`"total_is_estimate":true`) ส่วนเอกสารที่คืนมาตรวจแล้วว่าตรงจริง
 - WAL เขียนครั้งละหนึ่ง entry ยังไม่ได้รวบหลาย entry เป็น group commit

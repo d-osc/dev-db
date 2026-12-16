@@ -172,15 +172,62 @@ leader ส่ง snapshot ที่สอดคล้องกัน (ถือ 
 entry ผ่าน `exec.run` และใช้ก้อน transaction ผ่าน `cmd_commit` เหมือน leader ผู้อ่านบน follower จึงเห็น
 transaction ทั้งก้อนพร้อมกัน เมื่อการเชื่อมต่อหลุด follower ยังให้บริการอ่านต่อ และรับ snapshot ใหม่เมื่อต่อได้
 
+replica จำ `epoch` (เปลี่ยนเมื่อ leader `compact`) และ `lsn` ของ entry สุดท้ายที่ใช้ ตอนต่อใหม่ส่ง
+`_replicate <epoch> <lsn>` ถ้า epoch ตรงกัน leader ส่งเฉพาะ entry ที่ขาดจาก WAL ไม่งั้นส่ง snapshot
+
+## TLS
+
+TLS อยู่ใน namespace `tls` ที่ build script เลือก: `src/platform/windows/tls` (SChannel ผ่าน SSPI, certificate จาก
+ไฟล์ PFX), `src/platform/linux/tls` (OpenSSL กับ memory BIO) หรือ `src/platform/none/tls` เมื่อไม่มี libssl ทั้งหมด
+มี API แบบ buffer เดียวกัน: `feed` รับ ciphertext คืน plaintext (และข้อความ handshake ที่ต้องส่งกลับ), `write`
+เข้ารหัส plaintext server ที่เป็น non-blocking จึงเพิ่มแค่ buffer ciphertext ขาออกต่อ connection ฝั่ง client
+(shell, mcp, load, replica, router) ใช้ `stream.dev` ซึ่งเป็น socket แบบ blocking ที่มี TLS หรือไม่ก็ได้
+
+SChannel ทำงานใน LSASS จึงใช้ได้เฉพาะ private key ที่อยู่ใน key store ของ Windows: key จากไฟล์ PFX จึงถูก import
+เข้า store ของผู้ใช้ชั่วคราว แล้วลบออกทันทีหลัง `AcquireCredentialsHandle` โหลด key แล้ว (credential ยังใช้ได้ต่อ)
+
+## ข้อมูลใหญ่กว่า RAM (`--paged`)
+
+array ใหญ่ทุกตัวของ collection (คอลัมน์ tag/val/fval, alive bitmap, posting list, dictionary, full-text และ
+prefix index, sorted index) จองผ่าน `page.dev` ซึ่งเลือกจาก (มี pager และขนาด ≥ 1 MB) ว่าจะใช้ไฟล์ที่ map
+หรือ malloc ผู้เรียกจึงส่งขนาดเดิมให้ `alloc` / `grow` / `free` เสมอ (vector, buffer, dictionary และ index
+ถือ pager ของตัวเอง) Windows ใช้ `NtCreateSection` บนไฟล์ `_O_TEMPORARY` (ลบเมื่อปิด), Linux ใช้
+`MAP_SHARED` บนไฟล์ที่ unlink แล้ว และ `posix_fallocate` ให้ดิสก์เต็มล้มเหลวตอนจอง ไม่ใช่ SIGBUS ตอนเขียน
+
+หน้าที่ถูกเขียนเป็นหน้า file-backed ซึ่ง OS เขียนกลับลงไฟล์และคืน RAM ได้โดยไม่ต้องมี swap/pagefile (และไม่นับใน
+commit limit ของ Windows) หน้าที่ใช้บ่อยยังอยู่ใน RAM ตามปกติ ข้อเสียคือ OS อาจเขียนหน้าที่แก้ไขลงดิสก์เป็นระยะ
+จึงเป็นตัวเลือก ไม่ใช่ค่าเริ่มต้น ไฟล์เป็นแค่ที่พัก ข้อมูลถาวรยังเป็น WAL
+
+## Sharding (`devdb router`)
+
+router ไม่มีข้อมูลของตัวเอง และไม่มีสถานะที่ต้องเก็บ: id สากล = id ใน shard × N + เลข shard ถอดกลับได้ทันที
+router หลายตัวจึงใช้ shard ชุดเดียวกันได้
+
+| คำสั่ง | วิธีทำ |
+| --- | --- |
+| insert | วนรอบ shard, bulk แบ่งเป็นก้อนต่อเนื่องละ shard (id ใน shard ต่อเนื่องกัน) |
+| get / update / delete ด้วย id | ส่งเฉพาะ shard เจ้าของ แล้วเรียงผลตามลำดับ id ที่ขอ |
+| find / search | ทุก shard คืน `offset + limit` ตัวแรกของตัวเอง router เรียงรวมแล้วตัดช่วง: `order by` ใช้ engine บน collection ชั่วคราวที่ใส่เรียงตาม id สากล (ลำดับเดียวกับเครื่องเดียว ค่าเท่ากันเรียงตาม id), ไม่มี order เรียงตาม id สากล, search เรียงตาม `_score` |
+| count / count by / stats | รวมผลรวม, รวมกลุ่มตามข้อความ JSON ของค่า, รวม count/sum/min/max แล้วคิด avg ใหม่ |
+| aggregate | shard คำนวณผลบางส่วน (count, sum, min, max และ `sum` + `_nums` สำหรับ avg) แบบไม่มี having/order/limit router รวมตามค่ากลุ่ม แล้วทำ having / order by / limit บน collection ชั่วคราวด้วยโค้ดเดียวกับเครื่องเดียว |
+| upsert | หา key บนทุก shard ก่อน ไม่พบ → shard ตาม hash ของค่า key (upsert key ใหม่เดียวกันพร้อมกันจึงไม่ซ้ำ) |
+| watch | หนึ่ง subscription ต่อ shard บน connection เฉพาะ thread อ่าน event แปลง id แล้วส่งต่อ ถ้า shard หลุดส่ง event `shard_down` |
+| drop / index / compact / backup | ส่งทุก shard |
+
+การแยก clause (`where`, `order by`, `limit`, `fields`, `group by`, ...) ทำจากข้อความคำสั่งที่ระดับนอกสุด (ข้าม string
+และวงเล็บ) router จึงสร้างคำสั่งของ shard จากส่วนของคำสั่งเดิมได้โดยไม่ต้องแปลงกลับจาก plan connection ไปยัง shard
+อยู่ใน pool ต่อ shard ทุกคำสั่งส่งให้ทุก shard ก่อนแล้วค่อยอ่านคำตอบ shard จึงทำงานพร้อมกัน
+
+ไม่รองรับผ่าน router: join (เอกสารปลายทางอยู่คนละ shard), transaction ข้าม shard, เงื่อนไขบน `id`
+และ `count_distinct` (รวมจากหลาย shard ไม่ได้ถ้าไม่ส่งค่าทั้งหมด)
+
 ## ทางเลือกที่ยังไม่ได้ทำ (roadmap)
 
 | หัวข้อ | เหตุผล / แนวทาง |
 | --- | --- |
 | macOS / musl | เพิ่ม `src/platform/<os>/sys.dev` (kqueue หรือ poll, layout ของ rwlock ต่างจาก glibc) |
 | epoll | Linux ใช้ `poll` ตอนนี้ ซึ่งเป็น O(จำนวน connection) ต่อรอบ เปลี่ยนเป็น epoll เมื่อมีหลักหมื่น connection |
-| ข้อมูลเกิน RAM | ต้องเพิ่ม storage แบบ page บนดิสก์และ buffer pool เป็นงานใหญ่ที่เปลี่ยนสถาปัตยกรรม |
-| TLS | ใช้ SChannel ของ Windows หรือวาง reverse proxy ไว้ข้างหน้า (แนะนำตอนนี้) |
+| เริ่มระบบเร็วขึ้น | `--paged` ใช้ไฟล์ชั่วคราว ตอนเริ่มยัง replay WAL ทั้งหมด ถ้าเก็บ page เป็นไฟล์ถาวร + checkpoint จะเริ่มได้ทันที |
+| rebalance shard | ย้ายเอกสารเมื่อเพิ่ม shard (ตอนนี้ id สากลขึ้นกับจำนวน shard) |
 | IOCP | WSAPoll เป็น O(จำนวน connection) ต่อรอบ เมื่อมีหลักหมื่น connection ต่อ worker ควรเปลี่ยนเป็น IOCP |
-| sorted index | ตอนนี้ range query ใช้ scan (1M แถว ~0.8ms) ถ้าข้อมูลใหญ่มาก B+tree หรือ skiplist จะช่วย |
 | group commit | รวบหลาย entry ต่อหนึ่งครั้งที่เขียน WAL เพื่อเพิ่ม throughput ของการเขียนแบบ durable |
-| replication แบบต่อจากจุดเดิม | ให้ follower จำตำแหน่งใน log แทนการรับ snapshot ใหม่ทุกครั้ง |

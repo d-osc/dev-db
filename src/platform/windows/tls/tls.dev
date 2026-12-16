@@ -17,6 +17,12 @@ extern fn FreeContextBuffer(p *u8) i32
 extern fn DeleteSecurityContext(ctx *u8) i32
 extern fn PFXImportCertStore(blob *u8, password *u16, flags u32) *u8
 extern fn CertFindCertificateInStore(store *u8, enc u32, flags u32, kind u32, para *u8, prev *u8) *u8
+extern fn CertGetCertificateContextProperty(ctx *u8, prop u32, data *u8, len *u32) i32
+extern fn CryptAcquireContextW(h *u64, container *u16, prov *u16, ptype u32, flags u32) i32
+extern fn NCryptOpenStorageProvider(p *u64, name *u16, flags u32) i32
+extern fn NCryptOpenKey(p u64, k *u64, name *u16, spec u32, flags u32) i32
+extern fn NCryptDeleteKey(k u64, flags u32) i32
+extern fn NCryptFreeObject(h u64) i32
 
 fn SEC_E_OK() i64 { return 0 }
 fn SEC_I_CONTINUE_NEEDED() i64 { return 590610 }       // 0x00090312
@@ -30,6 +36,40 @@ fn u32at(p *u8, off i64) i64 { unsafe { return ((p + off) as *u32)[0] as i64 } }
 fn setu32(p *u8, off i64, v i64) { unsafe { ((p + off) as *u32)[0] = v as u32 } }
 fn ptrat(p *u8, off i64) *u8 { unsafe { return ((p + off) as *u64)[0] as *u8 } }
 fn setptr(p *u8, off i64, v *u8) { unsafe { ((p + off) as *u64)[0] = v as u64 } }
+fn getu32(p *u8, off i64) i64 { unsafe { return ((p + off) as *u32)[0] as i64 } }
+fn getptr(p *u8, off i64) *u8 { unsafe { return ((p + off) as *u64)[0] as *u8 } }
+
+// ลบ private key ที่ import จาก PFX ออกจาก key store ของผู้ใช้ (หลัง SChannel โหลด key แล้ว)
+// ไม่งั้นทุกครั้งที่เริ่ม server จะเหลือ key container ค้างไว้หนึ่งชุด
+fn forget_key(cert *u8) {
+    unsafe {
+        let n: u32 = 0
+        // CERT_KEY_PROV_INFO_PROP_ID
+        if CertGetCertificateContextProperty(cert, 2 as u32, null as *u8, &n) == (0 as i32) { return }
+        let info = sys.zalloc((n as i64) + 8)
+        if CertGetCertificateContextProperty(cert, 2 as u32, info, &n) != (0 as i32) {
+            let cont = getptr(info, 0) as *u16
+            let prov = getptr(info, 8) as *u16
+            let ptype = getu32(info, 16)
+            let flags = getu32(info, 20)
+            if ptype == 0 {
+                // CNG key storage provider
+                let p: u64 = 0
+                let k: u64 = 0
+                if NCryptOpenStorageProvider(&p, prov, 0 as u32) == (0 as i32) {
+                    // NCRYPT_MACHINE_KEY_FLAG
+                    if NCryptOpenKey(p, &k, cont, 0 as u32, (flags & 32) as u32) == (0 as i32) { NCryptDeleteKey(k, 0 as u32) }
+                    NCryptFreeObject(p)
+                }
+            } else {
+                // CryptoAPI: CRYPT_DELETEKEYSET (+ CRYPT_MACHINE_KEYSET ถ้ามี)
+                let h: u64 = 0
+                CryptAcquireContextW(&h, cont, prov, ptype as u32, (16 | (flags & 32)) as u32)
+            }
+        }
+        sys.release(info)
+    }
+}
 
 fn available() bool { return true }
 
@@ -112,7 +152,7 @@ fn server_init(cert *u8, certn i64, pass *u8, passn i64, err *buf.Buf) *Ctx {
         let pw = sys.zalloc((passn + 1) * 2) as *u16
         for i in 0..passn { pw[i] = (pass[i] as i64) as u16 }
         // SChannel (ทำงานใน LSASS) ใช้ได้เฉพาะ key ที่อยู่ใน key store ของ Windows:
-        // CRYPT_USER_KEYSET + PKCS12_ALLOW_OVERWRITE_KEY = เก็บใน store ของผู้ใช้ และเขียนทับ container เดิมของไฟล์เดียวกัน
+        // CRYPT_USER_KEYSET + PKCS12_ALLOW_OVERWRITE_KEY = เก็บใน store ของผู้ใช้ชั่วคราว (ลบหลังโหลดใน forget_key)
         let store = PFXImportCertStore(blob, pw, (4096 | 16384) as u32)
         if store == null {
             buf.text(err, "cannot open the PFX file (wrong password?)")
@@ -126,8 +166,10 @@ fn server_init(cert *u8, certn i64, pass *u8, passn i64, err *buf.Buf) *Ctx {
             buf.free(data)
             return null as *Ctx
         }
-        // SCH_CRED_NO_SYSTEM_MAPPER
-        return acquire(2, true, ctx, err)
+        // SCH_CRED_NO_SYSTEM_MAPPER — SChannel โหลด private key ตอนนี้ แล้วจึงลบออกจาก key store ได้
+        let c = acquire(2, true, ctx, err)
+        forget_key(ctx)
+        return c
     }
 }
 

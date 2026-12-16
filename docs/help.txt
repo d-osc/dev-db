@@ -79,6 +79,15 @@ REPLICATION
   Reconnects continue from the last applied log position; with --data the replica also keeps its
   own copy on disk and catches up after a restart. A leader compact starts a new epoch (one snapshot).
 
+SHARDING (devdb router --shards host:port,host:port,...)
+  The router speaks the same protocol. Inserts are spread over the shards; ids are global
+  (id_on_shard * shards + shard). find/count/search/stats/aggregate/update where/watch fan out
+  and merge. Not through the router: join, transactions, conditions on id, count_distinct.
+
+LARGER THAN RAM
+  devdb serve --paged DIR      large column arrays live in memory-mapped scratch files in DIR;
+                               the OS keeps hot data in RAM and pages the rest to disk. ping shows paged_mb.
+
 TLS
   server: devdb serve --tls-cert cert.pem --tls-key key.pem          (Linux, OpenSSL)
           devdb serve --tls-pfx server.pfx --tls-pass <password>     (Windows, SChannel)
