@@ -2,7 +2,7 @@
 
     from devdb import DevDB
 
-    db = DevDB("127.0.0.1", 7070, token=None)
+    db = DevDB("127.0.0.1", 7070, token=None)          # TLS: DevDB(..., tls=True) / tls_verify=False สำหรับ cert ทดสอบ
     uid = db.insert("users", {"name": "Ann", "age": 31})
     docs = db.find("users", where="age > 30", order_by="age desc", limit=10)
     for event in db.watch("users", where='city = "BKK"'):   # บล็อกและรับ event ไปเรื่อย ๆ
@@ -12,6 +12,7 @@
 """
 import json
 import socket
+import ssl
 import threading
 
 __all__ = ["DevDB", "DevDBError", "quote"]
@@ -38,8 +39,9 @@ def _name(name):
 
 
 class DevDB:
-    def __init__(self, host="127.0.0.1", port=7070, token=None, timeout=30):
+    def __init__(self, host="127.0.0.1", port=7070, token=None, timeout=30, tls=False, tls_verify=True, tls_ca=None):
         self.host, self.port, self.token, self.timeout = host, port, token, timeout
+        self.tls, self.tls_verify, self.tls_ca = tls, tls_verify, tls_ca
         self._lock = threading.Lock()
         self._sock = None
         self._buf = b""
@@ -49,6 +51,12 @@ class DevDB:
     def _connect(self):
         s = socket.create_connection((self.host, self.port), timeout=self.timeout)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if self.tls:
+            ctx = ssl.create_default_context(cafile=self.tls_ca)
+            if not self.tls_verify:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            s = ctx.wrap_socket(s, server_hostname=self.host)
         self._sock, self._buf = s, b""
         if self.token:
             self._send(f"auth {self.token}")
@@ -168,7 +176,7 @@ class DevDB:
 
     def watch(self, collection, where=None):
         """generator ของ event realtime (ใช้ connection แยกของตัวเอง)"""
-        sub = DevDB(self.host, self.port, self.token, timeout=None)
+        sub = DevDB(self.host, self.port, self.token, timeout=None, tls=self.tls, tls_verify=self.tls_verify, tls_ca=self.tls_ca)
         try:
             sub.command(f"watch {_name(collection)}" + self._clauses(where))
             while True:

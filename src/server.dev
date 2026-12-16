@@ -11,6 +11,7 @@ use buf
 use vec
 use conn
 use exec
+use "tls/tls"
 use help
 use ui
 
@@ -52,6 +53,15 @@ fn send_now(c *conn.Conn) {
     unsafe {
         sys.wlock((*c).lock)
         let o = (*c).outb
+        // TLS: เข้ารหัส plaintext ทั้งหมดลง rawout ก่อน (หลัง handshake เสร็จ)
+        if (*c).tls != 0 {
+            let ss = (*c).tls as *tls.Sess
+            if buf.len(o) > 0 and tls.established(ss) {
+                if not tls.write(ss, buf.ptr(o), buf.len(o), (*c).rawout) { (*c).closing = 1 }
+                buf.clear(o)
+            }
+            o = (*c).rawout
+        }
         let sent = 0
         let total = buf.len(o)
         while sent < total {
@@ -73,14 +83,16 @@ fn pending(c *conn.Conn) i64 {
     unsafe {
         sys.wlock((*c).lock)
         let n = buf.len((*c).outb)
+        if (*c).tls != 0 {
+            n += buf.len((*c).rawout)
+            // plaintext ที่ยังเข้ารหัสไม่ได้ (handshake ยังไม่เสร็จ) ไม่นับว่ารอส่ง
+            if not tls.established((*c).tls as *tls.Sess) { n = buf.len((*c).rawout) }
+        }
         sys.wunlock((*c).lock)
         return n
     }
 }
 
-// ---------- line protocol ----------
-
-// หาคำสั่งที่สมบูรณ์ใน inb: newline ที่อยู่นอก string และนอก {..}/[..]
 fn process_lines(w *Worker, c *conn.Conn) {
     unsafe {
         let ib = (*c).inb
@@ -488,19 +500,47 @@ fn detect(c *conn.Conn) {
 fn read_conn(c *conn.Conn) {
     unsafe {
         let ib = (*c).inb
+        let tmp = null as *u8
+        let wire = null as *buf.Buf
+        if (*c).tls != 0 {
+            tmp = sys.alloc(65536)
+            wire = buf.make(4096)
+        }
         while true {
-            buf.reserve(ib, 65536)
-            let r = sys.sock_recv((*c).sock, buf.ptr(ib) + buf.len(ib), 65536)
+            let r = 0
+            if (*c).tls != 0 {
+                r = sys.sock_recv((*c).sock, tmp, 65536)
+            } else {
+                buf.reserve(ib, 65536)
+                r = sys.sock_recv((*c).sock, buf.ptr(ib) + buf.len(ib), 65536)
+            }
             if r > 0 {
-                (*ib).len += r
-                if r < 65536 { return }
+                if (*c).tls != 0 {
+                    buf.clear(wire)
+                    let f = tls.feed((*c).tls as *tls.Sess, tmp, r, ib, wire)
+                    if buf.len(wire) > 0 {
+                        sys.wlock((*c).lock)
+                        buf.bytes((*c).rawout, buf.ptr(wire), buf.len(wire))
+                        sys.wunlock((*c).lock)
+                    }
+                    if f == -2 { (*c).closing = 2 }
+                    if f == -1 { (*c).closing = 1 }
+                    if f < 0 { break }
+                } else {
+                    (*ib).len += r
+                }
+                if r < 65536 { break }
             } else if r == 0 {
                 (*c).closing = 2
-                return
+                break
             } else {
                 if not sys.would_block() { (*c).closing = 1 }
-                return
+                break
             }
+        }
+        if tmp != null {
+            sys.release(tmp)
+            buf.free(wire)
         }
     }
 }
@@ -509,6 +549,7 @@ fn close_conn(db *exec.DB, c *conn.Conn) {
     unsafe {
         exec.drop_conn_subs(c)
         exec.drop_replica(db, c)
+        if (*c).tls != 0 { tls.session_free((*c).tls as *tls.Sess) }
         unsafe { sys.sock_close((*c).sock) }
         conn.free(c)
     }
@@ -610,6 +651,10 @@ fn serve(db *exec.DB, ip i64, port i64, nworkers i64) i64 {
                 sys.nodelay(s)
                 let w = vec.get64(workers, next % nworkers) as *Worker
                 let c = conn.make(s, (*w).port, sender, next)
+                if (*db).tls != 0 {
+                    (*c).tls = tls.session((*db).tls as *tls.Ctx, null as *u8, 0) as i64
+                    (*c).rawout = buf.make(4096)
+                }
                 add_conn(w, c)
                 next += 1
             }

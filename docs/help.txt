@@ -79,6 +79,12 @@ REPLICATION
   Reconnects continue from the last applied log position; with --data the replica also keeps its
   own copy on disk and catches up after a restart. A leader compact starts a new epoch (one snapshot).
 
+TLS
+  server: devdb serve --tls-cert cert.pem --tls-key key.pem          (Linux, OpenSSL)
+          devdb serve --tls-pfx server.pfx --tls-pass <password>     (Windows, SChannel)
+  then the port speaks TLS only (line protocol, HTTPS, SSE). Clients: shell/mcp/load --tls
+  (--tls-insecure skips certificate checks, for test certificates); replicas --leader-tls.
+
 AUTH (only when the server runs with --token / --read-token)
   auth <token>                      full token: everything; read token: reads and watch only
   HTTP: header "Authorization: Bearer <token>" or ?token=<token>

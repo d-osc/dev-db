@@ -2,6 +2,7 @@
 //
 //   import { DevDB } from "./devdb.mjs";
 //   const db = await DevDB.connect({ host: "127.0.0.1", port: 7070, token: undefined });
+//   TLS: { tls: true }  (cert ทดสอบ: { tls: true, rejectUnauthorized: false })
 //   const id = await db.insert("users", { name: "Ann", age: 31 });
 //   const docs = await db.find("users", { where: "age > 30", orderBy: "age desc", limit: 10 });
 //   const stop = await db.watch("users", { where: 'city = "BKK"' }, ev => console.log(ev.event, ev.id));
@@ -9,6 +10,7 @@
 //
 // คำสั่งส่งแบบ pipeline ได้ตามธรรมชาติ: เรียกหลายคำสั่งพร้อมกัน คำตอบกลับตามลำดับ
 import net from "node:net";
+import tls from "node:tls";
 
 export class DevDBError extends Error {
   constructor(reply) {
@@ -43,7 +45,11 @@ export class DevDB {
 
   #open() {
     return new Promise((resolve, reject) => {
-      this.#sock = net.createConnection({ host: this.#opts.host, port: this.#opts.port }, async () => {
+      const o = this.#opts;
+      const connect = o.tls
+        ? (cb) => tls.connect({ host: o.host, port: o.port, servername: o.host, rejectUnauthorized: o.rejectUnauthorized ?? true, ca: o.ca }, cb)
+        : (cb) => net.createConnection({ host: o.host, port: o.port }, cb);
+      this.#sock = connect(async () => {
         this.#sock.setNoDelay(true);
         try {
           if (this.#opts.token) await this.command(`auth ${this.#opts.token}`);

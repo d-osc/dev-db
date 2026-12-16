@@ -11,6 +11,7 @@ use vec
 use strmap
 use conn
 use exec
+use stream
 
 fn reset_all(db *exec.DB) {
     unsafe {
@@ -79,15 +80,15 @@ fn json_num(p *u8, n i64, key str, out *i64) {
     }
 }
 
-fn follow(db *exec.DB, ip i64, port i64, tok *u8, tokn i64) i64 {
+fn follow(db *exec.DB, o *stream.Opts) i64 {
     unsafe {
         let fake = conn.make(sys.INVALID(), 0, sys.INVALID(), -1)
         let rb = buf.make(1 << 20)
         let out = buf.make(4096)
         let warned = false
         while true {
-            let s = sys.tcp_connect_auth(ip, port, tok, tokn)
-            if s == sys.INVALID() {
+            let s = stream.open(o)
+            if s == null {
                 (*db).rup = 0
                 if not warned {
                     sys.err("devdb replica: cannot reach the leader, retrying every second\n")
@@ -106,7 +107,7 @@ fn follow(db *exec.DB, ip i64, port i64, tok *u8, tokn i64) i64 {
                 buf.num(hs, (*db).lsn)
             }
             buf.byte(hs, 10)
-            sys.send_all(s, buf.ptr(hs), buf.len(hs))
+            stream.send(s, buf.ptr(hs), buf.len(hs))
             buf.free(hs)
             (*fake).intx = 0
             let snap = false
@@ -116,7 +117,7 @@ fn follow(db *exec.DB, ip i64, port i64, tok *u8, tokn i64) i64 {
             let fatal = false
             while not fatal {
                 buf.reserve(rb, 1 << 20)
-                let r = sys.sock_recv(s, buf.ptr(rb) + buf.len(rb), 1 << 20)
+                let r = stream.recv(s, buf.ptr(rb) + buf.len(rb), 1 << 20)
                 if r <= 0 { break }
                 (*rb).len += r
                 let p = buf.ptr(rb)
@@ -186,7 +187,7 @@ fn follow(db *exec.DB, ip i64, port i64, tok *u8, tokn i64) i64 {
                 }
                 buf.consume(rb, st)
             }
-            sys.sock_close(s)
+            stream.close(s)
             (*db).rup = 0
             if fatal { sys.sleep_ms(5000) } else { sys.sleep_ms(1000) }
         }
@@ -194,15 +195,14 @@ fn follow(db *exec.DB, ip i64, port i64, tok *u8, tokn i64) i64 {
     }
 }
 
-fn follow_entry(dbp i64, ip i64, port i64, tok i64, tokn i64) i64 {
-    unsafe { return follow(dbp as *exec.DB, ip, port, tok as *u8, tokn) }
+fn follow_entry(dbp i64, op i64) i64 {
+    unsafe { return follow(dbp as *exec.DB, op as *stream.Opts) }
 }
 
-// เริ่ม thread ของ follower — leader อยู่ในรูป "host:port"
-fn start(db *exec.DB, ip i64, port i64, tok *u8, tokn i64) {
+fn start(db *exec.DB, o *stream.Opts) {
     unsafe {
         let dbp = db as i64
-        let tp = tok as i64
-        let t = spawn(fn() i64 { return follow_entry(dbp, ip, port, tp, tokn) })
+        let op = o as i64
+        let t = spawn(fn() i64 { return follow_entry(dbp, op) })
     }
 }

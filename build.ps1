@@ -6,12 +6,12 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 New-Item -ItemType Directory -Force bin | Out-Null
 $flags = @(
-  "--module-dir", "os=src/platform/windows",
+  "--module-dir", "os=src/platform/windows", "--module-dir", "tls=src/platform/windows/tls",
   "--cflag", "-DWIN32_LEAN_AND_MEAN",
   "--cflag", "-Dsys_open=_open", "--cflag", "-Dsys_read=_read", "--cflag", "-Dsys_write=_write",
   "--cflag", "-Dsys_close=_close", "--cflag", "-Dsys_commit=_commit", "--cflag", "-Dsys_lseek=_lseeki64",
   "--cflag", "-Dsys_unlink=_unlink", "--cflag", "-Dsys_rename=rename", "--cflag", "-Dsys_mkdir=_mkdir", "--cflag", "-Dsys_chsize=_chsize_s", "--cflag", "-Dsys_time=_time64",
-  "--ldflag", "-lws2_32", "--ldflag", "-lntdll",
+  "--ldflag", "-lws2_32", "--ldflag", "-lntdll", "--ldflag", "-lsecur32", "--ldflag", "-lcrypt32",
   "--cflag", "-flto=thin", "--ldflag", "-flto=thin", "--ldflag", "-fuse-ld=lld"
 )
 if ($Debug) {

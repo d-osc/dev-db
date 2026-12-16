@@ -5,3 +5,4 @@ data/
 *.wal.tmp
 *.wal.old
 __pycache__/
+tests/.tls/

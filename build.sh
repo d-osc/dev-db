@@ -29,6 +29,13 @@ flags=(
   --ldflag -lm
   --ldflag -lpthread
 )
+# TLS: ใช้ OpenSSL ถ้ามี libssl สำหรับ link (แพ็กเกจ libssl-dev) ไม่งั้น build แบบไม่มี TLS
+if printf 'int main(void){return 0;}' | ${CC:-cc} -x c - -lssl -lcrypto -o /dev/null 2>/dev/null; then
+  flags+=(--module-dir tls=src/platform/linux/tls --ldflag -lssl --ldflag -lcrypto)
+else
+  echo "note: libssl not found — building without TLS" >&2
+  flags+=(--module-dir tls=src/platform/none/tls)
+fi
 # ใช้ clang + ThinLTO ถ้ามี (การเรียกข้ามโมดูลถูก inline ได้ — เร็วขึ้นชัดเจน) ไม่งั้นใช้ cc ของระบบ
 # LTO=0 ปิด LTO, CC=gcc บังคับใช้ gcc
 if [[ "${CC:-}" != "gcc" ]] && command -v clang >/dev/null; then

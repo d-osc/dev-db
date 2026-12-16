@@ -9,8 +9,9 @@ use buf
 use vec
 use json
 use help
+use stream
 
-struct Link { sock u64; ip i64; port i64; rb *buf.Buf; tok *u8; tokn i64 }
+struct Link { st *stream.Stream; o *stream.Opts }
 
 // ---------- JSON helpers ----------
 
@@ -79,42 +80,23 @@ fn str_is(p *u8, n i64, s str) bool {
 
 fn connect(k *Link) bool {
     unsafe {
-        if (*k).sock != sys.INVALID() { return true }
-        (*k).sock = sys.tcp_connect_auth((*k).ip, (*k).port, (*k).tok, (*k).tokn)
-        buf.clear((*k).rb)
-        return (*k).sock != sys.INVALID()
+        if (*k).st != null { return true }
+        (*k).st = stream.open((*k).o)
+        return (*k).st != null
     }
 }
 
-// ส่งหนึ่งคำสั่ง แล้วต่อท้ายคำตอบหนึ่งบรรทัดลง out; คืน false ถ้าเชื่อมต่อไม่ได้
 fn roundtrip(k *Link, cmd *u8, n i64, out *buf.Buf) bool {
     unsafe {
         let attempt = 0
         while attempt < 2 {
             if connect(k) {
-                let ok = sys.send_all((*k).sock, cmd, n) and sys.send_all((*k).sock, sys.sptr("\n"), 1)
-                if ok {
-                    let rb = (*k).rb
-                    while true {
-                        let p = buf.ptr(rb)
-                        let ln = buf.len(rb)
-                        let nl = -1
-                        for i in 0..ln {
-                            if nl < 0 and p[i] == (10 as u8) { nl = i }
-                        }
-                        if nl >= 0 {
-                            buf.bytes(out, p, nl)
-                            buf.consume(rb, nl + 1)
-                            return true
-                        }
-                        buf.reserve(rb, 65536)
-                        let r = sys.sock_recv((*k).sock, buf.ptr(rb) + buf.len(rb), 65536)
-                        if r <= 0 { break }
-                        (*rb).len += r
-                    }
-                }
-                sys.sock_close((*k).sock)
-                (*k).sock = sys.INVALID()
+                let mark = buf.len(out)
+                let ok = stream.send((*k).st, cmd, n) and stream.send((*k).st, sys.sptr("\n"), 1)
+                if ok and stream.read_line((*k).st, out) { return true }
+                (*out).len = mark
+                stream.close((*k).st)
+                (*k).st = null as *stream.Stream
             }
             attempt += 1
         }
@@ -122,7 +104,6 @@ fn roundtrip(k *Link, cmd *u8, n i64, out *buf.Buf) bool {
     }
 }
 
-// รันหลายคำสั่ง (แยกด้วย newline นอก JSON) ผลแต่ละคำสั่งคั่นด้วย newline; คืนจำนวนที่ผิดพลาด
 fn run_commands(k *Link, p *u8, n i64, out *buf.Buf) i64 {
     unsafe {
         let errors = 0
@@ -157,7 +138,7 @@ fn run_commands(k *Link, p *u8, n i64, out *buf.Buf) i64 {
                     let mark = buf.len(out)
                     if not roundtrip(k, p + s, e - s, out) {
                         buf.text(out, "{\"ok\":false,\"error\":\"cannot reach the DevDB server\",\"hint\":\"start it with: devdb serve --port ")
-                        buf.num(out, (*k).port)
+                        buf.num(out, (*(*k).o).port)
                         buf.text(out, "\"}")
                         errors += 1
                     } else if buf.len(out) > mark + 6 and (buf.ptr(out))[mark + 6] != (116 as u8) {
@@ -340,11 +321,11 @@ fn handle(k *Link, p *u8, n i64, o *buf.Buf) {
     }
 }
 
-fn serve(ip i64, port i64, tok *u8, tokn i64) i64 {
+fn serve(o *stream.Opts) i64 {
     unsafe {
         sys.net_init()
-        let k = sys.alloc(48) as *Link
-        *k = Link(sys.INVALID(), ip, port, buf.make(65536), tok, tokn)
+        let k = sys.alloc(16) as *Link
+        *k = Link(null as *stream.Stream, o)
         let inb = buf.make(65536)
         let o = buf.make(65536)
         while true {

@@ -1,0 +1,29 @@
+// tls.dev (ไม่มี TLS) — ใช้เมื่อ build บนเครื่องที่ไม่มี libssl: ทุกฟังก์ชันแจ้งว่าไม่รองรับ
+use "os/sys"
+use "../../../buf.dev" as buf
+
+struct Ctx { unused i64 }
+struct Sess { unused i64; pend *buf.Buf }
+
+fn available() bool { return false }
+
+fn server_init(cert *u8, certn i64, key *u8, keyn i64, err *buf.Buf) *Ctx {
+    unsafe {
+        buf.text(err, "this build has no TLS support (install libssl-dev and rebuild)")
+        unsafe { return null as *Ctx }
+    }
+}
+
+fn client_init(insecure bool, err *buf.Buf) *Ctx {
+    unsafe {
+        buf.text(err, "this build has no TLS support (install libssl-dev and rebuild)")
+        unsafe { return null as *Ctx }
+    }
+}
+
+fn session(c *Ctx, host *u8, hostn i64) *Sess { unsafe { return null as *Sess } }
+fn session_free(s *Sess) { }
+fn established(s *Sess) bool { return false }
+fn feed(s *Sess, raw *u8, n i64, plain *buf.Buf, wire *buf.Buf) i64 { return -1 }
+fn write(s *Sess, data *u8, n i64, wire *buf.Buf) bool { return false }
+fn client_handshake(s *Sess, sock u64) bool { return false }

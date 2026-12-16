@@ -4,6 +4,7 @@ use buf
 use vec
 use exec
 use conn
+use stream
 
 fn rnd(state *i64) i64 {
     unsafe {
@@ -336,10 +337,10 @@ fn run_readers(dbp i64, left i64, seed i64) i64 {
 
 // ---------- network load test ----------
 
-fn load_client(ip i64, port i64, ms i64, q i64, qn i64, tok i64, tokn i64) i64 {
+fn load_client(op i64, ms i64, q i64, qn i64) i64 {
     unsafe {
-        let s = sys.tcp_connect_auth(ip, port, tok as *u8, tokn)
-        if s == sys.INVALID() { return -1 }
+        let st = stream.open(op as *stream.Opts)
+        if st == null { return -1 }
         let depth = 16
         let msg = buf.make(qn * depth + depth)
         for k in 0..depth {
@@ -350,10 +351,10 @@ fn load_client(ip i64, port i64, ms i64, q i64, qn i64, tok i64, tokn i64) i64 {
         let count = 0
         let deadline = sys.now_us() + ms * 1000
         while sys.now_us() < deadline {
-            if not sys.send_all(s, buf.ptr(msg), buf.len(msg)) { break }
+            if not stream.send(st, buf.ptr(msg), buf.len(msg)) { break }
             let got = 0
             while got < depth {
-                let r = sys.sock_recv(s, rb, 1 << 20)
+                let r = stream.recv(st, rb, 1 << 20)
                 if r <= 0 {
                     got = depth + 1
                     break
@@ -365,23 +366,23 @@ fn load_client(ip i64, port i64, ms i64, q i64, qn i64, tok i64, tokn i64) i64 {
             if got > depth { break }
             count += depth
         }
-        sys.sock_close(s)
+        stream.close(st)
         return count
     }
 }
 
-fn run_clients(ip i64, port i64, left i64, ms i64, q i64, qn i64, tok i64, tokn i64) i64 {
+fn run_clients(op i64, left i64, ms i64, q i64, qn i64) i64 {
     unsafe {
         if left <= 0 { return 0 }
-        let t = spawn(fn() i64 { return load_client(ip, port, ms, q, qn, tok, tokn) })
-        let rest = run_clients(ip, port, left - 1, ms, q, qn, tok, tokn)
+        let t = spawn(fn() i64 { return load_client(op, ms, q, qn) })
+        let rest = run_clients(op, left - 1, ms, q, qn)
         let mine = await(t)
         if mine < 0 { return rest }
         return mine + rest
     }
 }
 
-fn load(ip i64, port i64, clients i64, seconds i64, q *u8, qn i64, tok *u8, tokn i64) i64 {
+fn load(o *stream.Opts, clients i64, seconds i64, q *u8, qn i64) i64 {
     unsafe {
         sys.net_init()
         let out = buf.make(256)
@@ -395,32 +396,30 @@ fn load(ip i64, port i64, clients i64, seconds i64, q *u8, qn i64, tok *u8, tokn
         sys.stdout_write(buf.ptr(out), buf.len(out))
         buf.clear(out)
         // ตัวอย่างคำตอบ เพื่อยืนยันว่า query ถูกต้อง
-        let probe = sys.tcp_connect_auth(ip, port, tok, tokn)
-        if probe == sys.INVALID() {
+        let probe = stream.open(o)
+        if probe == null {
             sys.err("devdb: cannot connect to the server\n")
             return 1
         }
-        sys.send_all(probe, q, qn)
-        sys.send_all(probe, sys.sptr("\n"), 1)
-        let pb = sys.alloc(1 << 20)
-        let pn = 0
-        while pn == 0 or pb[pn - 1] != (10 as u8) {
-            let r = sys.sock_recv(probe, pb + pn, (1 << 20) - pn)
-            if r <= 0 { break }
-            pn += r
-        }
-        sys.sock_close(probe)
+        stream.send(probe, q, qn)
+        stream.send(probe, sys.sptr("\n"), 1)
+        let pl = buf.make(256)
+        stream.read_line(probe, pl)
+        stream.close(probe)
+        let pb = buf.ptr(pl)
+        let pn = buf.len(pl)
         buf.text(out, "sample response: ")
         if pn > 160 {
             buf.bytes(out, pb, 160)
             buf.text(out, "...\n")
         } else {
             buf.bytes(out, pb, pn)
+            buf.byte(out, 10)
         }
         sys.stdout_write(buf.ptr(out), buf.len(out))
         buf.clear(out)
         let t0 = sys.now_us()
-        let total = run_clients(ip, port, clients, seconds * 1000, q as i64, qn, tok as i64, tokn)
+        let total = run_clients(o as i64, clients, seconds * 1000, q as i64, qn)
         let dt = sys.now_us() - t0
         buf.text(out, "completed ")
         buf.num(out, total)

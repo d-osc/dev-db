@@ -1,0 +1,365 @@
+// tls.dev (Windows) — TLS ด้วย SChannel (SSPI) ที่มากับ Windows ไม่ต้องติดตั้งอะไรเพิ่ม
+//
+// server: certificate + private key จากไฟล์ PFX (PKCS#12) — key ถูก import เข้า key store ของผู้ใช้ (SChannel ต้องการ)
+// client: ตรวจ certificate ตาม trust store ของ Windows (insecure = ไม่ตรวจ ใช้กับ cert ทดสอบ)
+// ทำงานกับ buffer ล้วน (feed ciphertext → ได้ plaintext, write plaintext → ได้ ciphertext)
+// จึงใช้กับ socket แบบ non-blocking ของ server ได้ตรง ๆ
+use "os/sys"
+use "../../../buf.dev" as buf
+
+extern fn AcquireCredentialsHandleA(principal *u8, package *u8, use_ u32, logon *u8, auth *u8, getkey *u8, getkeyarg *u8, cred *u8, expiry *i64) i32
+extern fn AcceptSecurityContext(cred *u8, ctx *u8, input *u8, req u32, drep u32, newctx *u8, output *u8, attrs *u32, expiry *i64) i32
+extern fn InitializeSecurityContextA(cred *u8, ctx *u8, target *u8, req u32, r1 u32, drep u32, input *u8, r2 u32, newctx *u8, output *u8, attrs *u32, expiry *i64) i32
+extern fn QueryContextAttributesA(ctx *u8, attr u32, out *u8) i32
+extern fn EncryptMessage(ctx *u8, qop u32, msg *u8, seq u32) i32
+extern fn DecryptMessage(ctx *u8, msg *u8, seq u32, qop *u32) i32
+extern fn FreeContextBuffer(p *u8) i32
+extern fn DeleteSecurityContext(ctx *u8) i32
+extern fn PFXImportCertStore(blob *u8, password *u16, flags u32) *u8
+extern fn CertFindCertificateInStore(store *u8, enc u32, flags u32, kind u32, para *u8, prev *u8) *u8
+
+fn SEC_E_OK() i64 { return 0 }
+fn SEC_I_CONTINUE_NEEDED() i64 { return 590610 }       // 0x00090312
+fn SEC_E_INCOMPLETE_MESSAGE() i64 { return -2146893032 } // 0x80090318
+fn SEC_I_CONTEXT_EXPIRED() i64 { return 590615 }       // 0x00090317
+
+struct Ctx { cred *u8; server i64 }
+struct Sess { ctx *Ctx; handle *u8; has i64; done i64; pend *buf.Buf; hdr i64; trl i64; maxmsg i64; host *u8 }
+
+fn u32at(p *u8, off i64) i64 { unsafe { return ((p + off) as *u32)[0] as i64 } }
+fn setu32(p *u8, off i64, v i64) { unsafe { ((p + off) as *u32)[0] = v as u32 } }
+fn ptrat(p *u8, off i64) *u8 { unsafe { return ((p + off) as *u64)[0] as *u8 } }
+fn setptr(p *u8, off i64, v *u8) { unsafe { ((p + off) as *u64)[0] = v as u64 } }
+
+fn available() bool { return true }
+
+fn read_file(path *u8, n i64, out *buf.Buf) bool {
+    unsafe {
+        let z = sys.cstr(path, n)
+        let fd = sys.fopen_read(z)
+        sys.release(z)
+        if fd < (0 as i32) { return false }
+        let size = sys.fsize(fd)
+        buf.reserve(out, size + 1)
+        let got = 0
+        while got < size {
+            let r = sys.fread(fd, buf.ptr(out) + got, size - got)
+            if r <= 0 { break }
+            got += r
+        }
+        (*out).len = got
+        sys.fclose(fd)
+        return got == size
+    }
+}
+
+fn acquire(flags i64, server bool, cert *u8, err *buf.Buf) *Ctx {
+    unsafe {
+        let sc = sys.zalloc(80)
+        setu32(sc, 0, 4)                 // SCHANNEL_CRED_VERSION
+        if cert != null {
+            let arr = sys.zalloc(8)
+            setptr(arr, 0, cert)
+            setu32(sc, 4, 1)
+            setptr(sc, 8, arr)
+        }
+        setu32(sc, 72, flags)
+        let cred = sys.zalloc(16)
+        let ts: i64 = 0
+        let use_ = 2
+        if server { use_ = 1 }
+        let st = AcquireCredentialsHandleA(null as *u8, sys.sptr("Microsoft Unified Security Protocol Provider"), use_ as u32, null as *u8, sc, null as *u8, null as *u8, cred, &ts) as i64
+        if st != 0 {
+            buf.text(err, "AcquireCredentialsHandle failed (0x")
+            hex(err, st)
+            buf.text(err, ")")
+            return null as *Ctx
+        }
+        let c = sys.alloc(16) as *Ctx
+        *c = Ctx(cred, 0)
+        if server { (*c).server = 1 }
+        return c
+    }
+}
+
+fn hex(out *buf.Buf, v i64) {
+    unsafe {
+        let x = v & 0xFFFFFFFF
+        let digits = "0123456789abcdef"
+        unsafe {
+            let d = sys.sptr(digits)
+            let i = 28
+            while i >= 0 {
+                buf.byte(out, d[(x >> i) & 15] as i64)
+                i -= 4
+            }
+        }
+    }
+}
+
+// server: cert = ไฟล์ PFX, key = รหัสผ่านของไฟล์
+fn server_init(cert *u8, certn i64, pass *u8, passn i64, err *buf.Buf) *Ctx {
+    unsafe {
+        let data = buf.make(4096)
+        if not read_file(cert, certn, data) {
+            buf.text(err, "cannot read the PFX file")
+            buf.free(data)
+            return null as *Ctx
+        }
+        let blob = sys.zalloc(16)
+        setu32(blob, 0, buf.len(data))
+        setptr(blob, 8, buf.ptr(data))
+        let pw = sys.zalloc((passn + 1) * 2) as *u16
+        for i in 0..passn { pw[i] = (pass[i] as i64) as u16 }
+        // SChannel (ทำงานใน LSASS) ใช้ได้เฉพาะ key ที่อยู่ใน key store ของ Windows:
+        // CRYPT_USER_KEYSET + PKCS12_ALLOW_OVERWRITE_KEY = เก็บใน store ของผู้ใช้ และเขียนทับ container เดิมของไฟล์เดียวกัน
+        let store = PFXImportCertStore(blob, pw, (4096 | 16384) as u32)
+        if store == null {
+            buf.text(err, "cannot open the PFX file (wrong password?)")
+            buf.free(data)
+            return null as *Ctx
+        }
+        // CERT_FIND_HAS_PRIVATE_KEY
+        let ctx = CertFindCertificateInStore(store, 65537 as u32, 0 as u32, 1376256 as u32, null as *u8, null as *u8)
+        if ctx == null {
+            buf.text(err, "the PFX file has no certificate with a private key")
+            buf.free(data)
+            return null as *Ctx
+        }
+        // SCH_CRED_NO_SYSTEM_MAPPER
+        return acquire(2, true, ctx, err)
+    }
+}
+
+fn client_init(insecure bool, err *buf.Buf) *Ctx {
+    unsafe {
+        // SCH_CRED_NO_DEFAULT_CREDS (0x10) + MANUAL (0x8) หรือ AUTO (0x20) validation
+        let flags = 16 | 32
+        if insecure { flags = 16 | 8 }
+        return acquire(flags, false, null as *u8, err)
+    }
+}
+
+fn session(c *Ctx, host *u8, hostn i64) *Sess {
+    unsafe {
+        let s = sys.alloc(72) as *Sess
+        let h = null as *u8
+        if hostn > 0 { h = sys.cstr(host, hostn) }
+        *s = Sess(c, sys.zalloc(16), 0, 0, buf.make(4096), 0, 0, 0, h)
+        return s
+    }
+}
+
+fn session_free(s *Sess) {
+    unsafe {
+        if (*s).has != 0 { DeleteSecurityContext((*s).handle) }
+        sys.release((*s).handle)
+        buf.free((*s).pend)
+        if (*s).host != null { sys.release((*s).host) }
+        sys.release(s as *u8)
+    }
+}
+
+fn established(s *Sess) bool { unsafe { return (*s).done != 0 } }
+
+fn sizes(s *Sess) {
+    unsafe {
+        let ss = sys.zalloc(24)
+        QueryContextAttributesA((*s).handle, 4 as u32, ss)
+        (*s).hdr = u32at(ss, 0)
+        (*s).trl = u32at(ss, 4)
+        (*s).maxmsg = u32at(ss, 8)
+        sys.release(ss)
+    }
+}
+
+// SecBufferDesc + SecBuffer[n] ในหน่วยความจำก้อนเดียว
+fn desc(n i64) *u8 {
+    unsafe {
+        let d = sys.zalloc(16 + n * 16)
+        setu32(d, 0, 0)
+        setu32(d, 4, n)
+        setptr(d, 8, d + 16)
+        return d
+    }
+}
+
+fn sbuf(d *u8, i i64) *u8 { unsafe { return d + 16 + i * 16 } }
+
+// ขั้น handshake หนึ่งครั้ง — คืน 0 = ต้องการข้อมูลเพิ่ม, 1 = ทำต่อได้, 2 = เสร็จ, -1 = ผิดพลาด
+fn handshake_step(s *Sess, wire *buf.Buf) i64 {
+    unsafe {
+        let p = (*s).pend
+        let server = (*(*s).ctx).server != 0
+        if server and buf.len(p) == 0 { return 0 }
+        let ind = desc(2)
+        setu32(sbuf(ind, 0), 0, buf.len(p))
+        setu32(sbuf(ind, 0), 4, 2)            // SECBUFFER_TOKEN
+        setptr(sbuf(ind, 0), 8, buf.ptr(p))
+        let outd = desc(1)
+        setu32(sbuf(outd, 0), 4, 2)
+        let attrs: u32 = 0
+        let ts: i64 = 0
+        let st = 0
+        let prev = null as *u8
+        if (*s).has != 0 { prev = (*s).handle }
+        if server {
+            // SEQUENCE|REPLAY|CONFIDENTIALITY|ALLOCATE_MEMORY|EXTENDED_ERROR|STREAM
+            st = AcceptSecurityContext((*(*s).ctx).cred, prev, ind, (8 | 4 | 16 | 256 | 32768 | 65536) as u32, 16 as u32, (*s).handle, outd, &attrs, &ts) as i64
+        } else {
+            let inp = ind
+            if (*s).has == 0 { inp = null as *u8 }
+            st = InitializeSecurityContextA((*(*s).ctx).cred, prev, (*s).host, (8 | 4 | 16 | 256 | 16384 | 32768) as u32, 0 as u32, 16 as u32, inp, 0 as u32, (*s).handle, outd, &attrs, &ts) as i64
+        }
+        if st == SEC_E_INCOMPLETE_MESSAGE() {
+            sys.release(ind)
+            sys.release(outd)
+            return 0
+        }
+        (*s).has = 1
+        let ob = sbuf(outd, 0)
+        if u32at(ob, 0) > 0 and ptrat(ob, 8) != null {
+            buf.bytes(wire, ptrat(ob, 8), u32at(ob, 0))
+            FreeContextBuffer(ptrat(ob, 8))
+        }
+        if st != SEC_E_OK() and st != SEC_I_CONTINUE_NEEDED() {
+            sys.release(ind)
+            sys.release(outd)
+            return -1
+        }
+        // SECBUFFER_EXTRA (5): ข้อมูลท้ายที่ยังไม่ได้ใช้
+        let extra = 0
+        if (*s).has != 0 and u32at(sbuf(ind, 1), 4) == 5 { extra = u32at(sbuf(ind, 1), 0) }
+        if server or buf.len(p) > 0 { buf.consume(p, buf.len(p) - extra) }
+        sys.release(ind)
+        sys.release(outd)
+        if st == SEC_E_OK() {
+            (*s).done = 1
+            sizes(s)
+            return 2
+        }
+        if extra > 0 { return 1 }
+        return 0
+    }
+}
+
+// รับ ciphertext ต่อท้าย: เขียน plaintext ลง plain และข้อมูลที่ต้องส่งกลับ (handshake) ลง wire
+// คืน 0 = ปกติ, -1 = ผิดพลาด (ปิด connection), -2 = อีกฝั่งปิด TLS
+fn feed(s *Sess, raw *u8, n i64, plain *buf.Buf, wire *buf.Buf) i64 {
+    unsafe {
+        let p = (*s).pend
+        if n > 0 { buf.bytes(p, raw, n) }
+        while true {
+            if (*s).done == 0 {
+                let r = handshake_step(s, wire)
+                if r < 0 { return -1 }
+                if r == 0 { return 0 }
+                if r == 2 and buf.len(p) == 0 { return 0 }
+            } else {
+                if buf.len(p) == 0 { return 0 }
+                let d = desc(4)
+                setu32(sbuf(d, 0), 0, buf.len(p))
+                setu32(sbuf(d, 0), 4, 1)          // SECBUFFER_DATA
+                setptr(sbuf(d, 0), 8, buf.ptr(p))
+                let st = DecryptMessage((*s).handle, d, 0 as u32, null as *u32) as i64
+                if st == SEC_E_INCOMPLETE_MESSAGE() {
+                    sys.release(d)
+                    return 0
+                }
+                if st == SEC_I_CONTEXT_EXPIRED() {
+                    sys.release(d)
+                    return -2
+                }
+                if st != SEC_E_OK() {
+                    sys.release(d)
+                    return -1
+                }
+                let extra = 0
+                let extra_p = null as *u8
+                for i in 0..4 {
+                    let b = sbuf(d, i)
+                    let t = u32at(b, 4)
+                    if t == 1 and u32at(b, 0) > 0 { buf.bytes(plain, ptrat(b, 8), u32at(b, 0)) }
+                    if t == 5 {
+                        extra = u32at(b, 0)
+                        extra_p = ptrat(b, 8)
+                    }
+                }
+                sys.release(d)
+                if extra > 0 {
+                    // ข้อมูลที่เหลืออยู่ท้าย pend เสมอ
+                    buf.consume(p, buf.len(p) - extra)
+                } else {
+                    buf.clear(p)
+                    return 0
+                }
+            }
+        }
+        return 0
+    }
+}
+
+// เข้ารหัส plaintext ต่อท้าย wire
+fn write(s *Sess, data *u8, n i64, wire *buf.Buf) bool {
+    unsafe {
+        let off = 0
+        while off < n {
+            let chunk = n - off
+            if chunk > (*s).maxmsg { chunk = (*s).maxmsg }
+            let total = (*s).hdr + chunk + (*s).trl
+            let m = sys.alloc(total)
+            sys.copy(m + (*s).hdr, data + off, chunk)
+            let d = desc(4)
+            setu32(sbuf(d, 0), 0, (*s).hdr)
+            setu32(sbuf(d, 0), 4, 7)             // STREAM_HEADER
+            setptr(sbuf(d, 0), 8, m)
+            setu32(sbuf(d, 1), 0, chunk)
+            setu32(sbuf(d, 1), 4, 1)             // DATA
+            setptr(sbuf(d, 1), 8, m + (*s).hdr)
+            setu32(sbuf(d, 2), 0, (*s).trl)
+            setu32(sbuf(d, 2), 4, 6)             // STREAM_TRAILER
+            setptr(sbuf(d, 2), 8, m + (*s).hdr + chunk)
+            let st = EncryptMessage((*s).handle, 0 as u32, d, 0 as u32) as i64
+            if st != SEC_E_OK() {
+                sys.release(d)
+                sys.release(m)
+                return false
+            }
+            let len = u32at(sbuf(d, 0), 0) + u32at(sbuf(d, 1), 0) + u32at(sbuf(d, 2), 0)
+            buf.bytes(wire, m, len)
+            sys.release(d)
+            sys.release(m)
+            off += chunk
+        }
+        return true
+    }
+}
+
+// handshake ฝั่ง client บน socket แบบ blocking — ข้อมูลที่เหลือหลัง handshake อยู่ใน pend
+fn client_handshake(s *Sess, sock u64) bool {
+    unsafe {
+        let wire = buf.make(4096)
+        let rb = sys.alloc(65536)
+        let ok = false
+        while true {
+            buf.clear(wire)
+            let r = handshake_step(s, wire)
+            if buf.len(wire) > 0 {
+                if not sys.send_all(sock, buf.ptr(wire), buf.len(wire)) { break }
+            }
+            if r < 0 { break }
+            if r == 2 {
+                ok = true
+                break
+            }
+            if r == 0 {
+                let got = sys.sock_recv(sock, rb, 65536)
+                if got <= 0 { break }
+                buf.bytes((*s).pend, rb, got)
+            }
+        }
+        buf.free(wire)
+        sys.release(rb)
+        return ok
+    }
+}

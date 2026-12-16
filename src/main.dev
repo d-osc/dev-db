@@ -14,10 +14,12 @@ use server
 use bench
 use mcp
 use repl
+use stream
+use "tls/tls"
 
 fn VERSION() str { return "0.1.0" }
 
-struct Opts { argv *i64; argc i64; follow_ip i64; follow_port i64; ltp *u8; ltn i64 }
+struct Opts { argv *i64; argc i64; follow *stream.Opts }
 
 fn arg_eq(o *Opts, i i64, s str) bool {
     unsafe {
@@ -114,7 +116,8 @@ fn usage() {
         sys.out("  devdb serve  [--port 7070] [--host 127.0.0.1] [--data ./data] [--workers 8]\n")
         sys.out("               [--sync interval|always|off] [--memory] [--token T] [--read-token R]\n")
         sys.out("               [--replica-of host:port] [--leader-token T]   read-only replica\n")
-        sys.out("  (shell, mcp and load accept --token T to authenticate)\n")
+        sys.out("               [--tls-cert cert.pem --tls-key key.pem]  (Windows: --tls-pfx file.pfx --tls-pass pw)\n")
+        sys.out("  (shell, mcp and load accept --token T, --tls and --tls-insecure; replicas --leader-tls)\n")
         sys.out("  devdb shell  [--port 7070] [--host 127.0.0.1]     interactive / pipe commands\n")
         sys.out("  devdb bench  [--rows 1000000] [--threads 8]      in-process engine benchmark\n")
         sys.out("  devdb load   [--port 7070] [--clients 64] [--seconds 5] [--query \"find ...\"]\n")
@@ -176,10 +179,7 @@ fn cmd_serve(o *Opts) i32 {
             buf.text(info, "role: read-only replica of ")
             buf.bytes(info, lp, ln)
             buf.text(info, " (reconnects continue from the last applied log position)\n")
-            (*o).follow_ip = lip
-            (*o).follow_port = lport
-            (*o).ltp = ltp
-            (*o).ltn = ltn
+            (*o).follow = stream.opts(lip, lport, ltp, ltn, client_tls(o, "--leader-tls"), lp, colon)
         }
         if flag(o, "--memory") or (rpi >= 0 and opt(o, "--data") < 0) {
             buf.text(info, "storage: memory only (no WAL)\n")
@@ -215,7 +215,29 @@ fn cmd_serve(o *Opts) i32 {
             buf.text(info, ")\n")
         }
         if (*db).epoch == 0 and (*db).replica == 0 { (*db).epoch = sys.unix_time() * 1000 + (sys.now_us() % 1000) }
-        if (*o).follow_ip >= 0 { repl.start(db, (*o).follow_ip, (*o).follow_port, (*o).ltp, (*o).ltn) }
+        if (*o).follow != null { repl.start(db, (*o).follow) }
+        // TLS ของ server: Windows ใช้ไฟล์ PFX + รหัสผ่าน, Linux ใช้ certificate + key แบบ PEM
+        let tci = opt(o, "--tls-cert")
+        if tci < 0 { tci = opt(o, "--tls-pfx") }
+        if tci >= 0 {
+            let tki = opt(o, "--tls-key")
+            if tki < 0 { tki = opt(o, "--tls-pass") }
+            let kp = sys.sptr("")
+            let kn = 0
+            if tki >= 0 {
+                kp = arg_ptr(o, tki)
+                kn = arg_len(o, tki)
+            }
+            let terr = buf.make(64)
+            let tctx = tls.server_init(arg_ptr(o, tci), arg_len(o, tci), kp, kn, terr)
+            if tctx == null {
+                sys.err("devdb: TLS setup failed: ")
+                sys.stderr_write(buf.ptr(terr), buf.len(terr))
+                sys.err("\n")
+                return 1 as i32
+            }
+            (*db).tls = tctx as i64
+        }
         buf.text(info, "DevDB ")
         buf.text(info, VERSION())
         buf.text(info, " listening on ")
@@ -228,7 +250,7 @@ fn cmd_serve(o *Opts) i32 {
         buf.num(info, ip & 255)
         buf.byte(info, 58)
         buf.num(info, port)
-        buf.text(info, " (TCP line protocol + HTTP), auth=")
+        if (*db).tls != 0 { buf.text(info, " (TLS: TCP line protocol + HTTPS), auth=") } else { buf.text(info, " (TCP line protocol + HTTP), auth=") }
         if exec.auth_enabled(db) { buf.text(info, "token") } else { buf.text(info, "off") }
         buf.text(info, ", workers=")
         buf.num(info, workers)
@@ -283,11 +305,12 @@ fn cmd_restore(o *Opts) i32 {
     }
 }
 
-fn shell_reader(s u64) i64 {
+fn shell_reader(sp i64) i64 {
     unsafe {
+        let st = sp as *stream.Stream
         let b = sys.alloc(65536)
         while true {
-            let r = sys.sock_recv(s, b, 65536)
+            let r = stream.recv(st, b, 65536)
             if r <= 0 { break }
             sys.stdout_write(b, r)
         }
@@ -311,40 +334,69 @@ fn tok_len(o *Opts) i64 {
     }
 }
 
+// TLS ฝั่ง client: --tls (ตรวจ certificate) / --tls-insecure (ไม่ตรวจ ใช้กับ cert ทดสอบ)
+fn client_tls(o *Opts, flag_name str) *tls.Ctx {
+    unsafe {
+        let insecure = flag(o, "--tls-insecure")
+        if not flag(o, flag_name) and not insecure { return null as *tls.Ctx }
+        let err = buf.make(64)
+        let c = tls.client_init(insecure, err)
+        if c == null {
+            sys.err("devdb: TLS setup failed: ")
+            sys.stderr_write(buf.ptr(err), buf.len(err))
+            sys.err("\n")
+            sys.exit(1 as i32)
+        }
+        return c
+    }
+}
+
+// ตัวเลือกการเชื่อมต่อของ shell / mcp / load
+fn client_opts(o *Opts) *stream.Opts {
+    unsafe {
+        let hi = opt(o, "--host")
+        let hp = sys.sptr("localhost")
+        let hn = 9
+        if hi >= 0 {
+            hp = arg_ptr(o, hi)
+            hn = arg_len(o, hi)
+        }
+        return stream.opts(opt_ip(o), opt_int(o, "--port", 7070), tok_ptr(o), tok_len(o), client_tls(o, "--tls"), hp, hn)
+    }
+}
+
 fn cmd_shell(o *Opts) i32 {
     unsafe {
-        let port = opt_int(o, "--port", 7070)
-        let ip = opt_ip(o)
         sys.net_init()
-        let s = sys.tcp_connect_auth(ip, port, tok_ptr(o), tok_len(o))
-        if s == sys.INVALID() {
-            sys.err("devdb: cannot connect — is 'devdb serve' running?\n")
+        let st = stream.open(client_opts(o))
+        if st == null {
+            sys.err("devdb: cannot connect — is 'devdb serve' running? (TLS servers need --tls or --tls-insecure)\n")
             return 1 as i32
         }
         sys.err("connected. type commands (one per line), 'help' for syntax, Ctrl+Z/Ctrl+D to quit.\n")
-        let reader = spawn(fn() i64 { return shell_reader(s) })
+        let sp = st as i64
+        let reader = spawn(fn() i64 { return shell_reader(sp) })
         let b = sys.alloc(65536)
         while true {
             let r = sys.fread(0 as i32, b, 65536)
             if r <= 0 { break }
-            if not sys.send_all(s, b, r) { break }
+            if not stream.send(st, b, r) { break }
         }
-        sys.sock_shutdown_send(s)
+        stream.shutdown_send(st)
         await(reader)
         return 0 as i32
     }
 }
-
 fn main() i32 {
     unsafe {
         let argv = sys.alloc(64 * 16) as *i64
         let argc = sys.args(argv, 64)
-        let o = sys.alloc(48) as *Opts
-        *o = Opts(argv, argc, -1, 0, null, 0)
+        let o = sys.alloc(24) as *Opts
+        *o = Opts(argv, argc, null as *stream.Opts)
         if argc < 2 or arg_eq(o, 1, "serve") or arg_eq(o, 1, "--port") or arg_eq(o, 1, "--data") { return cmd_serve(o) }
         if arg_eq(o, 1, "shell") or arg_eq(o, 1, "cli") { return cmd_shell(o) }
         if arg_eq(o, 1, "restore") { return cmd_restore(o) }
-        if arg_eq(o, 1, "mcp") { return mcp.serve(opt_ip(o), opt_int(o, "--port", 7070), tok_ptr(o), tok_len(o)) as i32 }
+        if arg_eq(o, 1, "mcp") { return mcp.serve(client_opts(o)) as i32 }
         if arg_eq(o, 1, "bench") { return bench.engine(opt_int(o, "--rows", 1000000), opt_int(o, "--threads", 8)) as i32 }
         if arg_eq(o, 1, "load") {
             let qi = opt(o, "--query")
@@ -354,7 +406,8 @@ fn main() i32 {
                 qp = arg_ptr(o, qi)
                 qn = arg_len(o, qi)
             }
-            return bench.load(opt_ip(o), opt_int(o, "--port", 7070), opt_int(o, "--clients", 64), opt_int(o, "--seconds", 5), qp, qn, tok_ptr(o), tok_len(o)) as i32
+            sys.net_init()
+            return bench.load(client_opts(o), opt_int(o, "--clients", 64), opt_int(o, "--seconds", 5), qp, qn) as i32
         }
         if arg_eq(o, 1, "version") or arg_eq(o, 1, "--version") or arg_eq(o, 1, "-v") {
             sys.out("devdb ")

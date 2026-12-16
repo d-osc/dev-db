@@ -1,0 +1,213 @@
+// tls.dev (Linux) — TLS ด้วย OpenSSL (libssl / libcrypto 1.1 หรือ 3.x)
+//
+// server: certificate chain + private key ไฟล์ PEM
+// client: ตรวจ certificate ตาม trust store ของระบบและชื่อ host (insecure = ไม่ตรวจ)
+// ใช้ memory BIO: feed ciphertext → ได้ plaintext, write plaintext → ได้ ciphertext
+// จึงใช้กับ socket แบบ non-blocking ของ server ได้ตรง ๆ (API เดียวกับรุ่น Windows)
+use "os/sys"
+use "../../../buf.dev" as buf
+
+extern fn OPENSSL_init_ssl(opts u64, settings *u8) i32
+extern fn TLS_server_method() *u8
+extern fn TLS_client_method() *u8
+extern fn SSL_CTX_new(method *u8) *u8
+extern fn SSL_CTX_use_certificate_chain_file(ctx *u8, file *u8) i32
+extern fn SSL_CTX_use_PrivateKey_file(ctx *u8, file *u8, kind i32) i32
+extern fn SSL_CTX_check_private_key(ctx *u8) i32
+extern fn SSL_CTX_set_verify(ctx *u8, mode i32, cb *u8)
+extern fn SSL_CTX_set_default_verify_paths(ctx *u8) i32
+extern fn SSL_new(ctx *u8) *u8
+extern fn SSL_free(ssl *u8)
+extern fn BIO_s_mem() *u8
+extern fn BIO_new(method *u8) *u8
+extern fn BIO_write(bio *u8, data *u8, n i32) i32
+extern fn BIO_read(bio *u8, data *u8, n i32) i32
+extern fn SSL_set_bio(ssl *u8, rbio *u8, wbio *u8)
+extern fn SSL_set_accept_state(ssl *u8)
+extern fn SSL_set_connect_state(ssl *u8)
+extern fn SSL_ctrl(ssl *u8, cmd i32, larg i64, parg *u8) i64
+extern fn SSL_set1_host(ssl *u8, host *u8) i32
+extern fn SSL_do_handshake(ssl *u8) i32
+extern fn SSL_is_init_finished(ssl *u8) i32
+extern fn SSL_read(ssl *u8, data *u8, n i32) i32
+extern fn SSL_write(ssl *u8, data *u8, n i32) i32
+extern fn SSL_get_error(ssl *u8, ret i32) i32
+
+struct Ctx { ctx *u8; server i64 }
+struct Sess { ctx *Ctx; ssl *u8; rbio *u8; wbio *u8; done i64; host *u8; pend *buf.Buf }
+
+fn available() bool { return true }
+
+fn server_init(cert *u8, certn i64, key *u8, keyn i64, err *buf.Buf) *Ctx {
+    unsafe {
+        OPENSSL_init_ssl(0 as u64, null as *u8)
+        let ctx = SSL_CTX_new(TLS_server_method())
+        if ctx == null {
+            buf.text(err, "SSL_CTX_new failed")
+            return null as *Ctx
+        }
+        let cz = sys.cstr(cert, certn)
+        let kz = sys.cstr(key, keyn)
+        let ok = SSL_CTX_use_certificate_chain_file(ctx, cz) == (1 as i32)
+        if not ok { buf.text(err, "cannot load the certificate file (PEM)") }
+        if ok {
+            ok = SSL_CTX_use_PrivateKey_file(ctx, kz, 1 as i32) == (1 as i32) and SSL_CTX_check_private_key(ctx) == (1 as i32)
+            if not ok { buf.text(err, "cannot load the private key (PEM) or it does not match the certificate") }
+        }
+        sys.release(cz)
+        sys.release(kz)
+        if not ok { return null as *Ctx }
+        let c = sys.alloc(16) as *Ctx
+        *c = Ctx(ctx, 1)
+        return c
+    }
+}
+
+fn client_init(insecure bool, err *buf.Buf) *Ctx {
+    unsafe {
+        OPENSSL_init_ssl(0 as u64, null as *u8)
+        let ctx = SSL_CTX_new(TLS_client_method())
+        if ctx == null {
+            buf.text(err, "SSL_CTX_new failed")
+            return null as *Ctx
+        }
+        if insecure {
+            SSL_CTX_set_verify(ctx, 0 as i32, null as *u8)
+        } else {
+            SSL_CTX_set_default_verify_paths(ctx)
+            SSL_CTX_set_verify(ctx, 1 as i32, null as *u8)     // SSL_VERIFY_PEER
+        }
+        let c = sys.alloc(16) as *Ctx
+        *c = Ctx(ctx, 0)
+        return c
+    }
+}
+
+fn session(c *Ctx, host *u8, hostn i64) *Sess {
+    unsafe {
+        let ssl = SSL_new((*c).ctx)
+        let rbio = BIO_new(BIO_s_mem())
+        let wbio = BIO_new(BIO_s_mem())
+        SSL_set_bio(ssl, rbio, wbio)
+        let h = null as *u8
+        if (*c).server != 0 {
+            SSL_set_accept_state(ssl)
+        } else {
+            SSL_set_connect_state(ssl)
+            if hostn > 0 {
+                h = sys.cstr(host, hostn)
+                SSL_ctrl(ssl, 55 as i32, 0, h)          // SNI
+                SSL_set1_host(ssl, h)                   // ตรวจชื่อใน certificate
+            }
+        }
+        let s = sys.alloc(56) as *Sess
+        *s = Sess(c, ssl, rbio, wbio, 0, h, buf.make(256))
+        return s
+    }
+}
+
+fn session_free(s *Sess) {
+    unsafe {
+        SSL_free((*s).ssl)
+        if (*s).host != null { sys.release((*s).host) }
+        buf.free((*s).pend)
+        sys.release(s as *u8)
+    }
+}
+
+fn established(s *Sess) bool { unsafe { return (*s).done != 0 } }
+
+// ciphertext ที่ OpenSSL ต้องการส่ง → wire
+fn drain(s *Sess, wire *buf.Buf) {
+    unsafe {
+        while true {
+            buf.reserve(wire, 16384)
+            let r = BIO_read((*s).wbio, buf.ptr(wire) + buf.len(wire), 16384 as i32) as i64
+            if r <= 0 { return }
+            (*wire).len += r
+        }
+    }
+}
+
+fn feed(s *Sess, raw *u8, n i64, plain *buf.Buf, wire *buf.Buf) i64 {
+    unsafe {
+        if n > 0 { BIO_write((*s).rbio, raw, n as i32) }
+        if (*s).done == 0 {
+            let r = SSL_do_handshake((*s).ssl)
+            drain(s, wire)
+            if r == (1 as i32) {
+                (*s).done = 1
+            } else {
+                let e = SSL_get_error((*s).ssl, r) as i64
+                if e == 2 or e == 3 { return 0 }
+                return -1
+            }
+        }
+        while true {
+            buf.reserve(plain, 16384)
+            let r = SSL_read((*s).ssl, buf.ptr(plain) + buf.len(plain), 16384 as i32)
+            if r > (0 as i32) {
+                (*plain).len += r as i64
+            } else {
+                let e = SSL_get_error((*s).ssl, r) as i64
+                drain(s, wire)
+                if e == 2 or e == 3 { return 0 }
+                if e == 6 { return -2 }
+                return -1
+            }
+        }
+        return 0
+    }
+}
+
+fn write(s *Sess, data *u8, n i64, wire *buf.Buf) bool {
+    unsafe {
+        let off = 0
+        while off < n {
+            let chunk = n - off
+            if chunk > 16384 { chunk = 16384 }
+            let r = SSL_write((*s).ssl, data + off, chunk as i32)
+            if r <= (0 as i32) { return false }
+            off += r as i64
+            drain(s, wire)
+        }
+        drain(s, wire)
+        return true
+    }
+}
+
+// handshake ฝั่ง client บน socket แบบ blocking — plaintext ที่มากับ handshake เก็บใน pend
+fn client_handshake(s *Sess, sock u64) bool {
+    unsafe {
+        let wire = buf.make(4096)
+        let rb = sys.alloc(65536)
+        let ok = false
+        while true {
+            buf.clear(wire)
+            let r = feed(s, null as *u8, 0, (*s).pend, wire)
+            if buf.len(wire) > 0 {
+                if not sys.send_all(sock, buf.ptr(wire), buf.len(wire)) { break }
+            }
+            if r < 0 { break }
+            if (*s).done != 0 {
+                ok = true
+                break
+            }
+            let got = sys.sock_recv(sock, rb, 65536)
+            if got <= 0 { break }
+            buf.clear(wire)
+            let r2 = feed(s, rb, got, (*s).pend, wire)
+            if buf.len(wire) > 0 {
+                if not sys.send_all(sock, buf.ptr(wire), buf.len(wire)) { break }
+            }
+            if r2 < 0 { break }
+            if (*s).done != 0 {
+                ok = true
+                break
+            }
+        }
+        buf.free(wire)
+        sys.release(rb)
+        return ok
+    }
+}

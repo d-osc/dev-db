@@ -1,0 +1,122 @@
+// stream.dev — การเชื่อมต่อแบบ blocking ฝั่ง client (shell, mcp, load, replica) ที่ใช้ TLS หรือไม่ก็ได้
+use "os/sys"
+use "tls/tls"
+use buf
+
+struct Stream { sock u64; sess *tls.Sess; plain *buf.Buf; wire *buf.Buf; rb *u8 }
+
+// ตัวเลือกการเชื่อมต่อของ client
+struct Opts { ip i64; port i64; tok *u8; tokn i64; ctx *tls.Ctx; host *u8; hostn i64 }
+
+fn opts(ip i64, port i64, tok *u8, tokn i64, ctx *tls.Ctx, host *u8, hostn i64) *Opts {
+    unsafe {
+        let o = sys.alloc(56) as *Opts
+        *o = Opts(ip, port, tok, tokn, ctx, host, hostn)
+        return o
+    }
+}
+
+// เชื่อมต่อ (+ TLS handshake + auth ถ้ามี) คืน null ถ้าไม่สำเร็จ
+fn open(o *Opts) *Stream {
+    unsafe {
+        let s = sys.tcp_connect((*o).ip, (*o).port)
+        if s == sys.INVALID() { return null as *Stream }
+        let st = sys.alloc(40) as *Stream
+        *st = Stream(s, null as *tls.Sess, buf.make(4096), buf.make(4096), sys.alloc(65536))
+        if (*o).ctx != null {
+            (*st).sess = tls.session((*o).ctx, (*o).host, (*o).hostn)
+            if not tls.client_handshake((*st).sess, s) {
+                close(st)
+                return null as *Stream
+            }
+            // plaintext ที่มากับ handshake
+            buf.bytes((*st).plain, buf.ptr((*(*st).sess).pend), buf.len((*(*st).sess).pend))
+            buf.clear((*(*st).sess).pend)
+        }
+        if (*o).tokn > 0 {
+            let msg = buf.make((*o).tokn + 8)
+            buf.text(msg, "auth ")
+            buf.bytes(msg, (*o).tok, (*o).tokn)
+            buf.byte(msg, 10)
+            send(st, buf.ptr(msg), buf.len(msg))
+            buf.free(msg)
+            // ทิ้งบรรทัดคำตอบของ auth
+            let line = buf.make(128)
+            read_line(st, line)
+            buf.free(line)
+        }
+        return st
+    }
+}
+
+fn close(st *Stream) {
+    unsafe {
+        sys.sock_close((*st).sock)
+        if (*st).sess != null { tls.session_free((*st).sess) }
+        buf.free((*st).plain)
+        buf.free((*st).wire)
+        sys.release((*st).rb)
+        sys.release(st as *u8)
+    }
+}
+
+fn send(st *Stream, p *u8, n i64) bool {
+    unsafe {
+        if (*st).sess == null { return sys.send_all((*st).sock, p, n) }
+        buf.clear((*st).wire)
+        if not tls.write((*st).sess, p, n, (*st).wire) { return false }
+        return sys.send_all((*st).sock, buf.ptr((*st).wire), buf.len((*st).wire))
+    }
+}
+
+fn shutdown_send(st *Stream) { unsafe { sys.sock_shutdown_send((*st).sock) } }
+
+// อ่าน plaintext อย่างน้อย 1 ไบต์ (blocking) คืนจำนวนไบต์ หรือ <= 0 เมื่อปิด/ผิดพลาด
+fn recv(st *Stream, out *u8, cap i64) i64 {
+    unsafe {
+        while buf.len((*st).plain) == 0 {
+            let r = sys.sock_recv((*st).sock, (*st).rb, 65536)
+            if r <= 0 { return r }
+            if (*st).sess == null {
+                buf.bytes((*st).plain, (*st).rb, r)
+            } else {
+                buf.clear((*st).wire)
+                let f = tls.feed((*st).sess, (*st).rb, r, (*st).plain, (*st).wire)
+                if buf.len((*st).wire) > 0 { sys.send_all((*st).sock, buf.ptr((*st).wire), buf.len((*st).wire)) }
+                if f < 0 { return -1 }
+            }
+        }
+        let n = buf.len((*st).plain)
+        if n > cap { n = cap }
+        sys.copy(out, buf.ptr((*st).plain), n)
+        buf.consume((*st).plain, n)
+        return n
+    }
+}
+
+// อ่านหนึ่งบรรทัด (ไม่รวม newline) ต่อท้าย line คืน false เมื่อการเชื่อมต่อปิด
+fn read_line(st *Stream, line *buf.Buf) bool {
+    unsafe {
+        let b: u8 = 0
+        while true {
+            // ใช้ข้อมูลที่ถอดรหัสแล้วก่อน
+            if buf.len((*st).plain) > 0 {
+                let p = buf.ptr((*st).plain)
+                let n = buf.len((*st).plain)
+                let i = 0
+                while i < n and p[i] != (10 as u8) { i += 1 }
+                buf.bytes(line, p, i)
+                if i < n {
+                    buf.consume((*st).plain, i + 1)
+                    return true
+                }
+                buf.clear((*st).plain)
+            }
+            let r = recv(st, &b, 1)
+            if r <= 0 { return false }
+            if b == (10 as u8) { return true }
+            buf.byte(line, b as i64)
+        }
+        return false
+    }
+}
