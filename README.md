@@ -153,10 +153,11 @@ query ที่ต้อง scan ข้อมูลบนดิสก์จะ�
   จึงรับได้ราว 400 ล้านเอกสาร ลองวัดกับข้อมูลจริงด้วย `ping` (`docs`) และหน่วยความจำของ process
 - **query ขนานภายใน shard**: `--query-threads N` (ค่าเริ่มต้น 4, `0` = ปิด) แบ่ง scan ขนาดใหญ่ (ตั้งแต่ราว 260,000 แถว),
   การเทียบ `contains` / `prefix` / ช่วงของสตริงกับ dictionary และการเรียง `order by ... limit` ให้หลาย thread ช่วยกัน
-  `aggregate` (จัดกลุ่มและรวมค่าทีละช่วงแถวแล้วรวมผล) และ `search` (สร้างผลลัพธ์ ตรวจข้อความ และให้คะแนนทีละช่วงแถว)
+  `aggregate` (จัดกลุ่มและรวมค่าทีละช่วงแถวแล้วรวมผล), `stats`, `count ... by` และ `search` (สร้างผลลัพธ์ ตรวจข้อความ
+  และให้คะแนนทีละช่วงแถว)
   ถ้า thread ทุกตัวกำลังช่วย query อื่นอยู่ query ใหม่จะทำเองทั้งหมด และ search จะแบ่งเฉพาะตอนเป็น query เดียวที่รันอยู่
   (แต่ละช่วงต้องอ่าน posting ซ้ำ) จึงไม่เสีย throughput ตอนมีผู้ใช้พร้อมกันมาก ผลของ search เท่ากับทำทีละ thread ทุกบิต
-  ส่วนค่าเฉลี่ย/ผลรวมของทศนิยมใน aggregate อาจต่างกันในหลักท้าย ๆ (~1e-12) เพราะบวกต่างลำดับ
+  ส่วนค่าเฉลี่ย/ผลรวมของทศนิยมใน aggregate และ stats อาจต่างกันในหลักท้าย ๆ (~1e-12) เพราะบวกต่างลำดับ
 
   | query (1 ล้านเอกสาร, Windows) | thread เดียว | `--query-threads 8` |
   | --- | ---: | ---: |
@@ -167,6 +168,8 @@ query ที่ต้อง scan ข้อมูลบนดิสก์จะ�
   | `aggregate users group by city compute count(), avg(age), max(score)` | 8.7 ms | 4.6 ms |
   | `aggregate users where active = true group by city, age ... having` | 10.7 ms | 3.5 ms |
   | `search users "ฐานข้อมูล ทะเล" limit 10` | 1.9 ms | 1.3 ms |
+  | `stats users score where active = true` | 2.4 ms | 0.8 ms |
+  | `count users by city` | 0.78 ms | 0.51 ms |
   | query ผสม 8 client พร้อมกัน | 17,200 q/s | 18,600 q/s |
 - **เริ่มระบบเร็ว**: server เขียน checkpoint แบบ binary (`devdb-<id>.ckpt`) เองทุกครั้งที่ WAL โตเกิน `--checkpoint-mb`
   (ค่าเริ่มต้น 256 MB, `0` = ปิด) ตอนเริ่ม server จะโหลด checkpoint ด้วยความเร็วอ่านดิสก์ แล้ว replay เฉพาะคำสั่งหลังจากนั้น
@@ -293,7 +296,7 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 python tests\run_all.py     # รันทุกชุด
 ```
 
-ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 420 เคส) และผ่านครบทั้งบน Windows และ Linux:
+ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 432 เคส) และผ่านครบทั้งบน Windows และ Linux:
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
@@ -308,7 +311,7 @@ python tests\run_all.py     # รันทุกชุด
 | `test_paged.py` | 16 | `--paged` ได้ผลเท่ากับแบบ RAM, drop คืนพื้นที่, กู้จาก WAL, ลบไฟล์เมื่อปิด |
 | `test_checkpoint.py` | 53 | compact → restart ได้คำตอบเหมือนเดิม (RAM และ `--paged`), checkpoint หาย, checkpoint อัตโนมัติ, replica ต่อข้าม checkpoint ของ leader |
 | `test_ckpt_live.py` | 36 | checkpoint และ compact ขณะ 4 client เขียนต่อเนื่อง: การเขียนไม่หยุดรอนาน, index ถูกต้องเท่ากับ compact ตอนเงียบ, restart ได้สถานะเดิมทุกอย่าง |
-| `test_parallel.py` | 34 | `--query-threads 8` ได้คำตอบเท่ากับ thread เดียวทุกคำสั่ง (filter, order by, aggregate, search; 400,000 เอกสาร) รวม 12 client ใช้ pool พร้อมกัน |
+| `test_parallel.py` | 46 | `--query-threads 8` ได้คำตอบเท่ากับ thread เดียวทุกคำสั่ง (filter, order by, aggregate, stats, count by, search; 400,000 เอกสาร) รวม 12 client ใช้ pool พร้อมกัน |
 | `test_router.py` | 54 | router 3 shard เทียบกับเครื่องเดียว: find/count/search/stats/aggregate/SQL, id, upsert, watch, auth, shard ล่ม, เพิ่ม shard |
 | `test_mcp.py` | 10 | MCP protocol แบบเดียวกับที่ agent ใช้ |
 

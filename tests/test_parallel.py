@@ -73,6 +73,9 @@ QUERIES = [
     "aggregate docs where age > 1000 group by city compute count() as c",
     "aggregate docs group by name compute count() as c order by c desc limit 3",
     "aggregate docs group by addr.zip compute avg(age) as a, count() as c order by addr.zip limit 5",
+    "stats docs score", "stats docs age where city = \"Rome\"", "stats docs ratio", "stats docs note", "stats docs id where age > 70",
+    "count docs by age limit 100", "count docs by note", "count docs by active", "count docs by addr.zip limit 60",
+    "count docs by name limit 5", "count docs where age > 60 by city", "count docs by ratio limit 10",
 ]
 
 

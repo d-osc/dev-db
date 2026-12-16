@@ -180,7 +180,9 @@ float ล้วน อ่าน `tag` + `fval`, ส่วนคอลัมน�
   และถ้ากลุ่ม × ฟังก์ชัน × ช่วง เกิน 4 ล้านช่องจะสะสมทีละ thread) thread ของ pool อยู่ใน exec เพราะต้องรันได้ทั้งงานของ engine
   และของ exec **search**: สร้าง bitmap ผลลัพธ์ ตรวจข้อความ และให้คะแนนทีละช่วงแถว ทุกช่วงอ่าน posting ทั้งหมดแต่เขียน
   เฉพาะแถวของตัวเอง แต่ละแถวจึงได้คะแนนจากการบวกลำดับเดิม เพราะงานรวมเพิ่มตามจำนวนช่วง search จะแบ่งเฉพาะตอนเป็น query
-  เดียวที่รันอยู่ (`par.active`)
+  เดียวที่รันอยู่ (`par.active`) **stats** สะสม count/sum/min/max ต่อช่วงแล้วรวม **count by** นับค่า string ด้วยตัวนับ
+  dictionary id ต่อช่วง (รวมกันไม่เกิน 4 ล้านช่อง) และค่าอื่นด้วยตารางต่อช่วง แล้วรวมตามลำดับช่วง ลำดับกลุ่มจึงเท่ากับทำทีละ thread
+  การเรียงกลุ่มตามจำนวนใช้ merge sort แบบ stable (เดิมเป็น insertion sort ที่ในกรณีแย่สุดช้าแบบ O(n²) เมื่อมีกลุ่มจำนวนมาก)
 
 ## ความสามารถด้านข้อมูล
 
@@ -264,6 +266,5 @@ thread ของ router ถาม `ping` ทุก shard ทุก 2 วิน�
 | macOS / musl | เพิ่ม `src/platform/<os>/sys.dev` (kqueue หรือ poll, layout ของ rwlock ต่างจาก glibc) |
 | epoll | Linux ใช้ `poll` ตอนนี้ ซึ่งเป็น O(จำนวน connection) ต่อรอบ เปลี่ยนเป็น epoll เมื่อมีหลักหมื่น connection |
 | rebalance shard | ย้ายเอกสารเก่าไป shard ใหม่ (ต้องแยก id ออกจากตำแหน่งแถวก่อน เพราะ id ใน shard = ลำดับแถว) |
-| stats แบบขนาน | `stats` และ `count by` ยังรวมค่าทีละ thread (หลัง scan ที่ขนานแล้ว) |
 | IOCP | WSAPoll เป็น O(จำนวน connection) ต่อรอบ เมื่อมีหลักหมื่น connection ต่อ worker ควรเปลี่ยนเป็น IOCP |
 | group commit | รวบหลาย entry ต่อหนึ่งครั้งที่เขียน WAL เพื่อเพิ่ม throughput ของการเขียนแบบ durable |

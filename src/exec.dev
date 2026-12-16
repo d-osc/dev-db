@@ -1017,7 +1017,7 @@ fn cmd_count(db *DB, cmd *query.Cmd, out *buf.Buf) {
         let total = engine.bits_count(bits, vec.words(n))
         buf.text(out, "{\"ok\":true,\"count\":")
         buf.num(out, total)
-        if (*cmd).byn > 0 { groups(out, cmd, c, bits) }
+        if (*cmd).byn > 0 { groups(db, out, cmd, c, bits) }
         warn_fields(out, p, c)
         ru(cmd, c)
         sys.release(bits as *u8)
@@ -1199,6 +1199,10 @@ fn group_key(c *store.Coll, ci i64, r i64, out *buf.Buf) {
 //
 // starts/maps/lgt/lfirsts/aip/afp = array ต่อช่วง (pointer เก็บเป็น i64) · fill = ตำแหน่งเขียนของทางทีละ thread
 struct AggCtx { c *store.Coll; gci *i64; ng i64; bits *u64; nw i64; rowv *i64; gidv *i64; starts *i64; parts i64; lgt *i64; lfirsts *i64; ldmap *i64; dn i64; ftag *u8; fval *i64; maps *i64; afn *i64; aci *i64; na i64; aip *i64; afp *i64; gcount i64 }
+// stats แบบแบ่งช่วง: ires = cnt, isum, allint ต่อช่วง · fres = sum, min, max ต่อช่วง
+struct StCtx { c *store.Coll; ci i64; bits *u64; nw i64; parts i64; ires *i64; fres *f64 }
+// count by แบบแบ่งช่วง: dcs/keys/counts = ต่อช่วง (pointer เก็บเป็น i64)
+struct GbCtx { c *store.Coll; ci i64; bits *u64; nw i64; parts i64; dn i64; dcs *i64; keys *i64; counts *i64 }
 
 // ใส่แถวถัดไปลง rowv/gidv (ทางทีละ thread ใช้ gcount เป็นตัวนับชั่วคราว)
 fn agg_put(ax *AggCtx, r i64, gid i64) {
@@ -1469,6 +1473,8 @@ fn run_any(j *par.Job, k i64) {
         } else {
             let ax = (*j).a[0] as *AggCtx
             if kind == 100 { agg_group_part(ax, k) }
+            if kind == 102 { stats_part((*j).a[0] as *StCtx, k) }
+            if kind == 103 { groups_part((*j).a[0] as *GbCtx, k) }
             if kind == 101 {
                 agg_remap(ax, k)
                 let s: i64 = 0
@@ -1808,77 +1814,157 @@ fn cmd_aggregate(db *DB, cmd *query.Cmd, out *buf.Buf) {
     }
 }
 
-// count ... by field → จำนวนต่อค่า เรียงจากมากไปน้อย
-fn groups(out *buf.Buf, cmd *query.Cmd, c *store.Coll, bits *u64) {
+
+// ช่วง p: ค่า string นับด้วย dictionary id ส่วนค่าอื่นนับด้วยข้อความ JSON (ตามลำดับที่พบครั้งแรก)
+fn groups_part(gx *GbCtx, p i64) {
     unsafe {
-        let ci = field_index(cmd, c, (*cmd).byoff, (*cmd).byn)
+        let c = (*gx).c
+        let ci = (*gx).ci
+        let bits = (*gx).bits
+        let w0 = p * (*gx).nw / (*gx).parts
+        let w1 = (p + 1) * (*gx).nw / (*gx).parts
         let keys = strmap.make()
         let counts = vec.new64(16)
         let tmp = buf.make(64)
-        let n = (*c).n
-        // fast path: ค่า string นับด้วย dictionary id โดยตรง
         let dc = null as *i64
-        let dn = 0
         let ctag = null as *u8
         let cval = null as *i64
         if ci >= 0 {
             let col = store.col(c, ci)
-            dn = strmap.count((*col).dict)
-            dc = sys.zalloc(dn * 8 + 8) as *i64
+            dc = sys.zalloc((*gx).dn * 8 + 8) as *i64
             ctag = (*col).tag
             cval = (*col).val
         }
-        for w in 0..vec.words(n) {
+        for w in w0..w1 {
             let x = bits[w]
             while x != (0 as u64) {
-                let j = vec.ctz(x)
+                let jb = vec.ctz(x)
                 x = x & (x - (1 as u64))
-                let r = w * 64 + j
+                let r = w * 64 + jb
                 if dc != null and ctag[r] == (5 as u8) {
                     dc[cval[r]] += 1
-                    continue
-                }
-                buf.clear(tmp)
-                if ci == -2 {
-                    buf.num(tmp, r + 1)
-                } else if ci >= 0 and store.tag_at(c, ci, r) != 0 {
-                    store.render_value(c, ci, r, tmp)
                 } else {
-                    buf.text(tmp, "null")
+                    buf.clear(tmp)
+                    if ci == -2 {
+                        buf.num(tmp, r + 1)
+                    } else if ci >= 0 and store.tag_at(c, ci, r) != 0 {
+                        store.render_value(c, ci, r, tmp)
+                    } else {
+                        buf.text(tmp, "null")
+                    }
+                    let id = strmap.intern(keys, buf.ptr(tmp), buf.len(tmp))
+                    if id >= vec.len64(counts) { vec.push64(counts, 0) }
+                    vec.set64(counts, id, vec.get64(counts, id) + 1)
                 }
-                let id = strmap.intern(keys, buf.ptr(tmp), buf.len(tmp))
-                if id >= vec.len64(counts) { vec.push64(counts, 0) }
-                vec.set64(counts, id, vec.get64(counts, id) + 1)
             }
         }
-        if dc != null {
+        buf.free(tmp)
+        (*gx).dcs[p] = dc as i64
+        (*gx).keys[p] = keys as i64
+        (*gx).counts[p] = counts as i64
+    }
+}
+
+// เรียง order[lo..hi) ตามจำนวน มาก→น้อย แบบ stable (เท่ากันคงลำดับเดิม)
+fn sort_counts(order *i64, tmp *i64, cd *i64, lo i64, hi i64) {
+    unsafe {
+        if hi - lo < 2 { return }
+        let mid = (lo + hi) / 2
+        sort_counts(order, tmp, cd, lo, mid)
+        sort_counts(order, tmp, cd, mid, hi)
+        let a = lo
+        let b = mid
+        let o = lo
+        while a < mid and b < hi {
+            if cd[order[b]] > cd[order[a]] {
+                tmp[o] = order[b]
+                b += 1
+            } else {
+                tmp[o] = order[a]
+                a += 1
+            }
+            o += 1
+        }
+        while a < mid {
+            tmp[o] = order[a]
+            a += 1
+            o += 1
+        }
+        while b < hi {
+            tmp[o] = order[b]
+            b += 1
+            o += 1
+        }
+        for k in lo..hi { order[k] = tmp[k] }
+    }
+}
+
+// count ... by field → จำนวนต่อค่า เรียงจากมากไปน้อย
+fn groups(db *DB, out *buf.Buf, cmd *query.Cmd, c *store.Coll, bits *u64) {
+    unsafe {
+        let ci = field_index(cmd, c, (*cmd).byoff, (*cmd).byn)
+        let n = (*c).n
+        let nw = vec.words(n)
+        let dn = 0
+        if ci >= 0 { dn = strmap.count((*store.col(c, ci)).dict) }
+        let parts = agg_parts(db, engine.bits_count(bits, nw))
+        // ตัวนับต่อ dictionary id ของทุกช่วงรวมกันไม่เกิน 4 ล้านช่อง
+        if dn > 0 and parts > 1 and dn * parts > 4194304 {
+            parts = 4194304 / dn
+            if parts < 2 { parts = 1 }
+        }
+        let gx = sys.alloc(72) as *GbCtx
+        *gx = GbCtx(c, ci, bits, nw, parts, dn, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64, sys.zalloc(parts * 8 + 8) as *i64)
+        let job = par.job_make(103, parts)
+        (*job).a[0] = gx as i64
+        par_go((*db).qpool, job)
+        par.job_free(job)
+        // รวมตามลำดับช่วง: ค่าที่ไม่ใช่ string ตามลำดับที่พบครั้งแรก แล้วตามด้วยค่า string ตามลำดับ dictionary
+        let keys = strmap.make()
+        let counts = vec.new64(16)
+        let tmp = buf.make(64)
+        for q in 0..parts {
+            let lk = (*gx).keys[q] as *strmap.SMap
+            let lc = (*gx).counts[q] as *vec.V64
+            for id in 0..strmap.count(lk) {
+                let k = strmap.intern(keys, strmap.at(lk, id), strmap.size(lk, id))
+                while k >= vec.len64(counts) { vec.push64(counts, 0) }
+                vec.set64(counts, k, vec.get64(counts, k) + vec.get64(lc, id))
+            }
+            strmap.free(lk)
+            vec.free64(lc)
+        }
+        if ci >= 0 {
             let col = store.col(c, ci)
+            let dc0 = (*gx).dcs[0] as *i64
+            for q in 1..parts {
+                let dq = (*gx).dcs[q] as *i64
+                for id in 0..dn { dc0[id] += dq[id] }
+                sys.release(dq as *u8)
+            }
             for id in 0..dn {
-                if dc[id] > 0 {
+                if dc0[id] > 0 {
                     buf.clear(tmp)
                     buf.jstr(tmp, strmap.at((*col).dict, id), strmap.size((*col).dict, id))
                     let k = strmap.intern(keys, buf.ptr(tmp), buf.len(tmp))
                     while k >= vec.len64(counts) { vec.push64(counts, 0) }
-                    vec.set64(counts, k, vec.get64(counts, k) + dc[id])
+                    vec.set64(counts, k, vec.get64(counts, k) + dc0[id])
                 }
             }
-            sys.release(dc as *u8)
+            sys.release(dc0 as *u8)
         }
+        sys.release((*gx).dcs as *u8)
+        sys.release((*gx).keys as *u8)
+        sys.release((*gx).counts as *u8)
+        sys.release(gx as *u8)
         let ng = strmap.count(keys)
         let order = vec.new64(ng + 1)
         for i in 0..ng { vec.push64(order, i) }
-        // insertion sort ตามจำนวน (มาก→น้อย) — จำนวนกลุ่มมักไม่มาก
         let d = vec.data64(order)
         let cd = vec.data64(counts)
-        for i in 1..ng {
-            let x = d[i]
-            let j = i - 1
-            while j >= 0 and cd[d[j]] < cd[x] {
-                d[j + 1] = d[j]
-                j -= 1
-            }
-            d[j + 1] = x
-        }
+        let st = sys.alloc(ng * 8 + 8) as *i64
+        sort_counts(d, st, cd, 0, ng)
+        sys.release(st as *u8)
         let limit = (*cmd).limit
         if limit < 0 { limit = 100 }
         buf.text(out, ",\"groups\":[")
@@ -1905,6 +1991,53 @@ fn groups(out *buf.Buf, cmd *query.Cmd, c *store.Coll, bits *u64) {
     }
 }
 
+fn stats_part(sx *StCtx, p i64) {
+    unsafe {
+        let c = (*sx).c
+        let ci = (*sx).ci
+        let bits = (*sx).bits
+        let w0 = p * (*sx).nw / (*sx).parts
+        let w1 = (p + 1) * (*sx).nw / (*sx).parts
+        let cnt = 0
+        let sum = 0.0
+        let mn = 0.0
+        let mx = 0.0
+        let allint = 1
+        let isum = 0
+        for w in w0..w1 {
+            let x = bits[w]
+            while x != (0 as u64) {
+                let jb = vec.ctz(x)
+                x = x & (x - (1 as u64))
+                let r = w * 64 + jb
+                let t = json.INT()
+                let v = (r + 1) as f64
+                if ci >= 0 {
+                    t = store.tag_at(c, ci, r)
+                    if t == json.INT() or t == json.FLOAT() { v = store.num_at(c, ci, r) }
+                } else if ci == -1 {
+                    t = 0
+                }
+                if t == json.INT() or t == json.FLOAT() {
+                    if t == json.FLOAT() { allint = 0 }
+                    if t == json.INT() and ci >= 0 { isum = isum + store.int_at(c, ci, r) }
+                    if ci == -2 { isum = isum + r + 1 }
+                    if cnt == 0 or v < mn { mn = v }
+                    if cnt == 0 or v > mx { mx = v }
+                    sum = sum + v
+                    cnt += 1
+                }
+            }
+        }
+        (*sx).ires[p * 3] = cnt
+        (*sx).ires[p * 3 + 1] = isum
+        (*sx).ires[p * 3 + 2] = allint
+        (*sx).fres[p * 3] = sum
+        (*sx).fres[p * 3 + 1] = mn
+        (*sx).fres[p * 3 + 2] = mx
+    }
+}
+
 fn cmd_stats(db *DB, cmd *query.Cmd, out *buf.Buf) {
     unsafe {
         let c = coll_for(db, cmd, false)
@@ -1919,37 +2052,37 @@ fn cmd_stats(db *DB, cmd *query.Cmd, out *buf.Buf) {
         let bits = engine.select(p, c)
         let ci = field_index(cmd, c, (*cmd).ofoff, (*cmd).ofn)
         let n = (*c).n
+        let nw = vec.words(n)
+        let parts = agg_parts(db, engine.bits_count(bits, nw))
+        let sx = sys.alloc(56) as *StCtx
+        *sx = StCtx(c, ci, bits, nw, parts, sys.zalloc(parts * 24 + 8) as *i64, sys.zalloc(parts * 24 + 8) as *f64)
+        let j = par.job_make(102, parts)
+        (*j).a[0] = sx as i64
+        par_go((*db).qpool, j)
+        par.job_free(j)
+        // รวมตามลำดับช่วง
         let cnt = 0
         let sum = 0.0
         let mn = 0.0
         let mx = 0.0
         let allint = true
         let isum = 0
-        for w in 0..vec.words(n) {
-            let x = bits[w]
-            while x != (0 as u64) {
-                let j = vec.ctz(x)
-                x = x & (x - (1 as u64))
-                let r = w * 64 + j
-                let t = json.INT()
-                let v = (r + 1) as f64
-                if ci >= 0 {
-                    t = store.tag_at(c, ci, r)
-                    if t == json.INT() or t == json.FLOAT() { v = store.num_at(c, ci, r) }
-                } else if ci == -1 {
-                    t = 0
-                }
-                if t == json.INT() or t == json.FLOAT() {
-                    if t == json.FLOAT() { allint = false }
-                    if t == json.INT() and ci >= 0 { isum = isum + store.int_at(c, ci, r) }
-                    if ci == -2 { isum = isum + r + 1 }
-                    if cnt == 0 or v < mn { mn = v }
-                    if cnt == 0 or v > mx { mx = v }
-                    sum = sum + v
-                    cnt += 1
-                }
+        for q in 0..parts {
+            let pc = (*sx).ires[q * 3]
+            if pc > 0 {
+                let pmn = (*sx).fres[q * 3 + 1]
+                let pmx = (*sx).fres[q * 3 + 2]
+                if cnt == 0 or pmn < mn { mn = pmn }
+                if cnt == 0 or pmx > mx { mx = pmx }
+                cnt += pc
+                isum = isum + (*sx).ires[q * 3 + 1]
+                if (*sx).ires[q * 3 + 2] == 0 { allint = false }
+                sum = sum + (*sx).fres[q * 3]
             }
         }
+        sys.release((*sx).ires as *u8)
+        sys.release((*sx).fres as *u8)
+        sys.release(sx as *u8)
         buf.text(out, "{\"ok\":true,\"field\":")
         buf.jstr(out, query.arena(p) + (*cmd).ofoff, (*cmd).ofn)
         buf.text(out, ",\"count\":")

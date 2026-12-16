@@ -97,7 +97,7 @@ LARGER THAN RAM
 
 PARALLEL QUERIES
   devdb serve --query-threads 4   threads that split one large scan, dictionary match, order-by top-k,
-                                  aggregate or search (0 = one thread per query); a busy pool falls back to one thread
+                                  aggregate, stats, count by or search (0 = one thread per query); a busy pool falls back to one thread
 
 TLS
   server: devdb serve --tls-cert cert.pem --tls-key key.pem          (Linux, OpenSSL)
