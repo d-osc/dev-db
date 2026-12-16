@@ -1,0 +1,209 @@
+name: Release
+
+# A pushed v* tag builds and tests all four binaries, pushes the multi-architecture image and publishes the
+# GitHub Release with the archives and SHA256SUMS. A manual run does the same build and tests, but only pushes
+# a sha-<commit> image tag and keeps the archives as a workflow artifact. A manual run started on a tag repeats
+# the full release for that tag and replaces its assets.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            name: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            name: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Read the version from the source
+        id: source
+        run: |
+          version=$(sed -nE 's/^fn VERSION\(\) str \{ return "([^"]+)".*/\1/p' src/main.dev)
+          [[ "$version" ]] || { echo "VERSION not found in src/main.dev"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Each platform is built on its own runner and pushed without a tag; the publish job merges the digests.
+      - name: Build this platform and push it by digest
+        id: build
+        env:
+          METADATA: ${{ runner.temp }}/metadata.json
+        run: |
+          IMAGE="${IMAGE,,}"  # GHCR needs lowercase, and a fork's repository name may not be
+          docker buildx build --platform "linux/${{ matrix.arch }}" \
+            --build-arg "DEVDB_VERSION=${{ steps.source.outputs.version }}" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+            --provenance=false --metadata-file "$METADATA" \
+            --cache-from "type=gha,scope=linux-${{ matrix.arch }}" \
+            --cache-to "type=gha,scope=linux-${{ matrix.arch }},mode=max" .
+          digest=$(jq -r '."containerimage.digest"' "$METADATA")
+          [[ "$digest" == sha256:* ]] || { echo "no digest was pushed"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      # Test what was pushed, not the build directory: the runtime image has no python3, so the suites run in a
+      # throwaway root shell.
+      - name: Run the test suites on the pushed image
+        run: |
+          IMAGE="${IMAGE,,}"
+          docker run --rm --user root --entrypoint bash --volume "$PWD:/src:ro" "$IMAGE@${{ steps.build.outputs.digest }}" -ec '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 openssl > /dev/null
+            mkdir -p /w && cp -r /src/tests /src/clients /w/ && cd /w/tests && python3 run_all.py /usr/local/bin/devdb'
+      - name: Stage the archive
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          IMAGE="${IMAGE,,}"
+          name="devdb-v$VERSION-linux-${{ matrix.name }}"
+          mkdir -p "dist/$name" digests
+          cid=$(docker create "$IMAGE@$DIGEST")
+          docker cp "$cid:/usr/local/bin/devdb" "dist/$name/devdb"
+          docker rm "$cid" > /dev/null
+          cp README.md LICENSE "dist/$name/"
+          test "$(docker run --rm "$IMAGE@$DIGEST" version)" = "devdb $VERSION"
+          echo "$DIGEST" > "digests/linux_${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/*
+            digests/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-devlang
+      - name: Compile
+        run: .\build.ps1
+      - name: Run the test suites
+        run: python tests\run_all.py bin\devdb.exe
+        env:
+          PYTHONIOENCODING: utf-8
+      - name: Stage the archive
+        run: |
+          $version = ((.\bin\devdb.exe version) -split " ")[1]
+          $name = "devdb-v$version-windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory "dist\$name" | Out-Null
+          Copy-Item bin\devdb.exe, README.md, LICENSE "dist\$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Image and release
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Merge the platform images into one tag
+        id: image
+        run: |
+          IMAGE="${IMAGE,,}"
+          short=${GITHUB_SHA::12}
+          tags=("$IMAGE:sha-$short")
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            version=${GITHUB_REF_NAME#v}
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)*$ ]] || { echo "tag must be vX.Y.Z"; exit 1; }
+            for platform in linux-x86_64 linux-arm64 windows-x86_64 windows-arm64; do
+              test -d "artifacts/dist/devdb-v$version-$platform" || { echo "missing archive for $platform"; exit 1; }
+            done
+            tags+=("$IMAGE:$version")
+            if [[ "$version" != *-* ]]; then tags+=("$IMAGE:latest"); fi
+          fi
+          for tag in "${tags[@]}"; do args+=(-t "$tag"); done
+          docker buildx imagetools create "${args[@]}" \
+            "$IMAGE@$(cat artifacts/digests/linux_amd64)" "$IMAGE@$(cat artifacts/digests/linux_arm64)"
+          echo "tags=${tags[*]}" >> "$GITHUB_OUTPUT"
+      - name: Pack the archives and write SHA256SUMS
+        run: python3 tools/package.py artifacts/dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-archives
+          path: |
+            artifacts/dist/*.zip
+            artifacts/dist/*.tar.gz
+            artifacts/dist/SHA256SUMS
+          if-no-files-found: error
+      - name: Publish the GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE="${IMAGE,,}"
+          tag="$GITHUB_REF_NAME"
+          version=${tag#v}
+          notes="$RUNNER_TEMP/notes.md"
+          pre=()
+          if [[ "$version" == *-* ]]; then pre=(--prerelease); fi
+          cat > "$notes" <<EOF
+          Assets for Windows ARM64 and x64 and for Linux ARM64 and x64. The Linux binaries need glibc 2.39 or newer and \`libssl3\`. \`SHA256SUMS\` lists the archives. Binaries are unsigned.
+
+          Docker image \`$IMAGE:$version\` for \`linux/amd64\` and \`linux/arm64\`: run \`docker compose up -d\` in a clone of the repository.
+          EOF
+          gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$tag" --jq .body >> "$notes"
+          cd artifacts/dist
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$tag" *.zip *.tar.gz SHA256SUMS --clobber
+            gh release edit "$tag" --title "DevDB $tag" --notes-file "$notes"
+          else
+            gh release create "$tag" --verify-tag --title "DevDB $tag" --notes-file "$notes" "${pre[@]}" *.zip *.tar.gz SHA256SUMS
+          fi

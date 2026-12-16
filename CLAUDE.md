@@ -20,6 +20,25 @@ The Windows x64 binary of a release is cross-built on the ARM64 host by adding
 `--cflag --target=x86_64-pc-windows-msvc --ldflag --target=x86_64-pc-windows-msvc` to the `d build` line
 with another `--output` name; run `tests\run_all.py` on that file as well.
 
+## CI and releases
+
+- `.github/workflows/ci.yml` compiles and runs every suite on Linux amd64 and arm64 (the `build` stage of the
+  Dockerfile) and on Windows x64 and arm64 (`windows-11-arm`), for pushes to `main`, pull requests and manual runs.
+- `.github/workflows/release.yml` runs on a pushed `v*` tag. Each platform is built on its own runner; the Linux
+  images are pushed by digest after the suites passed on the pushed image, then the `publish` job merges them into
+  `ghcr.io/d-osc/dev-db:<version>` and `latest`, packs the archives with `tools/package.py`, writes `SHA256SUMS` and
+  creates the GitHub Release. A manual run rehearses everything but only pushes a `sha-<commit>` image tag and keeps
+  the archives as a workflow artifact. A manual run on a tag repeats that release and replaces its assets.
+- To release: bump `fn VERSION()` in `src/main.dev`, the image tag and the `DEVDB_VERSION` build argument in
+  `compose.yaml`, the image tag in README.md and docs/OPERATIONS.md, commit, then
+  `git tag -a vX.Y.Z -m "DevDB vX.Y.Z"` and push the tag. The workflow fails if the tag and the version in the
+  binaries differ.
+- `tools/package.py <folder>` turns every `devdb-v<version>-<platform>` folder in it (binary, `README.md`, `LICENSE`)
+  into `.zip` for Windows and `.tar.gz` for Linux with mode 0755 on `devdb`, and writes `SHA256SUMS`.
+- The image can only be pushed because the `dev-db` repository is granted write access to the `d-osc/dev-db` package
+  under Package settings on GitHub. A new package needs that once, by hand, because there is no API for it.
+- Bumping DevLang means the checksums in the Dockerfile and in `.github/actions/setup-devlang/action.yml` together.
+
 After editing `docs/help.txt` or `web/ui.html`, regenerate `src/help.dev` / `src/ui.dev` with `python tools/embed.py`.
 
 ## Docker
