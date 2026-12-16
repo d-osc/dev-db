@@ -226,6 +226,8 @@ replica จะปฏิเสธ upstream ที่มี epoch ต่ำกว�
 `raftlog.dev` บันทึก term, vote, log และ commit index ลง `devdb.raft` โดย fsync ก่อนยืนยัน
 leader เขียนรายการว่างเมื่อเริ่ม term ใหม่ เลื่อนตำแหน่ง commit ผ่านรายการใน term ปัจจุบันเมื่อได้เสียงข้างมาก
 และนำรายการที่ commit มาใช้ตามลำดับเท่านั้น การอ่านรอเสียงข้างมากในรอบที่เริ่มหลังรับคำขอ
+RPC ใช้ TLS และตรวจ SHA-256 ของใบรับรองตาม id ก่อนส่ง token ร่วม เมื่อทุกโหนดมี prefix ที่ commit ครบแล้วจึงย่อ journal
+โดยเขียน binary checkpoint ลงดิสก์ก่อนเปลี่ยน journal เก็บดัชนีแบบ absolute ในโปรโตคอลและใช้ offset จาก snapshot base ภายใน vector
 ดู [ขั้นตอนทดสอบและข้อจำกัด](RAFT.md)
 
 ## TLS

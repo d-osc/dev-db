@@ -54,10 +54,16 @@ After editing `docs/help.txt` or `web/ui.html`, regenerate `src/help.dev` / `src
 
 - `raft.dev` handles fixed groups of three or five voters. See `docs/RAFT.md` for the private network,
   storage and restart constraints. Keep application writes on the committed path in `apply_to`.
+  `raftwire.dev` must verify the destination pin through `raftcert.c` before transmitting the token.
+  Compaction requires every voter to have persisted the prefix. Never reduce that test to a majority.
+  Keep absolute Raft indices separate from offsets relative to the snapshot base.
+  See `docs/SOAK.md` for the opt-in 72-hour load driver.
   `raftlog.dev` owns the journal, persisted votes and commit position. Never route it through standalone WAL repair.
 - `src/platform/memory.c` wraps raw heap allocations when either limit is enabled. Keep the callback in
   `exec.bounded_read` synchronous. It can abort during parsing or reads and can hold only tracked read locks.
   Mutations, subscriptions, replay and tasks on other threads must stay outside that scope.
+  Heap and RSS thresholds are admission limits. Pair every successful dbmem_claim with dbmem_return.
+  Do not fail or unwind an in-flight mutation just because it crossed a configured threshold.
   Check the adapter and context fields of the generated native callable for `fn(i64) i64` on compiler upgrades.
   Run both `test_memory.py` and `test_raft.py` after changes to the parser, allocator, executor or native ABI.
 - The build scripts also link `src/platform/linux/clock.c` on Linux to expose CLOCK_MONOTONIC to DevLang.

@@ -1,7 +1,7 @@
 # DevDB
 
 DevDB เป็น document database แบบ realtime แกนหลักเขียนด้วย [DevLang](https://github.com/d-osc/DevLang)
-ใช้ C ช่วยจัดการเพดานหน่วยความจำและอ่านนาฬิกา monotonic บน Linux
+ใช้ C ช่วยตรวจใบรับรอง จัดการงบหน่วยความจำ และอ่านนาฬิกา monotonic บน Linux
 คอมไพล์เป็น native executable ไฟล์เดียว (`bin/devdb.exe` บน Windows, `bin/devdb` บน Linux) ไม่ต้องติดตั้ง runtime หรือ dependency เพิ่ม
 
 | เป้าหมาย | DevDB ทำอย่างไร |
@@ -97,7 +97,8 @@ for event in db.watch("users", where="age > 30"):
 โหมด **Raft สำหรับ staging** ใช้สมาชิกคงที่ 3 หรือ 5 โหนด รอให้ journal ลงดิสก์ครบอย่างน้อย 2 หรือ 3 โหนดตามลำดับ
 ก่อนตอบว่าเขียนสำเร็จ ใช้ `GET /ready` เลือก leader สำหรับ connection ใหม่ เมื่อขาดเสียงข้างมากจะไม่ให้บริการอ่านเขียนข้อมูล
 ดู [วิธีเริ่มคลัสเตอร์ ทดสอบ failover และข้อจำกัด](docs/RAFT.md) ต้องใช้โฟลเดอร์แยกจาก WAL เดิม
-พอร์ตระหว่างโหนดยังไม่เข้ารหัสและ journal ยังย่อไม่ได้
+พอร์ตระหว่างโหนดบังคับ TLS พร้อมตรวจ SHA-256 ของใบรับรอง ย่อ journal ด้วย snapshot เมื่อสมาชิกทุกตัวตามทัน
+ดู [ชุดทดสอบ 72 ชั่วโมง](docs/SOAK.md) ก่อนนำขึ้นระบบจริง
 
 ### Backup และ replication แบบเดิม
 
@@ -116,11 +117,12 @@ replica จำตำแหน่งสุดท้ายใน log ที่ใ�
 ### เพดานหน่วยความจำ
 
 ```powershell
-.\bin\devdb.exe serve --data data --query-memory-mb 64 --max-memory-mb 2048
+.\bin\devdb.exe serve --data data --query-memory-mb 64 --max-memory-mb 2048 --max-rss-mb 3072
 ```
 
-ตัวอย่างจำกัดพื้นที่ทำงานของคำสั่งอ่านที่ 64 MiB และ heap ที่ DevDB จัดสรรที่ 2 GiB ต่อ process
-ค่าเริ่มต้นทั้งสองเป็น 0 (ปิด) ถ้าเกินงบอ่านจะได้ `memory limit exceeded` การจองนอกส่วนอ่านที่เกินเพดานรวมอาจทำให้ process หยุด
+ตัวอย่างจำกัดพื้นที่ทำงานของคำสั่งอ่านที่ 64 MiB และตรวจ heap 2 GiB กับ RAM ของ process 3 GiB ก่อนรับงาน
+ค่าเริ่มต้นทั้งสามเป็น 0 (ปิด) เมื่อพื้นที่ไม่พอจะได้ `memory limit exceeded` เกณฑ์รวมเป็น soft limit
+งานที่เริ่มแก้ข้อมูลแล้วอาจใช้เกินได้ระหว่างทำงาน
 ดู [ขอบเขตการนับ การเผื่อพื้นที่ และ metrics](docs/OPERATIONS.md#memory)
 
 ### การดูแลระบบ
@@ -343,8 +345,8 @@ python tests\run_all.py     # รันทุกชุด
 | `test_chaos.py` | ปรับได้ | สุ่ม DQL, SQL, JSON เทียบกับ Python และจำลอง process ล่มซ้ำ รวมการจำกัดขนาดไฟล์บน Linux |
 | `test_integrity.py` | 20 | ตรวจและซ่อม WAL, checksum, การย้ายเวอร์ชันไฟล์ |
 | `test_limits.py` | 10 | เวลาอ่าน จำนวนแถวและขนาดคำตอบ |
-| `test_memory.py` | — | ยกเลิกคำสั่งอ่านที่เกินงบ คืน heap และ lock เมื่อมีหลาย client และปฏิเสธการเขียนขนาดใหญ่ |
-| `test_raft.py` | — | 3 และ 5 โหนด เลือก leader รอเสียงข้างมาก สลับเครื่อง ตรวจ watch และกู้ journal |
+| `test_memory.py` | — | คืน heap และ lock เมื่ออ่านเกินงบ ทดสอบ RSS การขยายคอลัมน์ และเริ่มใหม่หลังปฏิเสธการเขียน |
+| `test_raft.py` | — | 3 และ 5 โหนด TLS และ pin เลือก leader สลับเครื่อง ตรวจ watch ย่อและกู้ journal |
 | `test_monitor.py` | — | สิทธิ์อ่าน metrics ตัวนับข้าม worker และการปกปิดข้อมูลใน log |
 | `test_failover.py` | — | สลับ leader, ปฏิเสธ snapshot ที่ไม่ครบ และนำเครื่องเก่ากลับเป็น replica |
 | `test_auth.py` | 15 | token เต็มสิทธิ์ / อ่านอย่างเดียว ทาง TCP, HTTP, shell และ MCP |
@@ -372,6 +374,7 @@ python tests\run_all.py     # รันทุกชุด
 | `src/par.dev` | pool ของ thread สำหรับ query ขนานภายใน shard (`--query-threads`) |
 | `src/query.dev` `sql.dev` | parser ของ DQL และตัวแปล SQL → DQL |
 | `src/index.dev` | sorted index ของตัวเลข (main ที่เรียงแล้ว + delta) |
+| `src/raftwire.dev`, `src/platform/raftcert.c` | เข้ารหัส RPC และตรวจใบรับรองปลายทาง |
 | `src/raft.dev`, `src/raftlog.dev` | เลือก leader ยืนยันการเขียนด้วยเสียงข้างมาก และกู้ journal |
 | `src/platform/memory.c`, `src/platform/linux/clock.c` | ตัวนับ heap การยกเลิกคำสั่งอ่าน และนาฬิกาสำหรับจับเวลา |
 | `src/page.dev` | หน่วยความจำบนไฟล์ที่ map (`--paged`) |
