@@ -630,6 +630,19 @@ fn flusher_loop(db *exec.DB) i64 {
     }
 }
 
+// checkpoint อัตโนมัติ: ตรวจทุกวินาทีว่า WAL หลัง checkpoint ล่าสุดเกิน --checkpoint-mb หรือยัง
+fn checkpointer_loop(db *exec.DB) i64 {
+    unsafe {
+        while true {
+            sys.sleep_ms(1000)
+            if exec.checkpoint_due(db) { exec.checkpoint(db) }
+        }
+        return 0
+    }
+}
+
+fn checkpointer_entry(dbp i64) i64 { unsafe { return checkpointer_loop(dbp as *exec.DB) } }
+
 fn worker_entry(wp i64) i64 { unsafe { return worker_loop(wp as *Worker) } }
 fn flusher_entry(dbp i64) i64 { unsafe { return flusher_loop(dbp as *exec.DB) } }
 
@@ -652,6 +665,9 @@ fn serve(db *exec.DB, ip i64, port i64, nworkers i64) i64 {
         let dbp = db as i64
         if (*db).sync == 1 {
             let ft = spawn(fn() i64 { return flusher_entry(dbp) })
+        }
+        if (*db).wal >= 0 and (*db).ckmb > 0 {
+            let ct = spawn(fn() i64 { return checkpointer_entry(dbp) })
         }
         let next = 0
         while true {

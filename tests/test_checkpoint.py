@@ -91,6 +91,94 @@ def load(c):
     c.q('insert other {"x": 1}')
 
 
+def bulk(c, start, k, tag):
+    body = ",".join(json.dumps({"n": start + i, "pad": "x" * 200, "tag": tag}) for i in range(k))
+    r = c.q("insert big [" + body + "]")
+    assert r["ok"], r
+
+
+def wait_for(fn, timeout=10):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            if fn():
+                return True
+        except (OSError, KeyError, ValueError):
+            pass
+        time.sleep(0.1)
+    return False
+
+
+def auto_checkpoint():
+    print("automatic checkpoint")
+    d = tempfile.mkdtemp(prefix="devdb-auto-")
+    rd = os.path.join(d, "replica")
+    lp, rp = ts.PORT, ts.PORT + 1
+    procs = []
+    try:
+        p, c = start(["--data", d, "--checkpoint-mb", "1"])
+        procs.append(p)
+        rep = subprocess.Popen([ts.EXE, "serve", "--port", str(rp), "--replica-of", f"127.0.0.1:{lp}", "--data", rd,
+                                "--checkpoint-mb", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs.append(rep)
+        check("replica connects", wait_for(lambda: ts.Client(rp).q("ping").get("connected")))
+        for k in range(10):
+            bulk(c, k * 1000, 1000, "a")
+        check("checkpoint starts by itself when the WAL passes the limit", wait_for(lambda: c.q("ping")["checkpoints"] >= 1), c.q("ping"))
+        ping = c.q("ping")
+        check("the WAL is small again", ping["wal_mb"] < 1 and os.path.getsize(os.path.join(d, "devdb.wal")) < 1000000, ping)
+        check("one checkpoint file", len(glob.glob(os.path.join(d, "devdb-*.ckpt"))) == 1)
+        before = ping["epoch"]
+        c.q("update big where n < 50 set {\"tag\": \"b\"}")
+        check("epoch stays the same (replicas keep streaming)", c.q("ping")["epoch"] == before)
+        r = ts.Client(rp)
+        check("replica follows across the leader's checkpoint",
+              wait_for(lambda: r.q("count big")["count"] == 10000 and r.q('count big where tag = "b"')["count"] == 50), r.q("count big"))
+        check("replica checkpoints its own WAL too", wait_for(lambda: r.q("ping")["checkpoints"] >= 1), r.q("ping"))
+        r.close()
+        # replica หยุด → leader เขียนน้อยกว่าเกณฑ์ → replica ต่อจากตำแหน่งเดิม
+        rep.kill()
+        rep.wait()
+        c.q('insert big {"n": 99999, "tag": "while-away"}')
+        rep = subprocess.Popen([ts.EXE, "serve", "--port", str(rp), "--replica-of", f"127.0.0.1:{lp}", "--data", rd,
+                                "--checkpoint-mb", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs.append(rep)
+        check("replica restarts from its checkpoint and catches up",
+              wait_for(lambda: ts.Client(rp).q('count big where tag = "while-away"')["count"] == 1
+                       and ts.Client(rp).q("count big")["count"] == 10001))
+        # replica หยุดระหว่างที่ leader ทำ checkpoint → ต้องได้ snapshot และข้อมูลครบ
+        rep.kill()
+        rep.wait()
+        for k in range(6):
+            bulk(c, 20000 + k * 1000, 1000, "c")
+        check("leader checkpoints again", wait_for(lambda: c.q("ping")["checkpoints"] >= 2))
+        rep = subprocess.Popen([ts.EXE, "serve", "--port", str(rp), "--replica-of", f"127.0.0.1:{lp}", "--data", rd,
+                                "--checkpoint-mb", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs.append(rep)
+        check("replica that missed a checkpoint resyncs completely",
+              wait_for(lambda: ts.Client(rp).q("count big")["count"] == 16001, 20))
+        want = answers_big(c)
+        stop(p, c)
+        p, c = start(["--data", d, "--checkpoint-mb", "1"])
+        procs.append(p)
+        check("leader restart: checkpoint + WAL tail", answers_big(c) == want, (answers_big(c), want))
+        c.close()
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def answers_big(c):
+    out = []
+    for q in ["count big", 'count big where tag = "b"', "find big order by n desc limit 3 fields n, tag", "get big [1, 500, 16001]"]:
+        r = c.q(q)
+        r.pop("took_us", None)
+        out.append(r)
+    return out
+
+
 def main():
     for mode in [[], ["--paged", "PAGES"]]:
         d = tempfile.mkdtemp(prefix="devdb-ckpt-")
@@ -139,6 +227,7 @@ def main():
             check("a missing checkpoint stops the server with a clear error", p.returncode != 0 and "checkpoint" in out, out)
         finally:
             shutil.rmtree(d, ignore_errors=True)
+    auto_checkpoint()
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)
 

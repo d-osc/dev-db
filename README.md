@@ -153,8 +153,10 @@ query ที่ต้อง scan ข้อมูลบนดิสก์จะ�
   จึงรับได้ราว 400 ล้านเอกสาร ลองวัดกับข้อมูลจริงด้วย `ping` (`docs`) และหน่วยความจำของ process
 - **หลาย shard ต่อเครื่อง**: query หนึ่งคำสั่งใน shard ใช้ CPU core เดียว การรันหลาย shard บนเครื่องที่มีหลาย core
   (เช่น 1 shard ต่อ 2–4 core) ทำให้ query เดียวใช้ทุก core พร้อมกัน
-- **เริ่มระบบเร็ว**: `compact` เขียน checkpoint แบบ binary (`devdb-<epoch>.ckpt`) หลังจากนั้นตอนเริ่ม server จะโหลด
-  checkpoint ด้วยความเร็วอ่านดิสก์ แล้ว replay เฉพาะคำสั่งหลัง checkpoint ควรสั่ง `compact` เป็นระยะ (เช่นวันละครั้ง)
+- **เริ่มระบบเร็ว**: server เขียน checkpoint แบบ binary (`devdb-<id>.ckpt`) เองทุกครั้งที่ WAL โตเกิน `--checkpoint-mb`
+  (ค่าเริ่มต้น 256 MB, `0` = ปิด) ตอนเริ่ม server จะโหลด checkpoint ด้วยความเร็วอ่านดิสก์ แล้ว replay เฉพาะคำสั่งหลังจากนั้น
+  ระหว่างเขียน checkpoint การอ่านทำงานต่อได้ ส่วนการเขียนจะรอจนเขียนไฟล์เสร็จ (ประมาณขนาดข้อมูล ÷ ความเร็วดิสก์)
+  replica ต่อได้ตามปกติ (epoch ไม่เปลี่ยน) และทำ checkpoint ของตัวเองด้วย `compact` ยังใช้ได้เมื่ออยากล้างข้อมูลที่ถูกลบออกจาก index
 - **ทนเครื่องเสีย**: ให้แต่ละ shard มี replica (`--replica-of`) ของตัวเอง
 
 ผลวัดบนเครื่องเดียว (Windows, 18 cores) ทุก shard รันบนเครื่องเดียวกันจึงแย่งกันใช้ CPU บนเครื่องแยกจะดีกว่านี้:
@@ -273,7 +275,7 @@ throughput ของ filter query คงที่ตั้งแต่ 16 ถึ
 python tests\run_all.py     # รันทุกชุด
 ```
 
-ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 339 เคส) และผ่านครบทั้งบน Windows และ Linux:
+ทุกชุดทดสอบผ่าน network จริงกับ `bin/devdb` (รวม 350 เคส) และผ่านครบทั้งบน Windows และ Linux:
 
 | ไฟล์ | เคส | ครอบคลุม |
 | --- | ---: | --- |
@@ -286,7 +288,7 @@ python tests\run_all.py     # รันทุกชุด
 | `test_replication.py` | 20 | snapshot, stream แบบ realtime, transaction, watch บน replica, ต่อจากตำแหน่งเดิม, replica ที่มี `--data` |
 | `test_tls.py` | 12 | TLS ของ line protocol, HTTPS, SSE, shell, MCP, load, replica และ client Python |
 | `test_paged.py` | 16 | `--paged` ได้ผลเท่ากับแบบ RAM, drop คืนพื้นที่, กู้จาก WAL, ลบไฟล์เมื่อปิด |
-| `test_checkpoint.py` | 42 | compact → restart ได้คำตอบเหมือนเดิมทุกคำสั่ง (ทั้งแบบ RAM และ `--paged`), checkpoint + WAL ส่วนท้าย, checkpoint หาย |
+| `test_checkpoint.py` | 53 | compact → restart ได้คำตอบเหมือนเดิม (RAM และ `--paged`), checkpoint หาย, checkpoint อัตโนมัติ, replica ต่อข้าม checkpoint ของ leader |
 | `test_router.py` | 54 | router 3 shard เทียบกับเครื่องเดียว: find/count/search/stats/aggregate/SQL, id, upsert, watch, auth, shard ล่ม, เพิ่ม shard |
 | `test_mcp.py` | 10 | MCP protocol แบบเดียวกับที่ agent ใช้ |
 
@@ -319,7 +321,7 @@ python tests\run_all.py     # รันทุกชุด
 ## ข้อจำกัด
 
 - Linux ต้องใช้ glibc (ใช้ layout ของ `pthread_rwlock_t` ของ glibc) ยังไม่รองรับ musl (Alpine) และ macOS
-- ตอนเริ่มระบบต้อง replay คำสั่งทั้งหมดหลัง `compact` ครั้งล่าสุด ถ้าไม่เคยสั่ง `compact` เลยจะใช้เวลานานเมื่อข้อมูลมาก
+- ระหว่าง checkpoint อัตโนมัติ การเขียนหยุดรอจนเขียนไฟล์เสร็จ (shard ที่ใหญ่มากควรใช้ดิสก์เร็ว หรือเพิ่ม `--checkpoint-mb` ให้ทำนานครั้งขึ้น)
 - `--paged` ทำให้ข้อมูลใหญ่กว่า RAM ได้ แต่ query ที่ต้อง scan ข้อมูลที่ไม่อยู่ใน RAM จะช้าตามความเร็วดิสก์
 - transaction ไม่มี isolation ระดับ snapshot: อ่านเห็นข้อมูลที่ commit แล้วรวมกับคิวของตัวเอง แต่ไม่ได้กันการเขียนของ client อื่นระหว่างทาง
 - join ทำงานในเครื่องเดียว (ผ่าน router ใช้ไม่ได้) และฝั่ง "หลายเอกสาร" คืนได้สูงสุด 100 เอกสารต่อแถว

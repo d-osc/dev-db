@@ -20,7 +20,9 @@ use conn
 use help
 use sql
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64 }
+// wbase = lsn ที่ต้นไฟล์ WAL ปัจจุบัน · wbytes = ไบต์ที่เขียนลง WAL หลัง checkpoint ล่าสุด
+// ckmb = ทำ checkpoint อัตโนมัติเมื่อ wbytes เกินกี่ MB (0 = ปิด) · ckid = checkpoint ที่ WAL ปัจจุบันอ้างถึง · cks = จำนวนครั้งที่ทำอัตโนมัติ
 // rt = router (devdb router) — server ส่งคำสั่งไปที่ router.run แทน exec.run
 // epoch: เลขประจำไฟล์ WAL (เปลี่ยนเมื่อ compact) · lsn: จำนวน record ใน WAL ของ epoch นี้
 // บน replica ทั้งสองค่าคือตำแหน่งใน log ของ leader ที่ใช้แล้ว
@@ -29,8 +31,8 @@ struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; 
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(232) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0)
+        let d = sys.alloc(272) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0)
         return d
     }
 }
@@ -241,6 +243,7 @@ fn log_entry(db *DB, p *u8, n i64, flatten bool) {
         (*db).lsn += 1
         if (*db).wal >= 0 {
             sys.fwrite_all((*db).wal as i32, line, n + 1)
+            (*db).wbytes += n + 1
             (*db).dirty = 1
             (*db).writes += 1
             if (*db).sync == 2 {
@@ -310,6 +313,10 @@ fn wal_reset(db *DB) {
         let main = path(db, "")
         (*db).wal = sys.fopen_write(main) as i64
         sys.release(main)
+        // WAL ใหม่ไม่อ้าง checkpoint เดิมแล้ว
+        drop_ckpt(db, (*db).ckid)
+        (*db).ckid = 0
+        (*db).wbytes = 0
         sys.wunlock((*db).walk)
     }
 }
@@ -350,10 +357,22 @@ fn ckpt_path(db *DB, epoch i64) *buf.Buf {
     }
 }
 
-// โหลด checkpoint ของ epoch ปัจจุบันเข้า catalog (บรรทัด "#ckpt" ใน WAL)
-fn ckpt_open(db *DB) {
+fn drop_ckpt(db *DB, id i64) {
     unsafe {
-        let pb = ckpt_path(db, (*db).epoch)
+        if id == 0 { return }
+        let b = ckpt_path(db, id)
+        let z = sys.cstr(buf.ptr(b), buf.len(b))
+        sys.unlink(z)
+        sys.release(z)
+        buf.free(b)
+    }
+}
+
+// โหลด checkpoint id เข้า catalog (บรรทัด "#ckpt <id>" ใน WAL)
+fn ckpt_open(db *DB, id i64) {
+    unsafe {
+        (*db).ckid = id
+        let pb = ckpt_path(db, id)
         let pz = sys.cstr(buf.ptr(pb), buf.len(pb))
         let colls = vec.new64(8)
         let err = buf.make(64)
@@ -428,9 +447,11 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                             let a: i64 = 0
                             let b: i64 = 0
                             if len > 6 and sys.eq_bytes(data + s, 6, sys.sptr("#epoch"), 6) {
+                                // "#epoch E" หรือ "#epoch E L" (checkpoint อัตโนมัติ: log เริ่มที่ตำแหน่ง L)
                                 mark_nums(data + s, len, 6, &a, &b)
                                 (*db).epoch = a
-                                (*db).lsn = 0
+                                (*db).lsn = b
+                                (*db).wbase = b
                             }
                             if len > 5 and sys.eq_bytes(data + s, 5, sys.sptr("#repl"), 5) {
                                 mark_nums(data + s, len, 5, &a, &b)
@@ -438,7 +459,11 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                                 (*db).lsn = b
                             }
                             // "#ckpt": สถานะก่อนบรรทัดนี้อยู่ใน devdb-<epoch>.ckpt
-                            if len == 5 and sys.eq_bytes(data + s, 5, sys.sptr("#ckpt"), 5) { ckpt_open(db) }
+                            if len >= 5 and sys.eq_bytes(data + s, 5, sys.sptr("#ckpt"), 5) {
+                                mark_nums(data + s, len, 5, &a, &b)
+                                if a == 0 { a = (*db).epoch }
+                                ckpt_open(db, a)
+                            }
                         } else if len == 5 and sys.eq_bytes(data + s, 5, sys.sptr("begin"), 5) {
                             txstart = s
                             vec.clear64(txlines)
@@ -476,6 +501,7 @@ fn wal_open(db *DB, dir *u8, dirn i64) i64 {
                 sys.truncate(main, s)
                 (*db).torn = got - s
             }
+            (*db).wbytes = s
         }
         let fresh = not file_exists(main)
         (*db).wal = sys.fopen_append(main) as i64
@@ -2427,6 +2453,86 @@ fn cmd_backup(db *DB, cmd *query.Cmd, out *buf.Buf) {
 }
 
 // compact: สร้าง index ใหม่ และเขียน WAL ใหม่เป็น snapshot ของข้อมูลปัจจุบัน
+// ---------- checkpoint อัตโนมัติ ----------
+//
+// เมื่อ WAL หลัง checkpoint ล่าสุดเกิน --checkpoint-mb: เขียน checkpoint ใหม่แล้วเริ่ม WAL ใหม่
+// ต่างจาก compact: epoch และตำแหน่งใน log คงเดิม ("#epoch E L" / "#repl E L") replica จึงต่อได้ตามปกติ
+// และถือแค่ read lock ของทุก collection (การอ่านทำงานต่อได้ ส่วนการเขียนรอจนเขียนไฟล์เสร็จ)
+
+fn checkpoint_due(db *DB) bool {
+    unsafe {
+        if (*db).wal < 0 or (*db).ckmb <= 0 { return false }
+        sys.rlock((*db).walk)
+        let due = (*db).wbytes >= (*db).ckmb * 1048576
+        sys.runlock((*db).walk)
+        return due
+    }
+}
+
+fn checkpoint(db *DB) bool {
+    unsafe {
+        if (*db).wal < 0 { return false }
+        sys.rlock((*db).lock)
+        let nc = vec.len64((*db).colls)
+        for i in 0..nc { sys.rlock((*(vec.get64((*db).colls, i) as *store.Coll)).lock) }
+        sys.wlock((*db).walk)
+        let id = sys.unix_time() * 1000 + (sys.now_us() % 1000)
+        if id <= (*db).ckid { id = (*db).ckid + 1 }
+        let cb = ckpt_path(db, id)
+        let ok = ckpt.write(buf.ptr(cb), buf.len(cb), (*db).colls, nc)
+        buf.free(cb)
+        if ok {
+            let tmp = path(db, ".tmp")
+            let main = path(db, "")
+            let old = path(db, ".old")
+            let fd = sys.fopen_write(tmp)
+            let eb = buf.make(64)
+            if (*db).replica != 0 { mark_line(eb, "repl", (*db).epoch, (*db).lsn) } else { mark_line(eb, "epoch", (*db).epoch, (*db).lsn) }
+            buf.text(eb, "\n#ckpt ")
+            buf.num(eb, id)
+            buf.byte(eb, 10)
+            ok = fd >= (0 as i32) and sys.fwrite_all(fd, buf.ptr(eb), buf.len(eb))
+            buf.free(eb)
+            if fd >= (0 as i32) {
+                sys.fsync(fd)
+                sys.fclose(fd)
+            }
+            if ok {
+                sys.fclose((*db).wal as i32)
+                sys.rename(main, old)
+                sys.rename(tmp, main)
+                sys.unlink(old)
+                (*db).wal = sys.fopen_append(main) as i64
+                drop_ckpt(db, (*db).ckid)
+                (*db).ckid = id
+                (*db).wbase = (*db).lsn
+                (*db).wbytes = 0
+                (*db).writes = 0
+                (*db).dirty = 0
+                (*db).cks += 1
+            } else {
+                sys.unlink(tmp)
+                drop_ckpt(db, id)
+            }
+            sys.release(tmp)
+            sys.release(main)
+            sys.release(old)
+        }
+        if not ok {
+            // เขียนไม่ได้ (เช่นดิสก์เต็ม): ลองใหม่เมื่อ WAL โตอีกครึ่งหนึ่งของเกณฑ์
+            (*db).wbytes = (*db).wbytes - (*db).ckmb * 524288
+        }
+        sys.wunlock((*db).walk)
+        let j = nc - 1
+        while j >= 0 {
+            sys.runlock((*(vec.get64((*db).colls, j) as *store.Coll)).lock)
+            j -= 1
+        }
+        sys.runlock((*db).lock)
+        return ok
+    }
+}
+
 fn cmd_compact(db *DB, out *buf.Buf) {
     unsafe {
         sys.rlock((*db).lock)
@@ -2459,7 +2565,9 @@ fn cmd_compact(db *DB, out *buf.Buf) {
             let lines: i64 = 0
             if use_ckpt {
                 // 2) WAL ใหม่เริ่มจาก checkpoint: มีแค่ marker แล้วต่อด้วยคำสั่งใหม่
-                buf.text(eb, "#ckpt\n")
+                buf.text(eb, "#ckpt ")
+                buf.num(eb, epoch)
+                buf.byte(eb, 10)
                 sys.fwrite_all(fd, buf.ptr(eb), buf.len(eb))
                 for i in 0..nc {
                     let c = vec.get64((*db).colls, i) as *store.Coll
@@ -2479,12 +2587,11 @@ fn cmd_compact(db *DB, out *buf.Buf) {
             sys.rename(main, old)
             sys.rename(tmp, main)
             sys.unlink(old)
-            // 3) WAL ใหม่อยู่ที่แล้ว: checkpoint ของ epoch ก่อนหน้าไม่ถูกใช้อีก
-            let ob = ckpt_path(db, old_epoch)
-            let oz = sys.cstr(buf.ptr(ob), buf.len(ob))
-            sys.unlink(oz)
-            sys.release(oz)
-            buf.free(ob)
+            // 3) WAL ใหม่อยู่ที่แล้ว: checkpoint ก่อนหน้าไม่ถูกใช้อีก
+            if old_epoch != epoch { drop_ckpt(db, (*db).ckid) }
+            if use_ckpt { (*db).ckid = epoch } else { (*db).ckid = 0 }
+            (*db).wbase = 0
+            (*db).wbytes = 0
             (*db).wal = sys.fopen_append(main) as i64
             (*db).writes = 0
             (*db).dirty = 0
@@ -2991,7 +3098,7 @@ fn cmd_replicate(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
         let hello = buf.make(128)
         // ---- ต่อจากตำแหน่งเดิม: ส่ง record ใน WAL ตั้งแต่ตำแหน่ง want_l ----
         sys.wlock((*db).walk)
-        if (*db).wal >= 0 and want_e == (*db).epoch and want_l >= 0 and want_l <= (*db).lsn {
+        if (*db).wal >= 0 and want_e == (*db).epoch and want_l >= (*db).wbase and want_l <= (*db).lsn {
             let main = path(db, "")
             let fd = sys.fopen_read(main)
             sys.release(main)
@@ -3006,7 +3113,8 @@ fn cmd_replicate(db *DB, cn *conn.Conn, cmd *query.Cmd, out *buf.Buf) {
                 }
                 sys.fclose(fd)
                 // หาไบต์เริ่มของ record ลำดับที่ want_l (ข้าม comment, ก้อน transaction = 1 record)
-                let rec = 0
+                // record แรกของไฟล์ = ตำแหน่ง wbase (ก่อนหน้านั้นอยู่ใน checkpoint)
+                let rec = (*db).wbase
                 let s0 = 0
                 let from = got
                 let intx = false
@@ -3118,6 +3226,14 @@ fn cmd_ping(db *DB, out *buf.Buf) {
         sys.runlock((*db).lock)
         buf.text(out, ",\"docs\":")
         buf.num(out, docs)
+        if (*db).wal >= 0 {
+            sys.rlock((*db).walk)
+            buf.text(out, ",\"wal_mb\":")
+            buf.num(out, (*db).wbytes / 1048576)
+            buf.text(out, ",\"checkpoints\":")
+            buf.num(out, (*db).cks)
+            sys.runlock((*db).walk)
+        }
         if (*db).pg != null {
             buf.text(out, ",\"paged_mb\":")
             buf.num(out, page.bytes((*db).pg) / 1048576)

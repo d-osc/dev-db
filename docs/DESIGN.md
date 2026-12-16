@@ -126,6 +126,11 @@ float ล้วน อ่าน `tag` + `fval`, ส่วนคอลัมน�
   ที่คู่กันอยู่เสมอ ตอนเริ่มระบบ บรรทัด `#ckpt` โหลด checkpoint ของ epoch นั้น (posting list ของค่าและ sorted index
   สร้างจากคอลัมน์) แล้ว replay ส่วนท้าย ถ้าเขียน checkpoint ไม่ได้ (เช่นดิสก์เต็ม) จะใช้ snapshot แบบคำสั่ง
   `_put` ใน WAL เหมือนเดิม ส่วน backup และ snapshot ที่ส่งให้ replica ยังเป็นคำสั่ง DQL ที่อ่านได้
+- **checkpoint อัตโนมัติ**: thread ตรวจทุกวินาที เมื่อ WAL หลัง checkpoint ล่าสุดเกิน `--checkpoint-mb` (ค่าเริ่มต้น 256)
+  จะถือ read lock ของทุก collection (ผู้อ่านทำงานต่อ ผู้เขียนรอ) เขียน `devdb-<id>.ckpt` แล้วเริ่ม WAL ใหม่ด้วย
+  `#epoch E L` (replica ใช้ `#repl E L`) + `#ckpt <id>` ต่างจาก compact ตรงที่ epoch และตำแหน่งใน log คงเดิม และไม่สร้าง
+  index ใหม่ leader จำ `wbase` (ตำแหน่ง log ที่ต้นไฟล์ WAL) replica ที่ต่อด้วยตำแหน่ง ≥ `wbase` จึงได้เฉพาะส่วนที่ขาด
+  ส่วนตำแหน่งที่เก่ากว่า (อยู่ใน checkpoint แล้ว) จะได้ snapshot ทั้งหมด
 
 ## 3. ใช้ง่ายสำหรับคนและ AI agent
 
@@ -234,7 +239,7 @@ thread ของ router ถาม `ping` ทุก shard ทุก 2 วิน�
 | --- | --- |
 | macOS / musl | เพิ่ม `src/platform/<os>/sys.dev` (kqueue หรือ poll, layout ของ rwlock ต่างจาก glibc) |
 | epoll | Linux ใช้ `poll` ตอนนี้ ซึ่งเป็น O(จำนวน connection) ต่อรอบ เปลี่ยนเป็น epoll เมื่อมีหลักหมื่น connection |
-| checkpoint อัตโนมัติ | ตอนนี้ต้องสั่ง `compact` เอง ควรทำเองเมื่อ WAL หลัง checkpoint ใหญ่เกินกำหนด |
+| checkpoint ไม่หยุดการเขียน | ตอนนี้การเขียนรอระหว่างเขียน checkpoint ถ้าทำ copy-on-write ต่อ page การเขียนจะไม่ต้องรอ |
 | rebalance shard | ย้ายเอกสารเก่าไป shard ใหม่ (ต้องแยก id ออกจากตำแหน่งแถวก่อน เพราะ id ใน shard = ลำดับแถว) |
 | query ขนานภายใน shard | ตอนนี้แต่ละ query ใช้ core เดียว ใช้หลาย shard ต่อเครื่องแทนได้ |
 | IOCP | WSAPoll เป็น O(จำนวน connection) ต่อรอบ เมื่อมีหลักหมื่น connection ต่อ worker ควรเปลี่ยนเป็น IOCP |

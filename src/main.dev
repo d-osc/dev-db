@@ -117,6 +117,7 @@ fn usage() {
         sys.out("usage:\n")
         sys.out("  devdb serve  [--port 7070] [--host 127.0.0.1] [--data ./data] [--workers 8]\n")
         sys.out("               [--paged DIR]  keep large column arrays in memory-mapped files in DIR so data can exceed RAM\n")
+        sys.out("               [--checkpoint-mb 256]  write a checkpoint when the WAL grows by this much (0 = only on compact)\n")
         sys.out("               [--sync interval|always|off] [--memory] [--token T] [--read-token R]\n")
         sys.out("               [--replica-of host:port] [--leader-token T]   read-only replica\n")
         sys.out("               [--tls-cert cert.pem --tls-key key.pem]  (Windows: --tls-pfx file.pfx --tls-pass pw)\n")
@@ -143,6 +144,8 @@ fn cmd_serve(o *Opts) i32 {
         let db = exec.db_make()
         let pgi = opt(o, "--paged")
         if pgi >= 0 { (*db).pg = page.make(arg_ptr(o, pgi), arg_len(o, pgi)) }
+        // checkpoint อัตโนมัติเมื่อ WAL หลัง checkpoint ล่าสุดเกิน N MB (0 = ปิด)
+        (*db).ckmb = opt_int(o, "--checkpoint-mb", 256)
         let si = opt(o, "--sync")
         if si >= 0 {
             if arg_eq(o, si, "always") { (*db).sync = 2 }
