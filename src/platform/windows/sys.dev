@@ -227,6 +227,8 @@ fn fread(fd i32, p *u8, n i64) i64 {
 
 fn fclose(fd i32) { unsafe { sys_close(fd) } }
 fn fsync(fd i32) bool { unsafe { return sys_commit(fd) == (0 as i32) } }
+fn seek_abs(f i32, off i64) bool { unsafe { return sys_lseek(f, off, 0 as i32) == off } }
+
 fn fsize(fd i32) i64 {
     unsafe {
         let end = sys_lseek(fd, 0, 2 as i32)
@@ -338,6 +340,30 @@ fn tcp_listen(ip i64, port i64) u64 {
         }
         release(a)
         release(one)
+        return s
+    }
+}
+
+// แต่ละ peer ใช้ thread ของตนเอง จำกัดเวลาต่อ connect ด้วย poll
+fn peer_connect(ip i64, port i64, wait_ms i64) u64 {
+    unsafe {
+        let s = socket(2 as i32, 1 as i32, 6 as i32)
+        if s == INVALID() { return s }
+        nonblock(s)
+        let a = sockaddr(ip, port)
+        let r = connect(s, a, 16 as i32)
+        release(a)
+        if r != (0 as i32) {
+            let fds = zalloc(pfd_size())
+            pfd_set(fds, 0, s, true)
+            let ready = poll(fds, 1, wait_ms) > 0
+            release(fds)
+            if not ready {
+                sock_close(s)
+                return INVALID()
+            }
+        }
+        nodelay(s)
         return s
     }
 }

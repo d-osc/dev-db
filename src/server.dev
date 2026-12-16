@@ -16,6 +16,7 @@ use router
 use help
 use ui
 use monitor
+use raft
 
 struct Worker { id i64; wake u64; port i64; lock *u8; inbox *vec.V64; conns *vec.V64; fds *u8; fdcap i64; db *exec.DB; resp *buf.Buf; sender u64; mon *monitor.Monitor }
 
@@ -28,7 +29,13 @@ fn dispatch(w *Worker, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
         let start = sys.now_us()
         let offset = buf.len(out)
         let ok = false
-        if (*db).rt != 0 { ok = router.run((*db).rt as *router.Router, db, c, p, n, out) } else { ok = exec.run(db, c, p, n, out) }
+        if (*db).rt != 0 {
+            ok = router.run((*db).rt as *router.Router, db, c, p, n, out)
+        } else if (*db).raft != 0 {
+            ok = raft.run((*db).raft as *raft.Node, c, p, n, out)
+        } else {
+            ok = exec.run(db, c, p, n, out)
+        }
         monitor.record((*w).mon, (*w).id, p, n, ok, sys.now_us() - start, buf.len(out) - offset)
         return ok
     }

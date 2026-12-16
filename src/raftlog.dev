@@ -1,0 +1,140 @@
+// Raft ใช้ journal แยกจาก WAL ปกติ เพราะ log อาจมีส่วนท้ายที่ยังไม่ commit
+// เก็บตำแหน่งบนดิสก์และ term ใน RAM ไม่เก็บสำเนาข้อมูลทุกแถวซ้ำใน RAM
+use "os/sys"
+use buf
+use vec
+use hash
+
+struct Log { fd i64; reader i64; pos i64; term i64; vote i64; committed i64; terms *vec.V64; offsets *vec.V64 }
+
+fn max_payload() i64 { return 67108864 }
+fn last(l *Log) i64 { unsafe { return vec.len64((*l).terms) - 1 } }
+fn term_at(l *Log, i i64) i64 { unsafe { return vec.get64((*l).terms, i) } }
+
+fn filename(dir *u8, n i64, suffix str) *u8 {
+    unsafe {
+        let b = buf.make(n + 32)
+        buf.bytes(b, dir, n)
+        buf.text(b, suffix)
+        let z = sys.cstr(buf.ptr(b), buf.len(b))
+        buf.free(b)
+        return z
+    }
+}
+
+fn read_all(fd i32, p *u8, n i64) {
+    unsafe {
+        let i = 0
+        while i < n {
+            let got = sys.fread(fd, p + i, n - i)
+            if got <= 0 { sys.die("devdb: cannot read Raft journal") }
+            i += got
+        }
+    }
+}
+
+// header: magic, kind, term, vote/index, length, body hash, header hash
+fn header(fd i32, h *i64) {
+    unsafe {
+        read_all(fd, h as *u8, 56)
+        if h[0] != 1146242611 or h[6] != hash.of32(h as *u8, 48) or h[4] < 0 or h[4] > max_payload() {
+            sys.die("devdb: damaged or incompatible Raft journal header")
+        }
+    }
+}
+
+fn body(fd i32, h *i64, b *buf.Buf) {
+    unsafe {
+        buf.clear(b)
+        buf.reserve(b, h[4])
+        read_all(fd, buf.ptr(b), h[4])
+        (*b).len = h[4]
+        if h[5] != hash.of32(buf.ptr(b), h[4]) { sys.die("devdb: damaged Raft journal entry") }
+    }
+}
+
+fn fetch(l *Log, i i64, b *buf.Buf) {
+    unsafe {
+        let fd = (*l).reader as i32
+        if not sys.seek_abs(fd, vec.get64((*l).offsets, i)) { sys.die("devdb: cannot seek Raft journal") }
+        let h: [i64; 7] = [0,0,0,0,0,0,0]
+        header(fd, &h[0])
+        if h[1] != 2 or h[2] != term_at(l, i) or h[3] != i { sys.die("devdb: Raft journal mismatch") }
+        body(fd, &h[0], b)
+    }
+}
+
+// 1 = term/vote, 2 = append (ตัด suffix ที่ขัดกันด้วย index), 3 = commit
+fn install(l *Log, kind i64, term i64, x i64) {
+    unsafe {
+        if kind == 1 {
+            if term < (*l).term or (term == (*l).term and (*l).vote != 0 and x != (*l).vote) { sys.die("devdb: invalid Raft vote") }
+            (*l).term = term
+            (*l).vote = x
+        } else if kind == 2 {
+            if x <= (*l).committed or x > last(l) + 1 or term > (*l).term or term < term_at(l, x - 1) {
+                sys.die("devdb: invalid Raft log order")
+            }
+            (*(*l).terms).len = x
+            (*(*l).offsets).len = x
+            vec.push64((*l).terms, term)
+            vec.push64((*l).offsets, (*l).pos)
+        } else if kind == 3 {
+            if x < (*l).committed or x > last(l) { sys.die("devdb: invalid Raft commit position") }
+            (*l).committed = x
+        } else { sys.die("devdb: invalid Raft record type") }
+    }
+}
+
+fn save(l *Log, kind i64, term i64, x i64, p *u8, n i64) {
+    unsafe {
+        let h: [i64; 7] = [1146242611, kind, term, x, n, hash.of32(p, n), 0]
+        h[6] = hash.of32((&h[0]) as *u8, 48)
+        let fd = (*l).fd as i32
+        if not sys.fwrite_all(fd, (&h[0]) as *u8, 56) or not sys.fwrite_all(fd, p, n) or not sys.fsync(fd) {
+            sys.die("devdb: Raft journal write or sync failed")
+        }
+        if kind != 0 { install(l, kind, term, x) }
+        (*l).pos += 56 + n
+    }
+}
+
+fn open(dir *u8, dn i64, id i64, peers *u8, pn i64) *Log {
+    unsafe {
+        let l = sys.alloc(64) as *Log
+        *l = Log(-1, -1, 0, 0, 0, 0, vec.new64(16), vec.new64(16))
+        vec.push64((*l).terms, 0)
+        vec.push64((*l).offsets, 0)
+        let path = filename(dir, dn, "/devdb.raft")
+        let fd = sys.fopen_read(path)
+        if fd >= (0 as i32) {
+            let size = sys.fsize(fd)
+            let b = buf.make(256)
+            let h: [i64; 7] = [0,0,0,0,0,0,0]
+            while (*l).pos + 56 <= size {
+                header(fd, &h[0])
+                if (*l).pos + 56 + h[4] > size { break }
+                body(fd, &h[0], b)
+                if (*l).pos == 0 {
+                    if h[1] != 0 or h[3] != id or not sys.eq_bytes(peers, pn, buf.ptr(b), buf.len(b)) {
+                        sys.die("devdb: Raft identity or peer list differs from this data directory")
+                    }
+                } else {
+                    install(l, h[1], h[2], h[3])
+                }
+                (*l).pos += 56 + h[4]
+            }
+            buf.free(b)
+            sys.fclose(fd)
+            if (*l).pos == 0 { sys.die("devdb: incomplete Raft identity record") }
+            if (*l).pos < size and not sys.truncate(path, (*l).pos) { sys.die("devdb: cannot remove torn Raft tail") }
+        }
+        (*l).fd = sys.fopen_append(path) as i64
+        if (*l).fd < 0 { sys.die("devdb: cannot open Raft journal") }
+        if (*l).pos == 0 { save(l, 0, 0, id, peers, pn) }
+        (*l).reader = sys.fopen_read(path) as i64
+        if (*l).reader < 0 { sys.die("devdb: cannot reopen Raft journal") }
+        sys.release(path)
+        return l
+    }
+}

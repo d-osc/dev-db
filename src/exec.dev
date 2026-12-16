@@ -22,7 +22,7 @@ use conn
 use help
 use sql
 
-struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64; cklk *u8; ckpause i64; qpool i64; repair i64; check i64; qtimeout i64; maxrows i64; maxres i64; walver i64; ckver i64; diskrole i64; synclk *u8 }
+struct DB { lock *u8; colls *vec.V64; names *strmap.SMap; wal i64; walk *u8; dirty i64; sync i64; logging i64; next_sub i64; sublock *u8; dir *u8; dirn i64; writes i64; torn i64; tok *u8; tokn i64; rtok *u8; rtokn i64; replicas *vec.V64; replica i64; rup i64; rapplied i64; leader *u8; leadern i64; epoch i64; lsn i64; tls i64; pg *page.Pager; rt i64; wbase i64; wbytes i64; ckmb i64; ckid i64; cks i64; cklk *u8; ckpause i64; qpool i64; repair i64; check i64; qtimeout i64; maxrows i64; maxres i64; walver i64; ckver i64; diskrole i64; synclk *u8; raft i64 }
 // qtimeout = ms ต่อ query อ่าน (0 = ไม่จำกัด) · maxrows = limit สูงสุดต่อ query · maxres = ขนาดคำตอบสูงสุด (ไบต์)
 // repair = ตัด WAL ที่ checksum ผิดทิ้ง (--repair) · check = devdb check: อ่านอย่างเดียว ไม่แก้ไฟล์
 // qpool = pool ของ thread สำหรับ scan แบบขนาน (engine.pool_start) 0 = ปิด
@@ -39,8 +39,8 @@ struct Sub { id i64; cn *conn.Conn; coll *store.Coll; cmd *query.Cmd; text *u8; 
 
 fn db_make() *DB {
     unsafe {
-        let d = sys.alloc(368) as *DB
-        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0, sys.lock_new(), 0, 0, 0, 0, 30000, 100000, 268435456, 0, 0, 0, sys.lock_new())
+        let d = sys.alloc(376) as *DB
+        *d = DB(sys.lock_new(), vec.new64(8), strmap.make(), -1, sys.lock_new(), 0, 1, 1, 1, sys.lock_new(), null, 0, 0, 0, null, 0, null, 0, vec.new64(2), 0, 0, 0, null, 0, 0, 0, 0, null, 0, 0, 0, 256, 0, 0, sys.lock_new(), 0, 0, 0, 0, 30000, 100000, 268435456, 0, 0, 0, sys.lock_new(), 0)
         return d
     }
 }
