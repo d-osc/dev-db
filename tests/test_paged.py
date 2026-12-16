@@ -29,7 +29,8 @@ def check(name, cond, detail=""):
 
 def start(args):
     p = subprocess.Popen([ts.EXE, "serve", "--port", str(ts.PORT), *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(100):
+    # replaying a multi-megabyte WAL into page files can take several seconds, longer under emulation
+    for _ in range(600):
         try:
             c = ts.Client(ts.PORT)
             c.q("ping")

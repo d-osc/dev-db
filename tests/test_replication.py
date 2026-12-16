@@ -50,7 +50,11 @@ def replica_log():
 def wait_for(fn, timeout=5.0):
     end = time.time() + timeout
     while time.time() < end:
-        v = fn()
+        try:
+            v = fn()
+        except (KeyError, IndexError, TypeError):
+            # an error reply (for example an incomplete replica snapshot) is only "not ready" yet
+            v = None
         if v:
             return v
         time.sleep(0.05)
