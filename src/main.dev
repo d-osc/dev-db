@@ -127,6 +127,7 @@ fn usage() {
         sys.out("               [--query-threads 4]   extra threads that split one large scan (0 = one thread per query)\n")
         sys.out("               [--repair]  start even if the WAL is damaged, dropping the log from the damaged line on\n")
         sys.out("               [--query-timeout-ms 30000] [--max-rows 100000] [--max-result-mb 256]  limits per read query (0 = none)\n")
+        sys.out("               [--query-memory-mb N] [--max-memory-mb N]   read workspace and total DevDB heap (0 = unlimited)\n")
         sys.out("               [--log-json] [--slow-query-ms 1000]   errors and slow queries to stderr; GET /metrics\n")
         sys.out("               [--sync interval|always|off] [--memory] [--token T] [--read-token R]\n")
         sys.out("               [--replica-of host:port] [--leader-token T]   read-only replica\n")
@@ -206,6 +207,15 @@ fn start_raft(o *Opts, db *exec.DB, port i64) {
     }
 }
 
+fn memory_bytes(o *Opts, key str) i64 {
+    unsafe {
+        if not flag(o, key) { return 0 }
+        let mb = opt_int(o, key, -1)
+        if mb < 0 or mb > 8796093022207 { sys.die("devdb: memory limits require a nonnegative integer in MiB") }
+        return mb * 1048576
+    }
+}
+
 fn cmd_serve(o *Opts) i32 {
     unsafe {
         let port = opt_int(o, "--port", 7070)
@@ -213,7 +223,12 @@ fn cmd_serve(o *Opts) i32 {
         let workers = opt_int(o, "--workers", 8)
         if workers < 1 { workers = 1 }
         if workers > 256 { workers = 256 }
+        let qmem = memory_bytes(o, "--query-memory-mb")
+        let total = memory_bytes(o, "--max-memory-mb")
+        if qmem > 0 and arg_eq(o, 1, "router") { sys.die("devdb: configure --query-memory-mb on each shard") }
+        exec.dbmem_setup(total, qmem)
         let db = exec.db_make()
+        (*db).qmemory = qmem
         let pgi = opt(o, "--paged")
         if pgi >= 0 { (*db).pg = page.make(arg_ptr(o, pgi), arg_len(o, pgi)) }
         // checkpoint อัตโนมัติเมื่อ WAL หลัง checkpoint ล่าสุดเกิน N MB (0 = ปิด)
@@ -222,7 +237,7 @@ fn cmd_serve(o *Opts) i32 {
         (*db).maxrows = opt_int(o, "--max-rows", 100000)
         (*db).maxres = opt_int(o, "--max-result-mb", 256) * 1048576
         // thread ที่ช่วยรัน scan ขนาดใหญ่ของ query เดียวพร้อมกัน (0 = ปิด)
-        if not arg_eq(o, 1, "router") { (*db).qpool = exec.pool_start(opt_int(o, "--query-threads", 4)) }
+        if not arg_eq(o, 1, "router") and not exec.limits_on(db) { (*db).qpool = exec.pool_start(opt_int(o, "--query-threads", 4)) }
         let si = opt(o, "--sync")
         if si >= 0 {
             if arg_eq(o, si, "always") { (*db).sync = 2 }

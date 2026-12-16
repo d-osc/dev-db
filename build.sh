@@ -9,6 +9,8 @@ cd "$(dirname "$0")"
 mkdir -p bin
 
 flags=(
+  --link src/platform/memory.c
+  --link src/platform/linux/clock.c
   --module-dir os=src/platform/linux
   # pthread.h ประกาศ pthread_rwlock_* ด้วย type ที่ DevLang สร้างให้ตรงไม่ได้ (pthread_rwlock_t *)
   # ระดับ POSIX 1995 ทำให้ header ไม่ประกาศฟังก์ชันเหล่านี้ แล้ว sys.dev ประกาศเองด้วย *void

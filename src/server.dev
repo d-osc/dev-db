@@ -410,6 +410,18 @@ fn http_request(w *Worker, c *conn.Conn, p *u8, hlen i64, body *u8, blen i64) {
                 monitor.render((*w).mon, (*w).db, body_out)
                 respond(c, "200 OK", "text/plain; version=0.0.4; charset=utf-8", body_out, keep)
             }
+        } else if pathlen == 6 and starts(path, pathlen, "/ready") {
+            let db = (*w).db
+            let ready = (*db).replica == 0
+            if (*db).raft != 0 { ready = raft.submit((*db).raft as *raft.Node, null as *buf.Buf, body_out) }
+            buf.clear(body_out)
+            if ready {
+                buf.text(body_out, "{\"ok\":true}")
+                respond(c, "200 OK", "application/json", body_out, keep)
+            } else {
+                buf.text(body_out, "{\"ok\":false}")
+                respond(c, "503 Service Unavailable", "application/json", body_out, keep)
+            }
         } else if pathlen == 7 and starts(path, pathlen, "/health") {
             buf.text(body_out, "{\"ok\":true,\"status\":\"up\"}")
             respond(c, "200 OK", "application/json", body_out, keep)
@@ -537,6 +549,13 @@ fn read_conn(c *conn.Conn) {
             wire = buf.make(4096)
         }
         while true {
+            // การจอง input buffer มาก่อน parser กันพื้นที่สำหรับตอบ error และ worker อื่น
+            let cap = exec.dbmem_limit()
+            if cap > 0 and buf.len(ib) + 65536 > (cap - exec.dbmem_used()) / 3 {
+                exec.dbmem_reject()
+                (*c).closing = 1
+                break
+            }
             let r = 0
             if (*c).tls != 0 {
                 r = sys.sock_recv((*c).sock, tmp, 65536)
@@ -696,6 +715,11 @@ fn serve(db *exec.DB, ip i64, port i64, nworkers i64, log_json bool, slow_ms i64
         while true {
             let s = sys.sock_accept(ls)
             if s != sys.INVALID() {
+                let cap = exec.dbmem_limit()
+                if cap > 0 and cap - exec.dbmem_used() < 262144 {
+                    sys.sock_close(s)
+                    continue
+                }
                 sys.nonblock(s)
                 sys.nodelay(s)
                 let w = vec.get64(workers, next % nworkers) as *Worker

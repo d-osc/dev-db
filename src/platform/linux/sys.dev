@@ -9,10 +9,11 @@
 //   - RW lock ผ่าน pthread_rwlock_* (build.sh ใช้ _POSIX_C_SOURCE=199506L ให้ pthread.h ไม่ประกาศซ้ำ)
 //   ชื่อ sys_* ทั้งหมดถูกแมปเป็นชื่อจริงด้วย -D ใน build.sh (DevLang ห้าม extern ชื่อซ้ำกับฟังก์ชัน)
 
-extern fn malloc(n usize) *void
-extern fn calloc(n usize, size usize) *void
-extern fn realloc(p *void, n usize) *void
-extern fn free(p *void)
+extern fn dbmem_alloc(n usize, zero i64) *void
+extern fn dbmem_grow(p *void, n usize) *void
+extern fn dbmem_free(p *void)
+extern fn dbmem_lock(p *void)
+extern fn dbmem_unlock(p *void)
 extern fn exit(code i32)
 extern fn atof(s str) f64
 extern fn log10(x f64) f64
@@ -47,7 +48,7 @@ extern fn lseek(fd i32, off i64, whence i32) i64
 extern fn sys_unlink(path *u8) i32
 extern fn sys_mkdir(path *u8, mode u32) i32
 extern fn usleep(us u32) i32
-extern fn gettimeofday(tv *i64, tz *void) i32
+extern fn monotonic_us() i64
 extern fn fcntl(fd i32, cmd i32, ...) i32
 
 extern fn socket(af i32, ty i32, proto i32) i32
@@ -84,7 +85,7 @@ fn alloc(n i64) *u8 {
     unsafe {
         let size = n
         if size < 1 { size = 1 }
-        let p = malloc(size as usize) as *u8
+        let p = dbmem_alloc(size as usize, 0) as *u8
         if p == null { die("devdb: out of memory") }
         return p
     }
@@ -94,7 +95,7 @@ fn zalloc(n i64) *u8 {
     unsafe {
         let size = n
         if size < 1 { size = 1 }
-        let p = calloc(size as usize, 1 as usize) as *u8
+        let p = dbmem_alloc(size as usize, 1) as *u8
         if p == null { die("devdb: out of memory") }
         return p
     }
@@ -104,14 +105,14 @@ fn grow(p *u8, n i64) *u8 {
     unsafe {
         let size = n
         if size < 1 { size = 1 }
-        let q = realloc(p as *void, size as usize) as *u8
+        let q = dbmem_grow(p as *void, size as usize) as *u8
         if q == null { die("devdb: out of memory") }
         return q
     }
 }
 
 fn release(p *u8) {
-    unsafe { free(p as *void) }
+    unsafe { dbmem_free(p as *void) }
 }
 
 fn copy(dst *u8, src *u8, n i64) {
@@ -171,8 +172,18 @@ fn lock_new() *u8 {
     }
 }
 
-fn rlock(l *u8) { unsafe { sys_rdlock(l as *void) } }
-fn runlock(l *u8) { unsafe { sys_rwunlock(l as *void) } }
+fn rlock(l *u8) {
+    unsafe {
+        dbmem_lock(l as *void)
+        sys_rdlock(l as *void)
+    }
+}
+fn runlock(l *u8) {
+    unsafe {
+        dbmem_unlock(l as *void)
+        sys_rwunlock(l as *void)
+    }
+}
 fn wlock(l *u8) { unsafe { sys_wrlock(l as *void) } }
 fn wunlock(l *u8) { unsafe { sys_rwunlock(l as *void) } }
 fn try_wlock(l *u8) bool { unsafe { return sys_trywrlock(l as *void) == (0 as i32) } }
@@ -182,9 +193,8 @@ fn try_rlock(l *u8) bool { unsafe { return sys_tryrdlock(l as *void) == (0 as i3
 
 fn now_us() i64 {
     unsafe {
-        let tv: [i64; 2] = [0, 0]
-        gettimeofday(&tv[0], null as *void)
-        return tv[0] * 1000000 + tv[1]
+        // deadline ของ Raft ไม่เปลี่ยนตามการปรับเวลาปฏิทิน
+        return monotonic_us()
     }
 }
 

@@ -3,6 +3,8 @@ use "os/sys"
 use buf
 use vec
 use exec
+use raft
+use raftlog
 
 struct Stats { lock *u8; queries i64; errors i64; slow i64; us i64; bytes i64; active i64 }
 struct Monitor { workers *vec.V64; start i64; log_json bool; slow_ms i64; log_lock *u8 }
@@ -126,7 +128,24 @@ fn render(m *Monitor, db *exec.DB, b *buf.Buf) {
         metric(b, "slow_queries_total", "counter", t.slow)
         metric(b, "query_duration_microseconds_total", "counter", t.us)
         metric(b, "result_bytes_total", "counter", t.bytes)
+        if exec.limits_on(db) { metric(b, "heap_bytes", "gauge", exec.dbmem_used()) }
+        metric(b, "heap_limit_bytes", "gauge", exec.dbmem_limit())
+        metric(b, "query_memory_limit_bytes", "gauge", (*db).qmemory)
+        metric(b, "memory_rejections_total", "counter", exec.dbmem_rejected())
         if (*db).rt != 0 { return }
+        if (*db).raft != 0 {
+            let r = (*db).raft as *raft.Node
+            sys.rlock((*r).lock)
+            let l = (*r).log
+            metric(b, "raft_term", "gauge", (*l).term)
+            metric(b, "raft_leader_id", "gauge", (*r).leader)
+            metric(b, "raft_commit_index", "gauge", (*l).committed)
+            metric(b, "raft_applied_index", "gauge", (*r).applied)
+            metric(b, "raft_last_index", "gauge", raftlog.last(l))
+            metric(b, "raft_journal_bytes", "gauge", (*l).pos)
+            sys.runlock((*r).lock)
+            return
+        }
         sys.rlock((*db).walk)
         metric(b, "replicas", "gauge", vec.len64((*db).replicas))
         metric(b, "replica_connected", "gauge", (*db).rup)

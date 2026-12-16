@@ -4,10 +4,11 @@
 // (DevLang ไม่อนุญาต extern ที่ขึ้นต้นด้วย "_") ส่วน winsock ไม่ชนกับ header
 // เพราะ build ด้วย WIN32_LEAN_AND_MEAN
 
-extern fn malloc(n usize) *void
-extern fn calloc(n usize, size usize) *void
-extern fn realloc(p *void, n usize) *void
-extern fn free(p *void)
+extern fn dbmem_alloc(n usize, zero i64) *void
+extern fn dbmem_grow(p *void, n usize) *void
+extern fn dbmem_free(p *void)
+extern fn dbmem_lock(p *void)
+extern fn dbmem_unlock(p *void)
 extern fn exit(code i32)
 extern fn atof(s str) f64
 extern fn log10(x f64) f64
@@ -81,7 +82,7 @@ fn alloc(n i64) *u8 {
     unsafe {
         let size = n
         if size < 1 { size = 1 }
-        let p = malloc(size as usize) as *u8
+        let p = dbmem_alloc(size as usize, 0) as *u8
         if p == null { die("devdb: out of memory") }
         return p
     }
@@ -91,7 +92,7 @@ fn zalloc(n i64) *u8 {
     unsafe {
         let size = n
         if size < 1 { size = 1 }
-        let p = calloc(size as usize, 1 as usize) as *u8
+        let p = dbmem_alloc(size as usize, 1) as *u8
         if p == null { die("devdb: out of memory") }
         return p
     }
@@ -101,14 +102,14 @@ fn grow(p *u8, n i64) *u8 {
     unsafe {
         let size = n
         if size < 1 { size = 1 }
-        let q = realloc(p as *void, size as usize) as *u8
+        let q = dbmem_grow(p as *void, size as usize) as *u8
         if q == null { die("devdb: out of memory") }
         return q
     }
 }
 
 fn release(p *u8) {
-    unsafe { free(p as *void) }
+    unsafe { dbmem_free(p as *void) }
 }
 
 fn copy(dst *u8, src *u8, n i64) {
@@ -160,8 +161,18 @@ fn cstr(p *u8, n i64) *u8 {
 // ---------- locks (SRWLOCK ขนาดเท่า pointer) ----------
 
 fn lock_new() *u8 { return zalloc(8) }
-fn rlock(l *u8) { unsafe { RtlAcquireSRWLockShared(l as *void) } }
-fn runlock(l *u8) { unsafe { RtlReleaseSRWLockShared(l as *void) } }
+fn rlock(l *u8) {
+    unsafe {
+        dbmem_lock(l as *void)
+        RtlAcquireSRWLockShared(l as *void)
+    }
+}
+fn runlock(l *u8) {
+    unsafe {
+        dbmem_unlock(l as *void)
+        RtlReleaseSRWLockShared(l as *void)
+    }
+}
 fn wlock(l *u8) { unsafe { RtlAcquireSRWLockExclusive(l as *void) } }
 fn wunlock(l *u8) { unsafe { RtlReleaseSRWLockExclusive(l as *void) } }
 fn try_wlock(l *u8) bool { unsafe { return RtlTryAcquireSRWLockExclusive(l as *void) != (0 as u8) } }

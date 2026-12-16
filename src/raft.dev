@@ -5,7 +5,6 @@ use exec
 use buf
 use conn
 use query
-use sql
 use hash
 use raftlog
 
@@ -502,29 +501,12 @@ fn submit(r *Node, data *buf.Buf, out *buf.Buf) bool {
 fn run(r *Node, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
     unsafe {
         let db = (*r).db
-        let text = p
-        let size = n
-        let dql = buf.make(128)
-        if sql.looks_like_sql(p, n) {
-            let err = buf.make(64)
-            let translated = sql.translate(p, n, dql, err)
-            buf.free(err)
-            if not translated {
-                buf.free(dql)
-                return exec.run(db, c, p, n, out)
-            }
-            text = buf.ptr(dql)
-            size = buf.len(dql)
-        }
-        let cmd = query.cmd_make(text, size)
-        let parsed = query.parse(cmd)
-        let k = (*cmd).kind
-        query.cmd_free(cmd)
-        buf.free(dql)
-        let ok = false
-        if not parsed or (exec.auth_enabled(db) and (*c).auth < exec.required(k)) {
+        let k = exec.inspect_kind(db, c, p, n)
+        if k < 0 { return exec.memory_error(out) }
+        if k == 0 or (exec.auth_enabled(db) and (*c).auth < exec.required(k)) {
             return exec.run(db, c, p, n, out)
         }
+        let ok = false
         if k == query.PING() {
             sys.rlock((*r).lock)
             status(r, out)
@@ -546,6 +528,9 @@ fn run(r *Node, c *conn.Conn, p *u8, n i64, out *buf.Buf) bool {
         }
         let commit = k == query.COMMIT() and tx and (*c).txn > 0
         if commit or (not tx and (exec.is_write(k) or k == query.INDEX() or k == query.UNINDEX() or k == query.DROP())) {
+            let size = n
+            if commit { size = buf.len((*c).txq) }
+            if not exec.admit_write(size) { return exec.memory_error(out) }
             let data = buf.make(128)
             if commit {
                 buf.byte(data, 2)
