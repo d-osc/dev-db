@@ -83,19 +83,18 @@ jobs:
         run: |
           IMAGE="${IMAGE,,}"
           name="devdb-v$VERSION-linux-${{ matrix.name }}"
-          mkdir -p "dist/$name" digests
+          mkdir -p "out/dist/$name" out/digests
           cid=$(docker create "$IMAGE@$DIGEST")
-          docker cp "$cid:/usr/local/bin/devdb" "dist/$name/devdb"
+          docker cp "$cid:/usr/local/bin/devdb" "out/dist/$name/devdb"
           docker rm "$cid" > /dev/null
-          cp README.md LICENSE "dist/$name/"
+          cp README.md LICENSE "out/dist/$name/"
           test "$(docker run --rm "$IMAGE@$DIGEST" version)" = "devdb $VERSION"
-          echo "$DIGEST" > "digests/linux_${{ matrix.arch }}"
+          echo "$DIGEST" > "out/digests/linux_${{ matrix.arch }}"
+      # Every job uploads the same "out" folder so that the publish job finds out/dist and out/digests alike.
       - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
-          path: |
-            dist/*
-            digests/*
+          path: out
           if-no-files-found: error
 
   windows:
@@ -126,12 +125,12 @@ jobs:
         run: |
           $version = ((.\bin\devdb.exe version) -split " ")[1]
           $name = "devdb-v$version-windows-${{ matrix.arch }}"
-          New-Item -ItemType Directory "dist\$name" | Out-Null
-          Copy-Item bin\devdb.exe, README.md, LICENSE "dist\$name"
+          New-Item -ItemType Directory "out\dist\$name" | Out-Null
+          Copy-Item bin\devdb.exe, README.md, LICENSE "out\dist\$name"
       - uses: actions/upload-artifact@v7
         with:
           name: windows-${{ matrix.arch }}
-          path: dist/*
+          path: out
           if-no-files-found: error
 
   publish:
