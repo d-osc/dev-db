@@ -198,6 +198,7 @@ jobs:
 
           Docker image \`$IMAGE:$version\` for \`linux/amd64\` and \`linux/arm64\`: run \`docker compose up -d\` in a clone of the repository.
           EOF
+          echo >> "$notes"
           gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$tag" --jq .body >> "$notes"
           cd artifacts/dist
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
